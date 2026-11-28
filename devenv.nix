@@ -45,6 +45,20 @@
   # no branching, parsing or numerics belongs here.
   scripts.robot-fmt-check.exec = "cargo fmt --all -- --check";
   scripts.robot-clippy.exec = "cargo clippy --workspace --all-targets -- -D warnings";
+  # The default gate compiles no optional feature, so feature-gated code is
+  # invisible to it. That is not hypothetical: the evidence ledger's
+  # 2026-11-15 row records the `cubecl`-gated `cpu_gpu_agreement` suite
+  # having rotted against a 0.1.6 signature change, "invisible to the
+  # default gate because the feature is off". These two lints compile and
+  # check that code — including the workspace's only `unsafe` blocks, in
+  # robot-sim-gpu's launch module — and need neither a GPU nor a display.
+  # The feature-on *tests* do need a device and a window, so they are not
+  # run here; they are run by hand on a machine that has them, and the run
+  # is recorded in docs/ledger/evidence-ledger.md.
+  scripts.robot-clippy-features.exec = ''
+    cargo clippy -p robot-sim-gpu --features cubecl --all-targets -- -D warnings
+    cargo clippy -p robot-viewer-app --features bevy --all-targets -- -D warnings
+  '';
   # Section 2.1 item 4, row A-25, and the Section 2.4 services gate (row
   # A-51). The checks (no excluded runtime in the lockfile, a path-only
   # default closure, no shipping crate reaching robot-devtools, every
@@ -71,16 +85,23 @@
   enterTest = ''
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p robot-sim-gpu --features cubecl --all-targets -- -D warnings
+    cargo clippy -p robot-viewer-app --features bevy --all-targets -- -D warnings
     cargo run -q -p robot-devtools --bin exclusion-gate --offline
     cargo test --workspace
   '';
 
-  # Development-only services (item 5). None are declared yet: the viewer,
-  # a local telemetry collector and a replay device are PLAN.md Phase 1/2/5
-  # deliverables, not implemented in this revision. This section is the
-  # designated home for them when they exist, so they are never promoted to
-  # a deployment dependency by accident.
-  # processes.viewer.exec = "cargo run -p robot-viewer --bin robot-viewer";
+  # Development-only services (item 5). The offline replay viewer now
+  # exists as `robot-viewer-app`, behind its off-by-default `bevy` feature
+  # (ADR 0024). It stays out of `processes` deliberately: a `processes`
+  # entry is a long-running service of the development environment, and
+  # this viewer is a command an operator runs against one recorded run and
+  # then closes. Its headless `--dump` form is exercised by the test suite.
+  # A local telemetry collector and a replay device remain PLAN.md Phase 5
+  # deliverables with no implementation. This section is the designated
+  # home for such a service when one exists, so none is ever promoted to a
+  # deployment dependency by accident.
+  # processes.viewer.exec = "cargo run -p robot-viewer-app --features bevy";
 
   # Deployment MUST NOT require Nix or devenv on the robot host (item 7).
   # Nothing above changes that: the deliverables remain the plain `cargo

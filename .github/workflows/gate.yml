@@ -1,0 +1,45 @@
+# SPECS.md Section 2.2 item 4, and the spec checklist's 2.2.4: "CI executes
+# through `devenv test` / `enterTest`." One job, one command, so "passes
+# locally" and "passes CI" denote the same environment and the same
+# definition of the gate (fmt, clippy, the exclusion and services gates,
+# the feature-on lints, and the workspace test suite). Decision record:
+# docs/decisions/0027-ci-executes-the-devenv-gate.md
+name: gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A superseded run has nothing to say about the current tree.
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  devenv-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The environment comes from the committed devenv.lock, which is what
+      # every reported measurement cites (Section 2.2 item 1). Nothing here
+      # installs a toolchain of its own.
+      - uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+      - uses: cachix/cachix-action@v15
+        with:
+          name: devenv
+      - name: Install devenv
+        run: nix profile install nixpkgs#devenv
+
+      # The whole gate, as one command. Not expanded into separate steps on
+      # purpose: a step list here would be a second definition of the gate,
+      # free to drift from enterTest.
+      - name: devenv test
+        run: devenv test
