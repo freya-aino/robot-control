@@ -1807,3 +1807,88 @@ Specs at 0.1.9-draft. Gate: 1085 tests, fmt and clippy clean.
   failed, 0 ignored. The three crates this pass touched went from 46 to
   64 (`robot-control`), 30 to 43 (`robot-supervisor`) and 29 to 39
   (`robot-devtools`) tests.
+
+## Entry 2026-11-28 — whole-stack code review, then five spec closures
+
+- **Tool / model:** Claude Code (Anthropic CLI agent) with `claude-opus-5`,
+  session `robot-control-b6`. Work was done in three successive git
+  worktrees (`b6-h1-bridge-identity`, `b6-spec-closure`,
+  `b6-r0-containment`), each branched from the then-current `main`, merged
+  by fast-forward, then removed with its branch deleted. AGENT.md's
+  workflow rule bans worktrees unless the project owner asks; they asked,
+  because four agent sessions were sharing this checkout.
+- **Commits:** `72d1506` (H1, the bridge identity check), `a74c3fa` (the
+  review), `66a5c0d` (§7.6.2 storage/sampling), `783e6b1` (the multi-entity
+  fixture adaptation), `64eb183` (§10.2.4 routing counters), `f4e0c62`
+  (§10.6 decision age and cache expiry), `739c391` (10.1.2 missing-signal
+  refusal and 10.2.3's OOD gate), `79c140f` (two record corrections),
+  `96cefc2` (10.6.1 R0 containment).
+- **Artifacts produced:** `code-review-2026-11-28.md` (25 crates, 109,219
+  lines; 1 high, 6 medium, 11 low); new modules
+  `crates/robot-learn/src/{replay,sampler,test_support}.rs`;
+  `exclusion_gate::offline_in_control_path`; substantial additions to
+  `crates/robot-skills/src/{selection,tiers,cache}.rs`; ADR 0025's
+  correction section; README updates for `robot-learn`, `robot-skills` and
+  `robot-devtools`; checklist verdicts for 7.6.1, 7.6.2, 7.6.4, 7.6.7,
+  10.1.2, 10.2.3, 10.2.4, 10.6.1, 10.6.5; four evidence-ledger rows.
+- **Defects found that the review itself missed.** Two, both surfaced by
+  writing tests rather than by reading. The committed
+  `assets/bridges/unitree_g1.toml` named `unitree-g1-29dof` while every
+  vendored profile carries the importer's `-usd` suffix, so the only bridge
+  in the repository named a robot this workspace does not have — invisible
+  until the new identity check refused it. And the R2 selector's
+  out-of-distribution gate examined only the nearest candidate, so a skill
+  at squared distance 2401 was committed under a limit of 4 whenever nearer
+  candidates were rejected for other reasons; it has its own ledger row.
+- **Four stale checklist verdicts corrected, against this session's own
+  inputs.** 10.2.3, 10.2.4, 10.6.5 and 10.1.2 were marked unimplemented
+  while the features existed. The causes are worth recording because they
+  recur: a grep for `\bood\b` cannot match `ood_distance` (`_` is a word
+  character), and a grep for `log|count|frequency` does not match counters
+  named `rejections`, `switches` and `kept`. An audit that greps for the
+  vocabulary it expects will under-report.
+- **Two clauses recorded as satisfied vacuously rather than built.**
+  §10.6 item 5 governs caching a retrieval result and no retrieval cache
+  exists at either tier; §10.6's R0 row governs corpus retrieval and R0
+  does not exist. No machinery was invented to have something to point at.
+  What was implemented instead is the measurable part either way: decision
+  age at R1 and R2, and a gate keeping the offline track off the control
+  path so no future R0 arrives there by inheriting a dependency.
+- **A measurement method corrected.** Earlier records summed `test result`
+  lines from `cargo test --workspace`, which double-counts:
+  `checkpoint_is_loaded_by_a_separate_process` re-spawns the test binary
+  and its child prints a summary for a test already counted. The review and
+  the ledger now state distinct counts with the reason.
+- **An explanation withdrawn.** A note offering a shared-HEAD hazard as the
+  cause of a tracked file twice vanishing from the main checkout was
+  retracted after another session showed that git worktrees do not share
+  HEAD — verified directly, each worktree's HEAD is its own file — and
+  because no specific corrupted read could be named. The observation stands
+  as observed, not reproduced, mechanism unknown.
+- **Verification:** `cargo fmt --all -- --check` clean, `cargo clippy
+  --workspace --all-targets -- -D warnings` clean, the exclusion gate ok
+  (108 default-closure entries, 712 lockfile packages, no excluded
+  runtime), `cargo test --workspace` 1584 distinct tests, 0 failed, 0
+  ignored at `96cefc2`. Builds used a `CARGO_TARGET_DIR` outside the
+  repository after another session found concurrent agents were deleting
+  each other's test binaries in the shared `target/`. Tests added by this
+  session: 21 in `robot-learn` (62 lib tests before, 83 after), 20 in
+  `robot-skills` (25 before, 45 after), 6 in `robot-devtools` (39 before,
+  45 after), 1 in `robot-hardware` (24 before, 25 after), plus one existing
+  `robot-skills` test corrected rather than relabelled.
+- **Not claimed.** PPO still consumes its rollout buffer in collection
+  order by design, because GAE is a sequential derived view; §7.6 item 2's
+  sequence/window sampling and goal relabeling are unimplemented MAYs; the
+  routing counters and the decision-age reads carry no latency claim,
+  having never been measured against the R2 deadline; `ood_distance` and
+  `min_margin` have no calibration record; checklist 10.6.1 stays `[~]`
+  because nothing enforces "never in a deployed bundle" at the bundle
+  level.
+- **Gate coverage gap, unresolved.** Every commit in this entry was made
+  from a worktree and therefore with `PREK_ALLOW_NO_CONFIG=1`: the
+  `.pre-commit-config.yaml` symlink `devenv shell` creates exists only in
+  the main checkout, so the hooks cannot run from a worktree. Formatting,
+  clippy and the exclusion gate were run by hand for each commit instead.
+  The escape hatch leaves no trace in the commit, so "it was checked" rests
+  on this record rather than on the hook. Recorded as a low finding in
+  `code-review-2026-11-28.md`.

@@ -99,7 +99,8 @@ configuration artifact. The second theme is **coverage**, not code: the `bevy` a
 feature-gated code — including the only `unsafe` in the workspace — is outside `devenv test`,
 and the evidence ledger already records one instance of that suite rotting unnoticed.
 
-Counts: **1 high, 6 medium, 11 low**. Nothing requires an architectural change.
+Counts: **1 high, 6 medium, 12 low** — eleven at the time of review, plus L12, a gate-coverage
+defect found the same day while landing the fixes. Nothing requires an architectural change.
 
 ---
 
@@ -402,6 +403,33 @@ bias derivative), so the comparison has teeth. Until then, soften the specs clai
   The sentence also trails off mid-clause after the ellipsis. This is the one piece of
   non-obvious indexing in the module, and the comment as written would lead a maintainer to
   transpose a block.
+
+- **L12 — a commit made from a worktree runs no hooks, and leaves no trace of it (added
+  2026-11-28, after the review's own fix pass).** `devenv shell` creates
+  `.pre-commit-config.yaml` as a gitignored symlink into the Nix store, and only in the
+  checkout it is run from. A git worktree therefore has no config file, and `git commit` there
+  fails outright with `error: config file not found: .pre-commit-config.yaml` until the
+  committer sets `PREK_ALLOW_NO_CONFIG=1`, which the tool itself suggests. Three consequences,
+  in increasing order of seriousness. The hooks (`rustfmt`, `clippy`, the exclusion gate) do
+  not run for that commit. The escape leaves no record in the commit, so whether the checks
+  were run by hand is knowable only from a human saying so. And AGENT.md both forbids
+  modifying the symlink (it is machine-local) and, as of today, describes the worktree-per-
+  session arrangement that makes every commit hit this — so the two rules together guarantee
+  the gate does not cover the committing path the project now recommends.
+
+  **Measured, not hypothesised:** every commit on `main` between `72d1506` and `96cefc2`
+  inclusive was made from a worktree with `PREK_ALLOW_NO_CONFIG=1`, by two different sessions.
+  Each was gate-checked by hand instead — `cargo fmt --all -- --check`, `cargo clippy
+  --workspace --all-targets -- -D warnings` and the `exclusion-gate` binary — and
+  `docs/ledger/automation-log.md` records that for this session's share of them. That is a
+  compensating control, not the gate.
+
+  **Fix:** make the config reachable from a worktree rather than exempting worktrees. The
+  smallest version is a committed `.pre-commit-config.yaml` (or a committed file the symlink
+  points at) so every tree has one; the alternative is a `devenv` hook that creates the symlink
+  on entry to any worktree of this repository. Either is a `devenv.nix` change and so belongs
+  to whoever owns that file. Until then, a worktree commit's checks rest on the
+  automation-log entry, which is why this is a finding rather than a note.
 
 ---
 
