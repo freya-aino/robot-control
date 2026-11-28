@@ -14,6 +14,7 @@ any other shipping crate depends on it.
 | Module | Contents |
 | --- | --- |
 | `knowledge_base` | `KnowledgeBaseEntry`, `Citation`, `require_citation`, `update_version`/`refresh` |
+| `fault_record` | `FaultRecord`, `Resolution`, `DependencyVersion`: §13 item 17's fault records, joining symptom, measurement, resolution, dependency version and episode records. `close` refuses a closure with no measurement, no resolution or no linked episode (row A-27); `update_dependency_version` reopens a closed record, because a closure is evidence about the one version it was made against |
 | `exclusion_gate` | `excluded_names_in_lock`, `foreign_packages_in_tree`, `devtools_dependents`: the text checks behind the `exclusion-gate` binary |
 | `services_gate` | `check_record`, `check_services`: the §2.4 `robot-service/1` checks over `services/*/service.toml` (rows A-51 and A-52; ADR 0017), run by the same `exclusion-gate` binary |
 | `sources_gate` | The `data-source/1` half of the same registry (ADR 0021): datasets as records — class `dataset`, scope locked to `motion-only`, content pinned by `content_digest` under the same evidence rule as an image digest; the gate binary routes each `services/*/service.toml` by its `format` line |
@@ -81,7 +82,11 @@ clears it.
 
 ## Testing
 
-`cargo test -p robot-devtools` — 29 tests. Publishing: a snapshot
+`cargo test -p robot-devtools` — 39 tests. Fault records: a new record is
+open with no measurement and no episode; a closure without a measurement,
+an episode or a resolution is refused; episodes are linked once and are
+queryable; a dependency version change reopens a closed record; and
+re-recording the same version changes nothing. Publishing: a snapshot
 round-trips byte-identically under its own content hash and deduplicates
 on republish, a missing input is refused naming its path, and the
 committed base publishes. Exclusion gate: an excluded

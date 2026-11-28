@@ -19,6 +19,7 @@
 #![warn(clippy::all)]
 
 pub mod exclusion_gate;
+pub mod fault_record;
 pub mod inventory;
 pub mod knowledge_base;
 pub mod ledger;
