@@ -25,8 +25,13 @@
 //!
 //! A foot with no projectable collision geometry makes the frame
 //! [`CopFrame::NotCheckable`], named per site — reported, never a silent
-//! pass. A frame with no planted vertical load is [`CopFrame::Unloaded`]
-//! (a flight phase has no CoP to check).
+//! pass. So does a contact wrench whose site this profile declares no
+//! [`ContactSpec`] for: its force would otherwise be dropped from the
+//! total, and a centre of pressure computed from part of the ground
+//! reaction and checked against the polygon of part of the feet would be
+//! reported as [`CopFrame::Checked`] with an authoritative-looking margin.
+//! A frame with no planted vertical load is [`CopFrame::Unloaded`] (a
+//! flight phase has no CoP to check).
 
 use robot_model::kinematics::forward_kinematics;
 use robot_model::link::CollisionGeometry;
@@ -43,10 +48,12 @@ pub enum CopFrame {
     /// No planted foot carried vertical load, so there is no centre of
     /// pressure to check (a flight phase, or an unlabelled frame).
     Unloaded,
-    /// At least one loaded foot declares no projectable collision geometry,
-    /// so the support polygon is unknown. The sites are named.
+    /// At least one loaded foot declares no projectable collision
+    /// geometry, carries a wrench at a site no [`ContactSpec`] names, or
+    /// names a link outside the profile — so the support polygon or the
+    /// total reaction is unknown. The sites are named.
     NotCheckable {
-        /// The feet without usable geometry.
+        /// The feet whose contribution could not be used.
         sites: Vec<ContactSiteId>,
     },
     /// The combined centre of pressure, with its margin to the support
@@ -79,7 +86,12 @@ pub fn check(
 ) -> Vec<CopFrame> {
     (0..trajectory.len())
         .map(|f| {
-            let d = &dynamics[f];
+            // `dynamics` is the per-frame estimate of this same trajectory;
+            // a shorter one is a caller bug, and dropping the tail frames
+            // silently would report a shorter clip as fully checked.
+            let Some(d) = dynamics.get(f) else {
+                return CopFrame::NotCheckable { sites: Vec::new() };
+            };
             if d.contact_wrenches.is_empty() {
                 return CopFrame::Unloaded;
             }
@@ -87,7 +99,6 @@ pub fn check(
             let Ok(poses) = forward_kinematics(profile, &trajectory.q[f]) else {
                 return CopFrame::Unloaded;
             };
-            let world = |link: usize| base.compose(&poses.by_index(link).expect("validated link"));
 
             // Total wrench about the world origin, and the support points of
             // every loaded foot.
@@ -95,11 +106,31 @@ pub fn check(
             let mut moment = Vec3::ZERO;
             let mut points: Vec<(f64, f64)> = Vec::new();
             let mut unusable: Vec<ContactSiteId> = Vec::new();
+            // Sites whose wrench never entered the total at all, kept apart
+            // from `unusable` because they also invalidate the
+            // `Unloaded` conclusion below: a load that was not summed
+            // cannot be reported as a load that was not there.
+            let mut dropped: Vec<ContactSiteId> = Vec::new();
             for (site, m, fo) in &d.contact_wrenches {
-                let Some(spec) = contacts.iter().find(|c| c.site == *site) else {
+                // A wrench whose site this profile declares no spec for is
+                // reported, not dropped: its force belongs in the total and
+                // its foot in the polygon, so without both the margin below
+                // would describe a different robot than the one loaded. The
+                // same holds for a spec naming a link the profile does not
+                // have, which used to panic in `world`.
+                let usable = contacts
+                    .iter()
+                    .find(|c| c.site == *site)
+                    .filter(|spec| spec.link < profile.links.len())
+                    .and_then(|spec| {
+                        poses
+                            .by_index(spec.link)
+                            .map(|pose| (spec, base.compose(&pose)))
+                    });
+                let Some((spec, foot)) = usable else {
+                    dropped.push(*site);
                     continue;
                 };
-                let foot = world(spec.link);
                 force = force + *fo;
                 moment = moment + *m + foot.translation.cross(*fo);
                 let before = points.len();
@@ -110,6 +141,10 @@ pub fn check(
                 if points.len() == before {
                     unusable.push(*site);
                 }
+            }
+            if !dropped.is_empty() {
+                dropped.extend(unusable);
+                return CopFrame::NotCheckable { sites: dropped };
             }
             if force.z <= force_tolerance {
                 return CopFrame::Unloaded;
@@ -455,6 +490,59 @@ mod tests {
             };
             assert_eq!(sites, vec![robot_types::ids::ContactSiteId::new(0)]);
         }
+    }
+
+    #[test]
+    fn a_wrench_at_a_site_with_no_spec_is_reported_not_dropped_from_the_total() {
+        // The subset case: the estimate loads the foot, but the caller's
+        // `contacts` does not declare that site, so neither its force nor
+        // its sole may enter the check. Dropping it silently would compute
+        // a centre of pressure from part of the ground reaction and report
+        // it as `Checked` with a margin that looks authoritative.
+        let profile = mass_over_box_foot(0.0);
+        let (r, contacts) = standing_frames(&profile);
+        let traj = Trajectory::from_reference(&r, profile.dof()).unwrap();
+        let d = estimate(&profile, &r, &traj, &contacts, 0.5, 0.1).unwrap();
+        // Same wrenches, a spec list that names a different site.
+        let mut foreign = contacts.clone();
+        for spec in &mut foreign {
+            spec.site = robot_types::ids::ContactSiteId::new(7);
+        }
+        for frame in check(&profile, &traj, &d, &foreign, 0.0, 1.0) {
+            let CopFrame::NotCheckable { sites } = frame else {
+                panic!("a wrench with no spec must not be checked: {frame:?}");
+            };
+            assert_eq!(sites, vec![robot_types::ids::ContactSiteId::new(0)]);
+        }
+    }
+
+    #[test]
+    fn a_spec_naming_a_link_the_profile_does_not_have_is_refused_not_a_panic() {
+        let profile = mass_over_box_foot(0.0);
+        let (r, contacts) = standing_frames(&profile);
+        let traj = Trajectory::from_reference(&r, profile.dof()).unwrap();
+        let d = estimate(&profile, &r, &traj, &contacts, 0.5, 0.1).unwrap();
+        let mut past_the_end = contacts.clone();
+        for spec in &mut past_the_end {
+            spec.link = profile.links.len() + 3;
+        }
+        for frame in check(&profile, &traj, &d, &past_the_end, 0.0, 1.0) {
+            assert!(matches!(frame, CopFrame::NotCheckable { .. }), "{frame:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_dynamics_slice_leaves_its_frames_unchecked_rather_than_panicking() {
+        let profile = mass_over_box_foot(0.0);
+        let (r, contacts) = standing_frames(&profile);
+        let traj = Trajectory::from_reference(&r, profile.dof()).unwrap();
+        let d = estimate(&profile, &r, &traj, &contacts, 0.5, 0.1).unwrap();
+        let frames = check(&profile, &traj, &d[..1], &contacts, 0.0, 1.0);
+        assert_eq!(frames.len(), traj.len());
+        assert!(matches!(frames[0], CopFrame::Checked { .. }));
+        assert!(frames[1..]
+            .iter()
+            .all(|f| matches!(f, CopFrame::NotCheckable { .. })));
     }
 
     #[test]

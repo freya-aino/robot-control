@@ -460,6 +460,21 @@ impl ValidationReport {
                 {
                     // An INFINITY bound means the profile declares no basis
                     // for one; it never rejects, and never silently invents.
+                    //
+                    // The comparison is asymmetric in posture, and this is
+                    // where that matters: `peak` is the maximum over the
+                    // whole clip at arbitrary postures, while `bound` is
+                    // `effort / M_jj` at the single reference (zero) posture
+                    // (`dynamics::DerivedMotionLimits`). For a joint whose
+                    // effective inertia grows away from zero — a knee
+                    // carrying an extended leg — the bound is optimistic, so
+                    // passing this check is weaker than it reads: it means
+                    // "within the bound the reference posture allows", not
+                    // "within the bound at the posture reached". A per-frame
+                    // `M_jj(q)` would close that gap; until then an
+                    // acceptance here is not evidence of torque feasibility
+                    // at the peak frame, which is what `peak_torque` and the
+                    // per-frame `torque_excess` carry.
                     if peak > bound {
                         reasons.push(RejectionReason::AccelerationExcess {
                             joint,
