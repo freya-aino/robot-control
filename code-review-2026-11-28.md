@@ -12,8 +12,36 @@
 > that does not exist in this workspace — invisible because nothing compared the two. The asset
 > is corrected, and ADR 0025, the crate README and the module documentation record the check
 > and the correction. Gate re-run after the change: fmt clean, clippy clean, exclusion gate ok,
-> `cargo test --workspace` 0 failed, 0 ignored, 1451 distinct tests (the new test is the +1 over 1450). M1–M6 and
-> L1–L11 remain open.
+> `cargo test --workspace` 0 failed, 0 ignored, 1451 distinct tests (the new test is the +1 over 1450).
+>
+> **Status of the rest, later the same day.** Fifteen of the eighteen findings are on
+> `main`; this paragraph is the record of where, so that the file cannot be read as still
+> calling them open. **H1** is the paragraph above. **M2, M3, M4, M5, M6, L1, L2, L3, L4,
+> L6, L7, L8, L10 and L11** — fourteen — landed in eight commits, `d5fdaa6` (robot-sim:
+> the `MINVAL` pivot guard, `rne_vel`'s slice and finiteness validation,
+> `HullTopology::try_build`, the implicit-agreement test given a control case, the `Blocks`
+> layout comment), `792de79` (motion-validate: the unmatched contact site, the indexed
+> slices, the non-finite trajectory boundary, the posture caveat at the point of use),
+> `52951a8` (motion-retarget: bounds pinning a variable to an infinity), `714fb38`
+> (robot-hardware: L1's duration bounds, plus an exact nanosecond comparison of the
+> firmware contract — a defect this review missed, found by a concurrent session while
+> reading L1's lines), `0036964` (the crate count and the full-`implicit` status),
+> `9f1f4a0` (robot-tasks: the reset that could not describe its own state), `0204822`
+> (robot-cli: `--help` per command path) and `003d0d3` (the Bevy B.6 ledger row and the
+> automation-log entry). Sixteen tests came with them.
+>
+> Two findings are **implemented and verified but not yet on `main`**: **M1** (the
+> feature-on clippy lines in `enterTest`, measured clean at about 70 s each) and **L9** (the
+> `processes` comment), both in another session's worktree, and both stated here as
+> unlanded rather than closed. **L5** (`GaussianPolicy::sample`'s panic on an observation
+> width mismatch) is open and claimed by the session that owns `robot-learn`.
+>
+> Three measurement corrections came out of the fix pass. The first is in the gate table
+> below, which now carries the duplicate-`test result`-line caveat. The other two are
+> recorded in `docs/ledger/automation-log.md`: a later gate run of 1487 passed over 43
+> `test result` lines was withdrawn as build-directory contention rather than treated as a
+> pass, and a test count is henceforth cited only with its binary count and the revision it
+> was measured at, because in a shared checkout the revision can move mid-run.
 
 - Revision reviewed: `df80519` (branch `main`), working tree clean.
 - Scope: all 25 workspace crates, source and tests — 241 Rust files, 109,219 lines.
