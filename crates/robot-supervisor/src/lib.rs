@@ -26,6 +26,7 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+pub mod activation;
 pub mod envelope;
 pub mod fault;
 pub mod hazard;
