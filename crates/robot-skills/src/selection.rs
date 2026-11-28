@@ -12,7 +12,11 @@
 //!    and its guards pass, preempting any dwell time (Section 10.4:
 //!    "Recovery can preempt dwell times"), and otherwise the
 //!    [`Decision::Protective`] response is returned. "Guard posture is not
-//!    a universal fallback when already falling."
+//!    a universal fallback when already falling." A protective decision
+//!    also takes the displaced skill *out* of control, clearing
+//!    [`ExecutionState::current`] and its standing proposal, so that
+//!    skill can only come back through steps 3 to 6 and never by the
+//!    `Keep` shortcut in step 5.
 //! 2. **Retrieve** the nearest resident candidates. None: keep the current
 //!    controller (Section 10.6 item 6).
 //! 3. **Out of distribution**: if even the nearest candidate is farther
@@ -407,6 +411,22 @@ pub struct RoutingStats {
     pub kept: u64,
     /// Decisions that went to recovery or the protective response.
     pub fallbacks: u64,
+    /// Protective decisions that took a skill *out* of control.
+    ///
+    /// Not every fallback displaces one: [`Self::fallbacks`] counts every
+    /// entry into the Section 10.4 fallback path, including the ones that
+    /// commit the recovery skill and the ones that fire when nothing was
+    /// in control to begin with. This counts the ticks on which a running
+    /// skill was removed, which is the event that puts a re-arming
+    /// decision ahead of the tier.
+    pub displacements: u64,
+    /// Displaced skills that came back to control by re-qualifying.
+    ///
+    /// The pair with [`Self::displacements`] is the visible record that
+    /// the tier returned to normal operation, and through the gates: a
+    /// re-arm is an ordinary [`Decision::Switch`], counted in
+    /// [`Self::switches`] as well.
+    pub rearms: u64,
 }
 
 /// What the recurrent state of the next skill starts from.
@@ -432,13 +452,20 @@ pub enum Decision {
     },
     /// No recovery skill is available: the robot-specific protective
     /// response (controlled stop, support seeking) is the caller's to run.
+    ///
+    /// The selector's own part is to stop naming a current skill: the
+    /// displaced one moves to [`ExecutionState::displaced`] and must
+    /// re-qualify before it is proposed again.
     Protective,
 }
 
 /// Execution state (Section 10.2).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ExecutionState {
-    /// Current skill.
+    /// Current skill: the one in control. `None` while the protective
+    /// response is what the tier is running, because a skill a protective
+    /// decision displaced is not in control and a caller reading this on a
+    /// [`Decision::Keep`] must not re-publish it.
     pub current: Option<SkillId>,
     /// When it started, ns.
     pub entered_ns: i64,
@@ -446,6 +473,14 @@ pub struct ExecutionState {
     pub last_proposal: Option<(SkillId, i64)>,
     /// An emergency override is active.
     pub emergency_override: bool,
+    /// The skill the last protective decision removed from control, kept
+    /// as the record of *what* was displaced once [`Self::current`] no
+    /// longer names it.
+    ///
+    /// Read-only as far as the decision goes: it is never consulted as
+    /// "what is running", so it cannot restore the skill by itself. It is
+    /// cleared when anything is committed.
+    pub displaced: Option<SkillId>,
 }
 
 /// Selector settings, calibrated per working set.
@@ -500,12 +535,15 @@ impl Selector {
                 entered_ns: 0,
                 last_proposal: None,
                 emergency_override: false,
+                displaced: None,
             },
             stats: RoutingStats {
                 rejections: [0; REJECTIONS],
                 switches: vec![0; n],
                 kept: 0,
                 fallbacks: 0,
+                displacements: 0,
+                rearms: 0,
             },
         }
     }
@@ -538,6 +576,12 @@ impl Selector {
         if let Some(i) = self.descriptors.iter().position(|d| d.id == to) {
             self.stats.switches[i] += 1;
         }
+        if self.state.displaced == Some(to) {
+            // The displaced skill re-qualified: this is the way back, and
+            // it went through the gates rather than around them.
+            self.stats.rearms += 1;
+        }
+        self.state.displaced = None;
         self.state.current = Some(to);
         self.state.entered_ns = now_ns;
         self.state.last_proposal = Some((to, now_ns + self.config.proposal_ttl_ns));
@@ -546,6 +590,48 @@ impl Selector {
             recurrent: RecurrentAction::Reset,
             preempted,
         }
+    }
+
+    /// The protective response, plus the execution-state change that keeps
+    /// re-arming a *checked* decision.
+    ///
+    /// A protective decision means the displaced skill is not what the
+    /// robot is doing any more, so Section 10.2's "current skill" is no
+    /// longer it: `current` is cleared and the identity moves to
+    /// [`ExecutionState::displaced`], which is a record and never an input
+    /// to a decision. Its standing proposal is revoked for the same
+    /// reason — a proposal that outlives the situation it was made in is a
+    /// stale decision with a timestamp.
+    ///
+    /// The consequence is the point: with no current skill, the next
+    /// decision cannot take the [`Decision::Keep`] shortcut for the
+    /// displaced skill, and a caller reading `state.current` on a `Keep`
+    /// reads `None` rather than re-publishing it. The skill comes back
+    /// only as an ordinary [`Decision::Switch`], having passed the
+    /// out-of-distribution gate, the confidence margin and its own
+    /// initiation guards on the state as it is *now*, and carrying the
+    /// [`RecurrentAction::Reset`] contract an interrupted skill needs
+    /// (Section 10.3) — which the `Keep` shortcut never carried. Section
+    /// 12.5's rule that expressive or ordinary skills "cannot override
+    /// balance recovery" is not satisfied by a skill that merely waits for
+    /// the protective tick to end.
+    ///
+    /// There is no latch to clear, which is why this cannot strand the
+    /// tier: the gates that could refuse forever are precisely the ones
+    /// that do not apply to a tier with nothing in control — the
+    /// transition contract (no descriptor describes entry from the
+    /// protective response, and a skill's own outgoing transitions need
+    /// not include itself), minimum dwell (nothing is accruing it, and
+    /// Section 10.4 lets recovery preempt dwell anyway) and hysteresis
+    /// (there is no incumbent distance to beat). What remains is
+    /// state-dependent, so it stops refusing when the situation does.
+    fn go_protective(&mut self) -> Decision {
+        if let Some(displaced) = self.state.current.take() {
+            self.state.displaced = Some(displaced);
+            self.stats.displacements += 1;
+        }
+        self.state.last_proposal = None;
+        Decision::Protective
     }
 
     /// The accepted proposal still valid at `now_ns`.
@@ -583,12 +669,12 @@ impl Selector {
                     // response, as for a recovery whose guards fail.
                     let d = self.commit(router, r, now_ns, dwelling);
                     if matches!(d, Decision::Keep) {
-                        return Decision::Protective;
+                        return self.go_protective();
                     }
                     return d;
                 }
             }
-            return Decision::Protective;
+            return self.go_protective();
         }
         if features.iter().any(|v| !v.is_finite()) {
             self.reject(Rejection::NonFiniteQuery);
@@ -627,6 +713,10 @@ impl Selector {
             let (id, d) = self.buffer[i];
             if Some(id) == current {
                 // The current skill is still the best feasible choice.
+                // Reachable only for a skill that *is* in control: a
+                // protective decision clears `current`, so a displaced
+                // skill is never the `current` this compares against and
+                // has to re-qualify like any other candidate.
                 self.stats.kept += 1;
                 return Decision::Keep;
             }
@@ -1170,5 +1260,343 @@ mod tests {
             Decision::Keep
         );
         assert_eq!(sel.stats.rejections[Rejection::NonFiniteQuery as usize], 1);
+    }
+
+    #[test]
+    fn a_skill_displaced_by_a_protective_decision_does_not_return_unchecked() {
+        // Checklist item 10.4.3, the R2 half. On a protective tick the
+        // selector used to leave `state.current` pointing at the skill the
+        // protective decision displaced, so the next decision took the
+        // `Keep` shortcut -- re-arming that skill with no guard,
+        // transition, dwell, hysteresis, out-of-distribution or margin
+        // check having been re-run since the situation that triggered the
+        // protective response.
+        let (mut sel, mut router) = setup();
+        sel.config.recovery = None;
+        assert_eq!(
+            sel.decide(&mut router, &[0.0], &standing(), 0),
+            Decision::Switch {
+                to: SkillId(1),
+                recurrent: RecurrentAction::Reset,
+                preempted: false
+            }
+        );
+        let falling = FeasibilityState {
+            falling: true,
+            stance: Stance::Flight,
+            ..standing()
+        };
+        assert_eq!(
+            sel.decide(&mut router, &[0.0], &falling, 10),
+            Decision::Protective
+        );
+        assert_eq!(
+            sel.state.current, None,
+            "a protective decision takes the displaced skill out of control"
+        );
+        assert_eq!(
+            sel.state.displaced,
+            Some(SkillId(1)),
+            "and says which skill it displaced"
+        );
+        assert_eq!(
+            sel.valid_proposal(10),
+            None,
+            "and revokes its standing proposal"
+        );
+        assert_eq!(sel.stats.displacements, 1);
+        assert_eq!(sel.stats.rearms, 0);
+        assert_eq!(
+            sel.stats.fallbacks, 1,
+            "the displacement is counted apart from the fallback it came with"
+        );
+
+        // The next tick, no longer falling, with skill 1 still the nearest
+        // candidate but its stance guard now failing. Every guarded
+        // candidate (1, 2, 3) is infeasible and the unguarded recovery
+        // skill is out of distribution, so nothing may be published.
+        let left = FeasibilityState {
+            stance: Stance::Left,
+            ..standing()
+        };
+        let d = sel.decide(&mut router, &[0.0], &left, 500_000_000);
+        assert_eq!(d, Decision::Keep, "{d:?}");
+        assert_eq!(
+            sel.stats.rejections[Rejection::Infeasible as usize],
+            3,
+            "the displaced skill must face the guards again, not the Keep shortcut"
+        );
+        assert_eq!(
+            sel.state.current, None,
+            "and an infeasible displaced skill must not be back in control"
+        );
+        assert_eq!(
+            sel.stats.rearms, 0,
+            "it did not re-qualify, so it did not re-arm"
+        );
+        assert_eq!(
+            sel.stats.displacements, 1,
+            "and a refused re-arm is not a second displacement"
+        );
+    }
+
+    #[test]
+    fn a_displaced_skill_returns_only_through_the_gates_a_switch_would_face() {
+        // The way back, and the reason it cannot lock up: re-arming is an
+        // ordinary `Switch` decision, so the first tick on which the skill
+        // re-qualifies returns it to control -- carrying the
+        // `RecurrentAction::Reset` contract an interrupted skill needs
+        // (Section 10.3), which the `Keep` shortcut never carried.
+        let (mut sel, mut router) = setup();
+        sel.config.recovery = None;
+        sel.decide(&mut router, &[0.0], &standing(), 0);
+        let falling = FeasibilityState {
+            falling: true,
+            stance: Stance::Flight,
+            ..standing()
+        };
+        assert_eq!(
+            sel.decide(&mut router, &[0.0], &falling, 10),
+            Decision::Protective
+        );
+        // One refused tick first: the refusal is not a latch.
+        let left = FeasibilityState {
+            stance: Stance::Left,
+            ..standing()
+        };
+        assert_eq!(
+            sel.decide(&mut router, &[0.0], &left, 500_000_000),
+            Decision::Keep
+        );
+        let d = sel.decide(&mut router, &[0.0], &standing(), 600_000_000);
+        assert_eq!(
+            d,
+            Decision::Switch {
+                to: SkillId(1),
+                recurrent: RecurrentAction::Reset,
+                preempted: false
+            },
+            "{d:?}"
+        );
+        assert_eq!(sel.state.current, Some(SkillId(1)));
+        assert_eq!(
+            sel.state.displaced, None,
+            "the record is cleared once the skill is back in control"
+        );
+        assert_eq!(sel.stats.displacements, 1);
+        assert_eq!(sel.stats.rearms, 1);
+        // Section 10.4's transition contract would have locked this tier
+        // out permanently had the displaced skill stayed `current`: skill
+        // 1's outgoing transitions are 2, 3 and 9, so a self-transition
+        // is not in the contract and no `Switch` back to it could ever be
+        // committed. That is why the mechanism clears `current` rather
+        // than latching it.
+        assert!(!sel
+            .descriptor(SkillId(1))
+            .unwrap()
+            .outgoing_transitions
+            .contains(&SkillId(1)));
+    }
+
+    /// Section 10.2 clauses 2 and 3, in one fixture and both directions
+    /// (`docs/decisions/0033-tenure-is-not-a-credential.md`, whose first
+    /// implementable unit this is).
+    ///
+    /// Clause 2: an in-control skill "MUST NOT be unseated solely because
+    /// the out-of-distribution distance of this tick's query, or the
+    /// separation of this tick's two best candidates, crosses a declared
+    /// threshold". Clause 3: tenure is a fact about the present tick, so
+    /// once control is interrupted the way back is a fresh decision with
+    /// "no grace period and no credit for having been in control".
+    ///
+    /// Retention is produced here by statement order inside
+    /// [`Selector::decide`] — the `Some(id) == current` arm precedes that
+    /// candidate's own out-of-distribution test — so the counters are
+    /// asserted, not only the [`Decision`]: a refactor that hoisted the
+    /// per-candidate gate above the `current` arm would still answer
+    /// `Keep`, but it would answer it by refusing the incumbent as out of
+    /// distribution and falling out of the loop, which is clause 2's
+    /// opposite reached through the same variant. All three retention
+    /// paths of the one implementation are exercised, because a change to
+    /// one of them would silently change the others.
+    ///
+    /// The fixture sets thresholds only to *construct* these situations.
+    /// Neither `ood_distance` nor `min_margin` has a calibration record,
+    /// and nothing here asserts that any value of either is correct.
+    #[test]
+    fn an_in_control_skill_is_retained_across_both_gates_but_a_displaced_one_must_requalify() {
+        let (mut sel, mut router) = setup();
+        assert_eq!(
+            sel.decide(&mut router, &[0.0], &standing(), 0),
+            Decision::Switch {
+                to: SkillId(1),
+                recurrent: RecurrentAction::Reset,
+                preempted: false
+            },
+            "the fixture starts with skill 1 in control"
+        );
+
+        // Path 2: the in-control skill sits at `buffer[i>0]`, beyond
+        // `ood_distance`, and the loop answers `Keep` for it before
+        // reaching that candidate's own threshold test. The nearer
+        // candidates (3 then 2) both need an opponent distance nothing
+        // measured, so the loop reaches the incumbent.
+        let blind = FeasibilityState {
+            opponent_distance: None,
+            ..standing()
+        };
+        let d = sel.decide(&mut router, &[2.5], &blind, 500_000_000);
+        assert_eq!(d, Decision::Keep, "{d:?}");
+        let incumbent_distance = sel
+            .buffer
+            .iter()
+            .find(|(id, _)| *id == SkillId(1))
+            .expect("the in-control skill is among the retrieved candidates")
+            .1;
+        assert!(
+            incumbent_distance > sel.config.ood_distance,
+            "the fixture must put the in-control skill beyond the threshold: \
+             {incumbent_distance} against {}",
+            sel.config.ood_distance
+        );
+        assert!(
+            sel.buffer[0].1 <= sel.config.ood_distance,
+            "and the nearest candidate inside it, so the early exit is not what answered"
+        );
+        assert_eq!(
+            sel.state.current,
+            Some(SkillId(1)),
+            "an in-control skill is retained across the out-of-distribution gate"
+        );
+        assert_eq!(sel.stats.kept, 1, "it was kept");
+        assert_eq!(
+            sel.stats.rejections[Rejection::OutOfDistribution as usize],
+            0,
+            "and kept as the current controller, not refused as out of distribution"
+        );
+        assert_eq!(
+            sel.stats.rejections[Rejection::MissingSignal as usize],
+            2,
+            "the two nearer candidates were the ones refused"
+        );
+        assert_eq!(sel.stats.switches[0], 1, "and nothing switched");
+
+        // Path 1: the nearest candidate is beyond the threshold too, so the
+        // early exit answers. Same retention, different statement.
+        let d = sel.decide(&mut router, &[30.0], &standing(), 600_000_000);
+        assert_eq!(d, Decision::Keep, "{d:?}");
+        assert!(
+            sel.buffer[0].1 > sel.config.ood_distance,
+            "the fixture must put even the nearest candidate beyond the threshold"
+        );
+        assert_eq!(sel.state.current, Some(SkillId(1)));
+        assert_eq!(sel.stats.kept, 2);
+        assert_eq!(
+            sel.stats.rejections[Rejection::OutOfDistribution as usize],
+            1,
+            "the early exit logs the refusal of the candidates, not of the incumbent"
+        );
+        assert_eq!(sel.stats.switches[0], 1);
+
+        // Hand control to skill 2, which sits next to skill 3: a query
+        // between them makes the two best candidates indistinguishable.
+        let d = sel.decide(&mut router, &[1.0], &standing(), 700_000_000);
+        assert_eq!(
+            d,
+            Decision::Switch {
+                to: SkillId(2),
+                recurrent: RecurrentAction::Reset,
+                preempted: false
+            },
+            "{d:?}"
+        );
+
+        // Path 3: the confidence-margin test is skipped outright, because
+        // the incumbent is one of the two candidates being compared.
+        let d = sel.decide(&mut router, &[1.1], &standing(), 1_000_000_000);
+        assert_eq!(d, Decision::Keep, "{d:?}");
+        assert!(
+            sel.buffer[1].1 - sel.buffer[0].1 < sel.config.min_margin,
+            "the fixture must make the two best candidates indistinguishable"
+        );
+        assert!(
+            sel.state.current == Some(sel.buffer[0].0)
+                || sel.state.current == Some(sel.buffer[1].0),
+            "with the in-control skill one of them"
+        );
+        assert_eq!(
+            sel.state.current,
+            Some(SkillId(2)),
+            "an in-control skill is retained across the confidence margin"
+        );
+        assert_eq!(sel.stats.kept, 3, "it was kept");
+        assert_eq!(
+            sel.stats.rejections[Rejection::LowMargin as usize],
+            0,
+            "and not refused as a coin flip between itself and its neighbour"
+        );
+
+        // The same query with a *different* skill in control does refuse:
+        // the skip above came from incumbency, not from an inert gate.
+        // Clause 2's asymmetry with a candidate is deliberate.
+        let (mut other, mut other_router) = setup();
+        other.decide(&mut other_router, &[0.0], &standing(), 0);
+        let d = other.decide(&mut other_router, &[1.1], &standing(), 500_000_000);
+        assert_eq!(d, Decision::Keep, "{d:?}");
+        assert_eq!(
+            other.stats.rejections[Rejection::LowMargin as usize],
+            1,
+            "two indistinguishable candidates, neither of them the current skill"
+        );
+        assert_eq!(other.state.current, Some(SkillId(1)));
+
+        // Clause 3, the other direction. The protective path interrupts
+        // control: `current` is cleared and the identity moves to
+        // `displaced`, which is a record and never an input.
+        sel.config.recovery = None;
+        let falling = FeasibilityState {
+            falling: true,
+            stance: Stance::Flight,
+            ..standing()
+        };
+        assert_eq!(
+            sel.decide(&mut router, &[1.1], &falling, 1_100_000_000),
+            Decision::Protective
+        );
+        assert_eq!(
+            sel.state.current, None,
+            "tenure ends on the tick it is interrupted"
+        );
+        assert_eq!(sel.state.displaced, Some(SkillId(2)));
+        assert_eq!(sel.stats.displacements, 1);
+        assert_eq!(sel.stats.fallbacks, 1);
+
+        // The next tick the same skill is again the nearest candidate and
+        // again feasible. It does not come back by the `Keep` shortcut: it
+        // re-qualifies as a full switch, carrying the `Reset` contract
+        // that shortcut never carried.
+        let kept_before = sel.stats.kept;
+        let d = sel.decide(&mut router, &[1.0], &standing(), 1_200_000_000);
+        assert_eq!(
+            d,
+            Decision::Switch {
+                to: SkillId(2),
+                recurrent: RecurrentAction::Reset,
+                preempted: false
+            },
+            "{d:?}"
+        );
+        assert_eq!(
+            sel.stats.kept, kept_before,
+            "the way back is a decision, so no tick was answered by keeping it"
+        );
+        assert_eq!(sel.stats.rearms, 1, "and it is counted as a re-arm");
+        assert_eq!(sel.stats.switches[1], 2, "the second switch to skill 2");
+        assert_eq!(sel.state.current, Some(SkillId(2)));
+        assert_eq!(
+            sel.state.displaced, None,
+            "the record is cleared once the skill is back in control"
+        );
+        assert_eq!(sel.stats.displacements, 1);
     }
 }

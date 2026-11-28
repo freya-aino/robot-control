@@ -16,7 +16,7 @@ checksum-verified blob).
 | `manifest` | The `skill-manifest/1` TOML format (ADR 0016): a skill library's typed descriptors on disk, round-tripping exactly; unknown keys, duplicates and invalid fields refused by name. `load_from_blob` reads one from a content-addressed `BlobStore` blob, checksum-verified by the store, with the failing layer named (`Store`, `NotText`, `Manifest`) |
 | `index` | `ExactIndex`: brute-force nearest-neighbor search, with a zero-allocation `nearest_into` for the R2 path |
 | `tiers` | `WorkingSet` (R1, generation-tagged, immutable) and `Router` (R2, resident, stale-generation-rejecting). `try_install`/`try_switch_to` name the refusal (`RoutingRejection`), and every install, query and switch is tallied by outcome and by reason in `RouterCounts`. `try_install_at` records the R1-to-R2 decision age and refuses a working set already past its freshness limit; `decision_age` is the R2 reading |
-| `selection` | `Selector`, the R2 decision. Recovery or the protective response comes first when falling, preempting dwell. Then nearest resident candidates, an out-of-distribution distance, a confidence margin, and `GuardTable` feasibility over `FeasibilityState` (stance, joint speed, support, actuator health, opponent distance), where an unknown guard fails closed. Then transition contracts, minimum dwell and hysteresis. A switch carries a `RecurrentAction::Reset` contract. Accepted proposals expire. Rejections are counted by reason and switches by skill in fixed arrays. Guards return a three-valued `GuardVerdict`, so a guard that cannot see its signal is refused as `MissingSignal` rather than counted as measured infeasibility, and ten built-in fail-closed guards (`selection::guards`) cover §10.1's seven signals |
+| `selection` | `Selector`, the R2 decision. Recovery or the protective response comes first when falling, preempting dwell. Then nearest resident candidates, an out-of-distribution distance, a confidence margin, and `GuardTable` feasibility over `FeasibilityState` (stance, joint speed, support, actuator health, opponent distance), where an unknown guard fails closed. Then transition contracts, minimum dwell and hysteresis. A switch carries a `RecurrentAction::Reset` contract. Accepted proposals expire. Rejections are counted by reason and switches by skill in fixed arrays. Guards return a three-valued `GuardVerdict`, so a guard that cannot see its signal is refused as `MissingSignal` rather than counted as measured infeasibility, and ten built-in fail-closed guards (`selection::guards`) cover §10.1's seven signals. A protective decision takes the displaced skill *out* of control — `state.current` cleared, its standing proposal revoked, the identity kept in `state.displaced` as a record — so that skill returns only as a `Switch` that passed the out-of-distribution gate, the confidence margin and its own guards on the state as it is then, carrying the `Reset` contract; `stats.displacements` and `stats.rearms` count the two halves, separately from `fallbacks` |
 | `cache` | `ExpertCache`: activation checks (schema, checksum, normalizer, memory budget) in §10.3's order, admission and eviction, and an optional explicit expiry — `with_expiry` makes every admission carry a timestamp, `expire` evicts the stale, `age_of` reports a resident expert's age. `Stager` validates off the control thread with non-blocking `poll` |
 | `catalog` | §10.1's optional Markdown catalog: TF-IDF lexical search with no model call. `compose` can only reorder numerical candidates, never add one. `disagreements` flags prose that contradicts the typed contact assumption |
 
@@ -125,6 +125,29 @@ an early exit, which is sound because the buffer is distance-sorted. What
 is *not* claimed: `ood_distance` and `min_margin` are per-deployment
 configuration, and no calibration record exists for either.
 
+**An in-control skill is retained across both gates, and tenure is not a
+credential.** §10.2 clause 2: a skill in control "MUST NOT be unseated
+solely because the out-of-distribution distance of this tick's query, or
+the separation of this tick's two best candidates, crosses a declared
+threshold"; what unseats it is a falling or emergency-override state,
+another candidate that passes every check, a withdrawal under §5.1 item 8,
+or a fault or supervisor decision. Clause 3: once control is interrupted
+the way back is a fresh decision re-running every check the first
+commitment faced, with no grace period. That is what `Selector::decide`
+does, in all three of its retention paths — the nearest-candidate early
+exit, the `Keep` answered for an incumbent further down the buffer before
+that candidate's own threshold test, and the confidence margin skipped
+when the incumbent is one of the two compared — but it did so by statement
+order and nothing pinned it, so a refactor could have inverted the policy
+with every test still green (ADR 0033, whose first implementable unit this
+was). One test now holds both clauses in one fixture: retention asserted
+by `Decision` *and* by the counters, so a hoisted gate that answered
+`Keep` by refusing the incumbent is a failure, and the same skill, once
+displaced, asserted to return only as a full `Switch { recurrent: Reset }`.
+Hoisting the per-candidate gate above the `current` arm fails it on the
+counter (`OutOfDistribution` 2 against 0) with the other 47 tests passing.
+No threshold value is asserted to be correct by it.
+
 **Unknown guards fail closed.** A descriptor naming an initiation guard no
 code implements is not feasible. Prose or a name is not a check.
 
@@ -143,27 +166,26 @@ feasibility runs afterwards.
 
 - **Learned embeddings.** §10.1 adds them "only when they improve a
   measured outcome", and no such measurement exists.
+- **A re-arming delay.** A skill displaced by a protective decision is
+  held back by the checks, not by a timer: there is no cool-off period
+  before it may be selected again, because a duration would be a
+  calibration value and no calibration record exists for one (the same
+  reason `ood_distance` and `min_margin` carry none). The consequence is
+  deliberate: re-arming happens on the first tick the skill re-qualifies,
+  and never on a tick it does not.
 - **The §10.5 design comparison.** It needs trained experts at equal
   budgets. The counters it reports from (routing frequency, rejections,
   fallbacks) are here.
 
 ## Testing
 
-`cargo test -p robot-skills`: 25 tests, including the manifest round trip
+`cargo test -p robot-skills`: 48 tests (measured 2026-11-29 at 152a8b1 with `cargo test -p robot-skills`: 48 passed, 0 failed in the lib unit tests, the only test binary; 0 doc tests; no `tests/` directory; working tree carried uncommitted edits), including the manifest round trip
 through a content-addressed blob and the refusal cases naming the layer
-that saw them (missing blob, non-text blob, wrong format). 8 are the
-original ones: nearest-neighbor ordering and
-dimension validation, an empty-index report, R1→R2 generation rejection
-(including the "equal generation is not newer" edge case), the empty-result
-degrade-to-current-controller path, and a refused switch to a non-resident
-skill leaving state unchanged. The new ones cover:
-- switching with a reset contract and proposal expiry;
-- dwell, out-of-distribution and unknown-guard rejections;
-- recovery preempting dwell, and the protective response;
-- an empty router keeping the current skill;
-- each activation check refusing in turn;
-- the memory budget;
-- off-thread staging;
-- TF-IDF ranking;
-- composition that never adds a candidate;
-- prose/typed disagreement.
+that saw them (missing blob, non-text blob, wrong format). The tests are distributed over the source files as below, counted 2026-11-29 with `grep -c '#\[test\]' crates/robot-skills/src/*.rs` at 152a8b1 (working tree dirty, so the revision alone does not identify the code counted); the counts sum to 48 (11+16+8+5+4+3+1), matching the measured total. The earlier "8 are the original ones" split was removed: it could not be checked against the code, and the file already had 18 tests by its second commit (7ed2390), so it did not describe any state the file can be compared with.
+- `tiers.rs`: 11 (router outcome counting, decision age and expiry, generation rejection, empty working set, non-resident switch);
+- `selection.rs`: 16 (guards and missing signals, switching with a reset contract, dwell, out-of-distribution and unknown-guard rejections, recovery and the protective response, displaced-skill return, retention of an in-control skill across both gates);
+- `cache.rs`: 8 (expiry at admission and eviction, the memory budget, each activation check, off-thread staging);
+- `manifest.rs`: 5;
+- `index.rs`: 4 (nearest-neighbor ordering, dimension validation, empty-index report);
+- `catalog.rs`: 3 (TF-IDF ranking, composition that never adds a candidate, prose/typed disagreement);
+- `descriptor.rs`: 1.

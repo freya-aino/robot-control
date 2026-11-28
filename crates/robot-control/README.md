@@ -115,6 +115,36 @@ proposal applied, attributed to the tier that produced it (§5.1 item 4).
   default expert. That is item 3's hold-or-default behaviour, and item 7's
   "removing the highest tier leaves a safe controller".
 
+A `robot_skills::selection::Decision::Protective` takes effect on the tick
+it is made: it **revokes** the standing proposal, so the bank drops to its
+declared default expert immediately instead of letting the displaced
+skill's expert run until the old proposal's TTL expires. That TTL is a
+freshness bound, not a protective-response deadline, and depending on it
+meant a protective decision had no effect at the moment it was made.
+`TacticalOperation::protective_requested` reports the request (it replaced
+a public `bool` field that nothing read). Running the robot-specific
+protective response -- controlled stop, support seeking -- is still the
+safety profile's and the supervisor's, not this tier's: SPECS.md §12.1
+keeps the supervisor the last stage before the actuator interface, and
+this crate neither commands nor suppresses that response.
+
+The revocation only *stays* revoked because of an invariant that lives in
+another crate: `Selector::decide` clears `state.current` on a protective
+decision (§10.4), so this tier's `Decision::Keep => selector.state.current`
+read has nothing to re-publish. Restore `current` there and the displaced
+skill's expert drives again one tick later, having re-run no feasibility,
+transition-contract, dwell, hysteresis, out-of-distribution or margin
+check. Because that is a cross-crate dependency, the assertion lives on
+*this* crate's observable behaviour:
+`a_keep_after_a_protective_decision_publishes_no_proposal` drives a
+protective tick, then a kept tick on which the displaced skill is the
+nearest feasible candidate, and requires the default expert's action and
+`applied() == None`. `TacticalStats::displacements` and
+`TacticalStats::rearms` mirror `RoutingStats`' counters next to this tier's
+own `protective`, so "a skill was taken out of control" and "a displaced
+skill re-qualified through the gates" are visible here without being
+recomputed or conflated with `defaulted` or `expired`.
+
 In `hw-shadow` the loop disables the adapter's transmit at construction,
 verifies by readback every tick that it is still disabled, and sends
 nothing. A tick that finds transmit enabled fails with
@@ -150,13 +180,19 @@ stale prior command.
 
 ## Testing
 
-`cargo test -p robot-control`: 64 tests. 36 are the original ones: hw-shadow transmit readback (disabled at construction, nothing sent, a re-enabled flag is a tick fault), loopback feedback and deterministic
+`cargo test -p robot-control`: 66 tests. 36 are the original ones: hw-shadow transmit readback (disabled at construction, nothing sent, a re-enabled flag is a tick fault), loopback feedback and deterministic
 timing, policy/operation plug-in and composition behavior, buffer reuse,
 construction-time width validation, safe supervisor escalation for
 non-finite observations and policy errors, and adapter-error precedence.
 The new ones cover:
 - the router running at its own rate and selecting the expert;
 - an expired proposal falling back to the default expert;
+- a protective decision revoking a still-valid proposal on the tick it is
+  made, so that tick drives the default expert;
+- a *kept* decision on the tick after that one publishing no proposal and
+  still driving the default expert, even with the displaced skill the
+  nearest feasible candidate — the test that pins the cross-crate
+  invariant described below;
 - tier rules checked at construction;
 - the bank refusing mismatched experts;
 - the tactical tier running inside the loop with a decision age;
