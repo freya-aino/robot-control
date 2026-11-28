@@ -121,6 +121,59 @@ pub enum Fault {
         /// The interlock.
         interlock: robot_types::mode::Interlock,
     },
+    /// An operator or scripted command was older than the firmware's
+    /// command expiry when it reached the supervisor.
+    ///
+    /// SPECS.md Section 4: "Teleoperation command expiry stops motion";
+    /// stale operator input is discarded rather than held, so this is never
+    /// a clamp.
+    CommandExpired {
+        /// Who produced it.
+        source: robot_types::mode::ControlSource,
+        /// Its measured age.
+        age: Duration,
+        /// The profile's firmware command expiry.
+        limit: Duration,
+    },
+    /// A person was reported inside the exclusion zone.
+    ///
+    /// SPECS.md Section 12.3: "A human entering the exclusion zone is
+    /// handled as a violation (Section 12.3), not as a target", and
+    /// "perception MUST NOT be the primary control". The zone's interlock
+    /// is the control; this fault records the report that raised it, so a
+    /// refusal can be reconstructed, and it escalates on its own even where
+    /// the interlock itself is still reported closed.
+    PersonInArea {
+        /// What reported the presence.
+        source: PresenceSource,
+    },
+}
+
+/// What reported a person inside the exclusion zone.
+///
+/// Recorded for reconstruction only. None of these is the control: the
+/// control is the area interlock of SPECS.md Section 12.3, and a presence
+/// report is an additional, independent stop condition.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PresenceSource {
+    /// A certified area scanner, light curtain or similar sensor.
+    AreaSensor,
+    /// A door, gate or fence contact on the zone boundary.
+    BoundaryContact,
+    /// The nominated emergency-stop operator of Section 12.3 reported it.
+    Operator,
+}
+
+impl PresenceSource {
+    /// The canonical identifier used in records.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::AreaSensor => "area-sensor",
+            Self::BoundaryContact => "boundary-contact",
+            Self::Operator => "operator",
+        }
+    }
 }
 
 /// The category of a fault, discarding its payload. Used to look up the
@@ -154,6 +207,10 @@ pub enum FaultCategory {
     ContactEnergyExceeded,
     /// See [`Fault::InterlockOpen`].
     InterlockOpen,
+    /// See [`Fault::PersonInArea`].
+    PersonInArea,
+    /// See [`Fault::CommandExpired`].
+    CommandExpired,
 }
 
 impl Fault {
@@ -175,6 +232,8 @@ impl Fault {
             Self::SustainedSaturation { .. } => FaultCategory::SustainedSaturation,
             Self::ContactEnergyExceeded { .. } => FaultCategory::ContactEnergyExceeded,
             Self::InterlockOpen { .. } => FaultCategory::InterlockOpen,
+            Self::PersonInArea { .. } => FaultCategory::PersonInArea,
+            Self::CommandExpired { .. } => FaultCategory::CommandExpired,
         }
     }
 }
@@ -186,7 +245,9 @@ impl Fault {
 #[must_use]
 pub fn excess_magnitude(fault: &Fault) -> Option<f64> {
     match fault {
-        Fault::StaleObservation { age, limit } | Fault::CommunicationsLost { age, limit } => {
+        Fault::StaleObservation { age, limit }
+        | Fault::CommunicationsLost { age, limit }
+        | Fault::CommandExpired { age, limit, .. } => {
             Some((age.nanos() - limit.nanos()).max(0) as f64 * 1e-9)
         }
         Fault::PositionLimitExceeded {
@@ -212,7 +273,8 @@ pub fn excess_magnitude(fault: &Fault) -> Option<f64> {
         | Fault::UnauthorizedContact { .. }
         | Fault::ActuationNotPermitted { .. }
         | Fault::SustainedSaturation { .. }
-        | Fault::InterlockOpen { .. } => None,
+        | Fault::InterlockOpen { .. }
+        | Fault::PersonInArea { .. } => None,
     }
 }
 

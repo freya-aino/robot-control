@@ -88,13 +88,21 @@ impl core::error::Error for PolicyError {}
 /// make sense of (there is no direction to clamp toward). A non-finite
 /// observation is the sensing-side twin of a stale one: the policy has nothing
 /// trustworthy to act on, so a clamp has nothing to clamp.
-const MUST_ESCALATE: [FaultCategory; 7] = [
+const MUST_ESCALATE: [FaultCategory; 9] = [
     // An open interlock (a person in the area, e-stop path broken) and an
     // exhausted contact-energy budget are stop conditions (SPECS.md 12.2,
     // 12.3), never something a clamp addresses.
     FaultCategory::InterlockOpen,
+    // A person in the exclusion zone is a stop condition of Section 12.3,
+    // and the one fault category that may never be traded against task
+    // progress at all.
+    FaultCategory::PersonInArea,
     FaultCategory::ContactEnergyExceeded,
     FaultCategory::StaleObservation,
+    // An expired operator command: SPECS.md Section 4 requires expiry to
+    // stop motion, and "stale operator input is not held" rules out
+    // continuing with a clamped version of it.
+    FaultCategory::CommandExpired,
     FaultCategory::CommunicationsLost,
     FaultCategory::NonFiniteCommand,
     FaultCategory::NonFiniteObservation,
@@ -102,7 +110,7 @@ const MUST_ESCALATE: [FaultCategory; 7] = [
 ];
 
 /// All fault categories, used to check a policy is total.
-const ALL_CATEGORIES: [FaultCategory; 13] = [
+const ALL_CATEGORIES: [FaultCategory; 15] = [
     FaultCategory::SustainedSaturation,
     FaultCategory::ContactEnergyExceeded,
     FaultCategory::InterlockOpen,
@@ -116,6 +124,8 @@ const ALL_CATEGORIES: [FaultCategory; 13] = [
     FaultCategory::CommunicationsLost,
     FaultCategory::UnauthorizedContact,
     FaultCategory::ActuationNotPermitted,
+    FaultCategory::PersonInArea,
+    FaultCategory::CommandExpired,
 ];
 
 /// A validated, total mapping from fault category to response.
@@ -127,7 +137,7 @@ const ALL_CATEGORIES: [FaultCategory; 13] = [
 /// `ClampAndContinue` for a category in [`MUST_ESCALATE`].
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct FaultPolicy {
-    responses: [Response; 13],
+    responses: [Response; ALL_CATEGORIES.len()],
 }
 
 impl FaultPolicy {
@@ -143,9 +153,10 @@ impl FaultPolicy {
             FaultCategory::OverTemperature
             | FaultCategory::UnauthorizedContact
             | FaultCategory::SustainedSaturation => Response::HoldLastSafeCommand,
-            FaultCategory::ContactEnergyExceeded | FaultCategory::InterlockOpen => {
-                Response::EmergencyStop
-            }
+            FaultCategory::ContactEnergyExceeded
+            | FaultCategory::InterlockOpen
+            | FaultCategory::PersonInArea => Response::EmergencyStop,
+            FaultCategory::CommandExpired => Response::RejectCommand,
             FaultCategory::StaleObservation
             | FaultCategory::NonFiniteObservation
             | FaultCategory::NonFiniteCommand
@@ -158,7 +169,7 @@ impl FaultPolicy {
     /// Builds a policy from a total function, rejecting an assignment that
     /// violates the escalation rule.
     pub fn new(mut assign: impl FnMut(FaultCategory) -> Response) -> Result<Self, PolicyError> {
-        let mut responses = [Response::EmergencyStop; 13];
+        let mut responses = [Response::EmergencyStop; ALL_CATEGORIES.len()];
         for (slot, category) in responses.iter_mut().zip(ALL_CATEGORIES) {
             let response = assign(category);
             if response == Response::ClampAndContinue && MUST_ESCALATE.contains(&category) {
@@ -221,6 +232,7 @@ mod tests {
             FaultCategory::CommunicationsLost,
             FaultCategory::NonFiniteCommand,
             FaultCategory::NonFiniteObservation,
+            FaultCategory::PersonInArea,
         ] {
             let built = FaultPolicy::new(move |category| {
                 if category == bad {
@@ -230,6 +242,28 @@ mod tests {
                 }
             });
             assert!(built.is_err(), "{bad:?} must refuse clamp-and-continue");
+        }
+    }
+
+    /// Every category must have a declared response, and the table is
+    /// sized from `ALL_CATEGORIES`, so a category added without a response
+    /// is a compile-time or test-time failure rather than a silent
+    /// `EmergencyStop` default.
+    #[test]
+    fn the_policy_table_covers_every_category_exactly_once() {
+        let mut seen = ALL_CATEGORIES.to_vec();
+        seen.sort_by_key(|c| format!("{c:?}"));
+        seen.dedup();
+        assert_eq!(seen.len(), ALL_CATEGORIES.len(), "duplicate category");
+        let policy = FaultPolicy::conservative_default();
+        for category in ALL_CATEGORIES {
+            if MUST_ESCALATE.contains(&category) {
+                assert_ne!(
+                    policy.response_for(category),
+                    Response::ClampAndContinue,
+                    "{category:?} must escalate"
+                );
+            }
         }
     }
 

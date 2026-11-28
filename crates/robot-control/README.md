@@ -3,7 +3,8 @@
 The deterministic control runtime of SPECS.md §5, built from this
 workspace's already-qualified pieces. Depends on `robot-types`,
 `robot-model`, `robot-nn`, `robot-hardware`, `robot-supervisor`,
-`robot-perception` and `robot-skills` (now both used).
+`robot-perception`, `robot-skills` (now both used) and `robot-artifacts`
+(for the timing report's bounded TOML).
 
 ## What's here
 
@@ -13,7 +14,8 @@ workspace's already-qualified pieces. Depends on `robot-types`,
 | `operation` | `LoopOperation<P>` hooks (`check_widths`, `before_tick`, `select_action`, `after_tick`), `NoOp`, `SamplingToggle` (deterministic or sampled action), `ExperienceRecorder` (fixed-capacity ordered transition buffer), and tuple composition |
 | `timing` | `TickTiming` (the four distinct quantities of §5), `TimingHistory<N>` (fixed-capacity ring), and `TimingReport`: p50/p95/p99/p99.9/max of compute duration, sensor-to-command age, decision age and deadline margin, each separately, with misses |
 | `tactical` | The tactical tier: `TacticalOperation` runs `robot_skills::selection::Selector` at its own period and publishes timestamped, expiring `Proposal`s. `SkillBank` holds resident experts and runs the proposed skill's expert, or the declared default with no valid proposal. `TacticalConfig::validate` enforces §5.1's tier rules |
-| `incident` | `IncidentRecorder<PRE, POST>`: §5's reserved safety-event channel, fixed pre/post windows, triggers during a capture dropped and counted, never blocking |
+| `incident` | `IncidentRecorder<PRE, POST>`: §5's reserved safety-event channel, fixed pre/post windows, triggers during a capture dropped and counted, never blocking. Driven by the loop: see below |
+| `qualification` | `TimingCollector` and `TimingReport`: a timing qualification run on a real clock, with compute duration, sensor-to-command age and decision age as separate distributions, each carrying its sample size, and `Distribution::is_resolved_at` stating whether a quantile is resolved by the sample at all |
 
 ## Allocation discipline
 
@@ -28,6 +30,64 @@ also honor the allocation-free contract. `ControlLoop::new`
 takes one `ControlLoopConfig` struct rather than eight positional
 parameters; that refactor was clippy's `too_many_arguments` lint, not
 hand-wringing about style, but the result is also just a better call site.
+
+## The loop drives the safety machinery (ADR 0028)
+
+`robot-supervisor` holds the envelope checks of §12.2 — torque-speed and
+thermal derating, saturation counting, per-site contact-energy integration,
+and the requirement that every interlock a mode needs is *reported* closed.
+Until ADR 0028 the loop never called `EnvelopeMonitor::measure`, so on the
+real control path those four checks saw a never-written `NaN` temperature, a
+zero speed, no contact power and whatever interlock set a unit test had last
+written. They could not fire outside a test.
+
+Three things changed, and they are the reason a caller's code must change:
+
+- **`with_safety_taps`** declares which feedback entries carry joint speeds
+  and per-site contact power, and the control period used to integrate
+  energy. `tick` fills preallocated buffers and measures before the command
+  is checked. `envelope_is_fed` reports whether a loop has that feed, so a
+  caller can refuse to activate instead of mistaking quiet for safety.
+- **`set_closed_interlocks` is renewed every tick.** An interlock
+  attestation is a statement about now, not a fact established at startup.
+  A loop that stops renewing stops the robot; the test
+  `a_hardware_mode_stops_when_the_interlock_report_is_not_renewed` asserts
+  it. This is a deliberate break with the previous fixture behaviour, which
+  attested once at construction and then stood forever.
+- **`report_presence`** reports a person inside the exclusion zone (§12.3).
+  It reaches the supervisor as `Fault::PersonInArea`, escalates on its own,
+  and forces the area interlock open; it is never routed to the policy and
+  the policy cannot clear it. The zone's interlock remains the control —
+  this is an independent addition to it, not a perception-based replacement.
+
+The **incident channel** is now wired: every tick is recorded, and a tick
+the supervisor escalates beyond a clamp triggers a capture whose pre-event
+window is the `INCIDENT_PRE` ticks before it and whose post-event window is
+the `INCIDENT_POST` ticks from it. `take_incident` drains the capture off
+the control path; a trigger arriving while one is in progress or unread is
+counted in `dropped_incidents`, never queued.
+
+## The operator and scripted path (§4.7, §4.8)
+
+`submit_command` takes an operator or scripted command, with the instant it
+was *issued* so transport delay counts against its expiry. It writes into
+the same `raw_action` the policy writes and the tick takes the same route:
+supervisor, clamp or escalate, transmit. There is no second set of limits
+and no route to the adapter that skips the supervisor — §12.1 requires the
+supervisor to be reachable on the teleoperation and scripted paths, and the
+cheapest way to guarantee that is to have only one path.
+
+A command's age is checked against the profile's
+`FirmwareContract::command_expiration`, the same number the firmware uses
+to discard it, so host and firmware agree on when a command is dead. An
+expired command escalates *and* is dropped: §4.8 requires both, since
+"stops motion" and "is not held" are two claims. Width and non-finite
+values are refused at submission (`CommandRefused`), where they are
+properties of the message; everything else is the supervisor's to judge.
+
+The hook operation does not run on an operator tick. It is a training
+sampler, and recording an operator's action as the policy's would poison
+the data it collects.
 
 ## The two tiers
 
@@ -65,8 +125,17 @@ flag itself (SPECS.md §4).
 
 - **The opponent-forecast half of the tactical tier.** It belongs to the
   strategy work of §9.4.
-- **A measured qualification run** on designated hardware (row A-15).
-  The report type is here; the numbers need the robot.
+- **A qualification run under representative load, on designated
+  hardware** (row A-15). The harness and the first recorded run now exist
+  — `docs/benchmarks/runtime-timing-2026-11-28.toml`, p99.9 compute
+  duration 55.6 us against the 8 ms objective over 2000 ticks — but the
+  device is a loopback in the same process and nothing competes for the
+  core, so it is an unloaded floor and does not discharge the row. The
+  recorded report says so itself, and keeps a second, contended run whose
+  tail is 37x worse so the dependence on conditions stays visible.
+- **An operator command for the qualification run.** The report is produced
+  by a test, not by a `robot runtime qualify` CLI surface writing a run
+  manifest. That wiring belongs to `robot-cli`.
 
 ## A transmit-gating bug caught before it shipped
 
@@ -81,7 +150,7 @@ stale prior command.
 
 ## Testing
 
-`cargo test -p robot-control`: 46 tests. 36 are the original ones: hw-shadow transmit readback (disabled at construction, nothing sent, a re-enabled flag is a tick fault), loopback feedback and deterministic
+`cargo test -p robot-control`: 64 tests. 36 are the original ones: hw-shadow transmit readback (disabled at construction, nothing sent, a re-enabled flag is a tick fault), loopback feedback and deterministic
 timing, policy/operation plug-in and composition behavior, buffer reuse,
 construction-time width validation, safe supervisor escalation for
 non-finite observations and policy errors, and adapter-error precedence.
@@ -95,3 +164,24 @@ The new ones cover:
 - contact hysteresis and a refused tap;
 - the four-quantity report;
 - incident windows and dropped triggers.
+
+And, from ADR 0028 and the timing work:
+- a hardware mode stopping when the interlock report is not renewed;
+- an escalating tick capturing the window around it, with the triggering
+  tick first in the post-event window and the pre-event window ending on
+  the tick before it;
+- triggers during a capture counted rather than queued;
+- a person in the area stopping an otherwise healthy loop;
+- the envelope feed integrating contact energy until the budget trips;
+- an operator command displacing the policy and still being clamped by the
+  same limits, and the policy driving again once the operator stands down;
+- an expired operator command stopping motion and not being held;
+- a misshapen or non-finite operator command refused at submission;
+- the timing collector: the three quantities kept separate, missed
+  deadlines and the worst margin, a zero margin counting as missed, an
+  error tick failing the run, samples past the reservation dropped and
+  counted rather than allocated, a small sample not resolving p99.9, and
+  the rendered report round-tripping through `robot-artifacts`;
+- the host-clock run itself, which asserts a non-zero duration — the
+  assertion that would have failed for every timing number in this
+  workspace before it existed.

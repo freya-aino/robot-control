@@ -20,6 +20,61 @@ use robot_types::ids::ContactSiteId;
 use robot_types::mode::Interlock;
 use robot_types::units::{Celsius, RadiansPerSecond};
 
+/// The reduced torque and velocity envelope of SPECS.md Section 4.
+///
+/// `hw-supported` "enforces a reduced torque and velocity envelope", and
+/// `Interlock::ReducedEnvelope` is defined as "the reduced envelope is
+/// loaded and enforced by the supervisor". Before this type the interlock
+/// could be reported closed with nothing loaded and nothing enforced: the
+/// supervisor applied the profile's full joint limits in every mode. The
+/// fractions are of each joint's own declared limit, so one envelope
+/// applies to any robot without naming its joints.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ReducedEnvelope {
+    /// Fraction of each joint's effort limit permitted, in `(0, 1]`.
+    pub torque_fraction: f64,
+    /// Fraction of each joint's velocity limit permitted, in `(0, 1]`.
+    pub velocity_fraction: f64,
+}
+
+/// Why a reduced envelope was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReducedEnvelopeError {
+    /// A fraction was not a finite number in `(0, 1]`. A fraction above 1
+    /// would widen the envelope rather than reduce it, and one at or below
+    /// 0 would make the mode useless while reading as a safety measure.
+    FractionOutOfRange,
+}
+
+impl core::fmt::Display for ReducedEnvelopeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::FractionOutOfRange => {
+                write!(
+                    f,
+                    "a reduced-envelope fraction must be finite and in (0, 1]"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for ReducedEnvelopeError {}
+
+impl ReducedEnvelope {
+    /// Builds a reduced envelope, refusing fractions outside `(0, 1]`.
+    pub fn new(torque_fraction: f64, velocity_fraction: f64) -> Result<Self, ReducedEnvelopeError> {
+        let ok = |v: f64| v.is_finite() && v > 0.0 && v <= 1.0;
+        if !ok(torque_fraction) || !ok(velocity_fraction) {
+            return Err(ReducedEnvelopeError::FractionOutOfRange);
+        }
+        Ok(Self {
+            torque_fraction,
+            velocity_fraction,
+        })
+    }
+}
+
 /// Envelope settings.
 #[derive(Clone, Debug)]
 pub struct EnvelopeConfig {

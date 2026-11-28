@@ -84,6 +84,26 @@ pub enum Interlock {
 }
 
 impl Interlock {
+    /// Every interlock.
+    ///
+    /// A report of closed interlocks may name each one at most once, so
+    /// this is also the size a fixed, allocation-free buffer of such a
+    /// report needs — see [`Interlock::COUNT`].
+    pub const ALL: [Self; 9] = [
+        Self::EmergencyStop,
+        Self::TransmitDisableAsserted,
+        Self::SupportFixture,
+        Self::ReducedEnvelope,
+        Self::AreaInterlock,
+        Self::IndependentWatchdog,
+        Self::ContactPermission,
+        Self::IndependentMatchLogger,
+        Self::OperatorPresence,
+    ];
+
+    /// How many distinct interlocks exist.
+    pub const COUNT: usize = Self::ALL.len();
+
     /// The canonical identifier used in records.
     #[must_use]
     pub const fn id(self) -> &'static str {

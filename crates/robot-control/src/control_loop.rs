@@ -15,19 +15,34 @@
 //! the two tiers' timing stays separate (SPECS.md Section 5.1).
 //! `crate::tactical::TacticalOperation` is that tier for the skill router.
 
+use crate::incident::{Incident, IncidentRecorder, TickRecord};
 use crate::operation::{LoopOperation, NoOp, TickView, WidthMismatch};
 use crate::timing::TickTiming;
 use robot_hardware::device::HardwareAdapter;
 use robot_nn::mlp::{Mlp, MlpError, Scratch};
 use robot_nn::policy::Policy;
 use robot_perception::contact::ContactClassifier;
+use robot_supervisor::fault::PresenceSource;
 use robot_supervisor::policy::Response;
 use robot_supervisor::supervisor::{FreshnessLimits, Supervisor, TickInput};
 use robot_types::ids::ContactSiteId;
-use robot_types::mode::OperatingMode;
+use robot_types::mode::{ControlSource, Interlock, OperatingMode};
 use robot_types::obs::{Normalizer, VectorError};
 use robot_types::time::{Duration, MonotonicClock, Timestamp};
 use robot_types::units::{Celsius, Newtons};
+
+/// Ticks of pre-event context an incident capture keeps.
+///
+/// Fixed here rather than exposed as a const generic on [`ControlLoop`]:
+/// SPECS.md Section 5 requires the buffer to be *bounded*, not tunable, and
+/// a third const parameter on the loop would force every caller to name a
+/// window they have no basis to choose. At a 1 kHz control rate this is
+/// 64 ms before the trigger and 32 ms after.
+pub const INCIDENT_PRE: usize = 64;
+
+/// Ticks of post-event context an incident capture keeps. See
+/// [`INCIDENT_PRE`].
+pub const INCIDENT_POST: usize = 32;
 
 /// Why a tick could not run to completion.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,6 +99,46 @@ impl core::fmt::Display for TickError {
 
 impl core::error::Error for TickError {}
 
+/// Why an operator or scripted command was refused at submission.
+///
+/// Submission is the right place for these two: a width or a `NaN` is a
+/// property of the message, knowable without a tick, and refusing it here
+/// keeps the operator path's failures distinct from the robot's. Everything
+/// else about the command — limits, mode authority, expiry — is checked by
+/// the supervisor on the tick that applies it, because SPECS.md Section
+/// 12.1 requires the supervisor to be reachable on the teleoperation and
+/// scripted paths too, not bypassed by an earlier check that looks similar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CommandRefused {
+    /// The command's width differs from the loop's action width.
+    Width {
+        /// The loop's action width.
+        expected: usize,
+        /// The width submitted.
+        found: usize,
+    },
+    /// A commanded value was NaN or infinite.
+    NotFinite {
+        /// Index of the first non-finite component.
+        index: usize,
+    },
+}
+
+impl core::fmt::Display for CommandRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Width { expected, found } => {
+                write!(f, "command width {found}, loop commands {expected} joints")
+            }
+            Self::NotFinite { index } => {
+                write!(f, "command component {index} is not finite")
+            }
+        }
+    }
+}
+
+impl core::error::Error for CommandRefused {}
+
 /// Why a [`ControlLoop`] could not be built from its parts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ConfigError {
@@ -114,6 +169,14 @@ pub enum ConfigError {
         /// The adapter's width.
         found: usize,
     },
+    /// The safety taps declared a joint-speed count other than the
+    /// supervisor's width.
+    SafetyTapWidth {
+        /// The supervisor's actuated-joint count.
+        expected: usize,
+        /// The number of joint-speed taps declared.
+        found: usize,
+    },
     /// A sensor tap indexes past the feedback width.
     SensorTap {
         /// The tap index.
@@ -139,6 +202,12 @@ impl core::fmt::Display for ConfigError {
                 write!(
                     f,
                     "sensor tap index {index} is past the feedback width {width}"
+                )
+            }
+            Self::SafetyTapWidth { expected, found } => {
+                write!(
+                    f,
+                    "{found} joint-speed taps, supervisor has {expected} actuated joints"
                 )
             }
             Self::Normalizer { expected, found } => {
@@ -204,8 +273,8 @@ pub struct ControlLoop<
     scratch: Scratch,
     normalizer: Normalizer,
     supervisor: Supervisor<N>,
-    adapter: A,
-    clock: C,
+    pub(crate) adapter: A,
+    pub(crate) clock: C,
     mode: OperatingMode,
     budget: Duration,
     observation_freshness_limit: Duration,
@@ -224,6 +293,36 @@ pub struct ControlLoop<
     contact_taps: Vec<(ContactSiteId, usize, ContactClassifier)>,
     active_contacts: Vec<ContactSiteId>,
     permitted_contacts: Vec<ContactSiteId>,
+
+    // Area presence, set between ticks by the area-control path (SPECS.md
+    // Section 12.3). It is deliberately not read from the feedback vector:
+    // the exclusion zone is not a robot sensor, and a presence report must
+    // survive a dead or lying adapter.
+    presence: Option<PresenceSource>,
+
+    // The envelope feed (SPECS.md Section 12.2). Without it the
+    // supervisor's thermal derating, saturation, contact-energy and
+    // interlock checks have no measurements and silently never fire, so
+    // the loop fills these buffers every tick and hands them to the
+    // monitor before the command is checked.
+    speed_taps: Vec<usize>,
+    joint_speeds: Vec<f64>,
+    power_taps: Vec<(ContactSiteId, usize)>,
+    contact_power: Vec<(ContactSiteId, f64)>,
+    closed_interlocks: Vec<Interlock>,
+    tick_period: Duration,
+
+    // The operator and scripted command path (SPECS.md Sections 4.7 and
+    // 4.8). Preallocated; a standing `operator_stamp` means a submitted
+    // command is pending, and it is cleared when the command expires so
+    // stale operator input is not held.
+    operator_command: Vec<f64>,
+    operator_stamp: Option<Timestamp>,
+    operator_source: ControlSource,
+
+    // The reserved safety-event channel (SPECS.md Section 5).
+    incidents: IncidentRecorder<INCIDENT_PRE, INCIDENT_POST>,
+    tick_index: u64,
 }
 
 /// Which feedback entries carry supervisor inputs.
@@ -243,6 +342,30 @@ pub struct SensorTaps {
     pub contacts: Vec<(ContactSiteId, usize, ContactClassifier)>,
     /// Sites the current mode permits to be in contact.
     pub permitted_contacts: Vec<ContactSiteId>,
+}
+
+/// Which feedback entries carry the supervisor's envelope measurements.
+///
+/// SPECS.md Section 12.2 requires the torque-speed, thermal, saturation and
+/// contact-energy checks to be enforced outside the learned component. The
+/// supervisor's `EnvelopeMonitor` does that, but only from measurements it
+/// is given: before these taps existed the loop never called `measure`, so
+/// on the real control path every one of those checks saw a zero speed, a
+/// `NaN` temperature and no contact power.
+#[derive(Clone, Debug)]
+pub struct SafetyTaps {
+    /// Feedback indices of joint speeds, radians per second, in
+    /// actuated-joint order. Either empty, or exactly as long as the
+    /// supervisor's width.
+    pub joint_speeds: Vec<usize>,
+    /// Contact sites and the feedback index of each one's contact power,
+    /// watts.
+    pub contact_power: Vec<(ContactSiteId, usize)>,
+    /// The control period, used to integrate contact power into energy.
+    pub tick_period: Duration,
+    /// Interlocks reported closed at activation. Updated between ticks with
+    /// [`ControlLoop::set_closed_interlocks`].
+    pub closed_interlocks: Vec<Interlock>,
 }
 
 impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy>
@@ -351,6 +474,18 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
             contact_taps: Vec::new(),
             active_contacts: Vec::new(),
             permitted_contacts: Vec::new(),
+            presence: None,
+            speed_taps: Vec::new(),
+            joint_speeds: Vec::new(),
+            power_taps: Vec::new(),
+            contact_power: Vec::new(),
+            closed_interlocks: Vec::with_capacity(Interlock::COUNT),
+            tick_period: Duration::ZERO,
+            operator_command: vec![0.0; action_width],
+            operator_stamp: None,
+            operator_source: ControlSource::Policy,
+            incidents: IncidentRecorder::new(),
+            tick_index: 0,
         })
     }
 
@@ -400,6 +535,192 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
         &self.active_contacts
     }
 
+    /// Reports a person inside the exclusion zone, or clears the report.
+    ///
+    /// SPECS.md Section 12.3: a human entering the zone is a violation, not
+    /// a target. The report reaches the supervisor as
+    /// [`robot_supervisor::fault::Fault::PersonInArea`] on the next tick and
+    /// forces the area interlock open; it is never routed to the policy, and
+    /// the policy cannot clear it.
+    pub fn report_presence(&mut self, source: Option<PresenceSource>) {
+        self.presence = source;
+    }
+
+    /// The presence report currently standing.
+    #[must_use]
+    pub fn presence(&self) -> Option<PresenceSource> {
+        self.presence
+    }
+
+    /// Wires the supervisor's envelope measurements into the loop.
+    ///
+    /// Taps that index past the feedback width, or a joint-speed count
+    /// other than the supervisor's width, are refused here rather than on
+    /// the first tick. A loop built without this call leaves the envelope
+    /// monitor unfed, which is why [`ControlLoop::tick`] reports the
+    /// condition through [`ControlLoop::envelope_is_fed`] instead of
+    /// pretending the checks ran.
+    pub fn with_safety_taps(mut self, taps: SafetyTaps) -> Result<Self, ConfigError> {
+        let width = self.feedback.len();
+        if let Some(&i) = taps
+            .joint_speeds
+            .iter()
+            .chain(taps.contact_power.iter().map(|(_, i)| i))
+            .find(|&&i| i >= width)
+        {
+            return Err(ConfigError::SensorTap { index: i, width });
+        }
+        let expected = self.supervisor.width();
+        if !taps.joint_speeds.is_empty() && taps.joint_speeds.len() != expected {
+            return Err(ConfigError::SafetyTapWidth {
+                expected,
+                found: taps.joint_speeds.len(),
+            });
+        }
+        self.joint_speeds = vec![0.0; taps.joint_speeds.len()];
+        self.contact_power = taps
+            .contact_power
+            .iter()
+            .map(|(site, _)| (*site, 0.0))
+            .collect();
+        self.closed_interlocks.clear();
+        for i in taps.closed_interlocks.into_iter().take(Interlock::COUNT) {
+            self.closed_interlocks.push(i);
+        }
+        self.speed_taps = taps.joint_speeds;
+        self.power_taps = taps.contact_power;
+        self.tick_period = taps.tick_period;
+        Ok(self)
+    }
+
+    /// Updates the interlocks reported closed, between ticks.
+    ///
+    /// Reported by the area-control and e-stop path, not by the policy. The
+    /// buffer is preallocated, so a report longer than
+    /// [`Interlock::COUNT`] is truncated rather than allocating; it cannot
+    /// be longer without repeating an interlock.
+    pub fn set_closed_interlocks(&mut self, closed: &[Interlock]) {
+        self.closed_interlocks.clear();
+        for i in closed.iter().take(self.closed_interlocks.capacity()) {
+            self.closed_interlocks.push(*i);
+        }
+    }
+
+    /// Submits an operator or scripted command, to be applied from the
+    /// next tick until it expires.
+    ///
+    /// SPECS.md Section 4.7: teleoperation and scripted control are "bound
+    /// by the same envelope and supervisor as the enclosing hardware
+    /// mode". That is why this writes into the same `raw_action` the policy
+    /// writes and then takes the same path: supervisor, clamp or escalate,
+    /// transmit. There is no route from here to the adapter that skips the
+    /// supervisor, and the loop holds no second set of limits.
+    ///
+    /// The command carries the instant it was *issued*, not the instant it
+    /// arrived, so transport delay counts against its expiry
+    /// (Section 4.8). Allocates nothing: the values are copied into a
+    /// buffer sized at construction.
+    pub fn submit_command(
+        &mut self,
+        values: &[f64],
+        issued: Timestamp,
+        source: ControlSource,
+    ) -> Result<(), CommandRefused> {
+        if values.len() != self.operator_command.len() {
+            return Err(CommandRefused::Width {
+                expected: self.operator_command.len(),
+                found: values.len(),
+            });
+        }
+        if let Some(index) = values.iter().position(|v| !v.is_finite()) {
+            return Err(CommandRefused::NotFinite { index });
+        }
+        self.operator_command.copy_from_slice(values);
+        self.operator_stamp = Some(issued);
+        self.operator_source = source;
+        Ok(())
+    }
+
+    /// Discards any pending operator or scripted command.
+    ///
+    /// The operator's own way of standing down, and what the loop does to
+    /// an expired command itself: Section 4.8 requires stale operator
+    /// input not to be held.
+    pub fn clear_command(&mut self) {
+        self.operator_stamp = None;
+    }
+
+    /// Whether an operator or scripted command is pending.
+    #[must_use]
+    pub fn command_pending(&self) -> bool {
+        self.operator_stamp.is_some()
+    }
+
+    /// Whether this loop feeds the supervisor's envelope monitor.
+    ///
+    /// False when the supervisor has a monitor that nothing measures into:
+    /// the thermal, saturation and contact-energy checks would then never
+    /// fire. A caller activating a hardware mode should refuse on a false
+    /// here rather than treat the quiet as safety.
+    #[must_use]
+    pub fn envelope_is_fed(&self) -> bool {
+        !self.speed_taps.is_empty() || !self.power_taps.is_empty()
+    }
+
+    /// Takes a completed incident capture, freeing the channel.
+    ///
+    /// Called off the control thread: the capture is drained between ticks
+    /// by whatever writes incident records, and a trigger arriving while a
+    /// capture is still waiting is counted in
+    /// [`ControlLoop::dropped_incidents`] rather than queued (SPECS.md
+    /// Section 5: log overflow must never block actuation).
+    pub fn take_incident(&mut self) -> Option<Incident<INCIDENT_PRE, INCIDENT_POST>> {
+        self.incidents.take()
+    }
+
+    /// Incident triggers dropped because the channel was busy.
+    #[must_use]
+    pub fn dropped_incidents(&self) -> u64 {
+        self.incidents.dropped()
+    }
+
+    /// Feeds this tick's measurements to the supervisor's envelope monitor.
+    ///
+    /// Reads the tapped feedback entries into the preallocated buffers and
+    /// hands them over; allocates nothing. The borrow is split by
+    /// destructuring `self`, because the monitor lives inside the
+    /// supervisor and the measurements live beside it.
+    fn feed_envelope(&mut self) {
+        let Self {
+            supervisor,
+            feedback,
+            temperatures,
+            speed_taps,
+            joint_speeds,
+            power_taps,
+            contact_power,
+            closed_interlocks,
+            tick_period,
+            ..
+        } = self;
+        for (slot, &i) in joint_speeds.iter_mut().zip(speed_taps.iter()) {
+            *slot = feedback[i];
+        }
+        for (slot, &(_, i)) in contact_power.iter_mut().zip(power_taps.iter()) {
+            slot.1 = feedback[i];
+        }
+        let dt = tick_period.as_secs_f64();
+        if let Some(monitor) = supervisor.envelope_mut() {
+            monitor.measure(
+                joint_speeds,
+                temperatures,
+                contact_power,
+                dt,
+                closed_interlocks,
+            );
+        }
+    }
+
     fn read_sensors(&mut self) {
         self.temperatures.clear();
         for &i in &self.temperature_taps {
@@ -422,6 +743,8 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
         &mut self,
         now: Timestamp,
         observation_age: Option<Duration>,
+        source: ControlSource,
+        command_age: Option<Duration>,
     ) -> Result<Response, TickError> {
         let comms_age = self.adapter.link_age(now).unwrap_or(Duration::ZERO);
         let supervisor_input = TickInput {
@@ -432,6 +755,9 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
             temperatures: &self.temperatures,
             active_contacts: &self.active_contacts,
             permitted_contacts: &self.permitted_contacts,
+            presence: self.presence,
+            source,
+            command_age,
         };
         let response: Response = self
             .supervisor
@@ -479,7 +805,7 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
         now: Timestamp,
         observation_age: Option<Duration>,
         index: usize,
-    ) -> Result<(), TickError> {
+    ) -> Result<Response, TickError> {
         let supervisor_input = TickInput {
             mode: self.mode,
             observation_age: observation_age
@@ -488,11 +814,80 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
             temperatures: &self.temperatures,
             active_contacts: &self.active_contacts,
             permitted_contacts: &self.permitted_contacts,
+            presence: self.presence,
+            source: self.operator_source_now(),
+            command_age: None,
         };
-        self.supervisor
+        let response = self
+            .supervisor
             .reject_observation(&supervisor_input, index, &mut self.command)
             .map_err(TickError::Supervisor)?;
-        self.transmit(now)
+        self.transmit(now)?;
+        Ok(response)
+    }
+
+    /// The timing of a tick that ended early: the compute duration measured
+    /// to this point, with no sensor-to-command or decision age, because no
+    /// command was computed from a usable observation. Reported this way
+    /// rather than as zero, which would read as a fast tick.
+    fn partial_timing(&self, compute_start: Timestamp) -> TickTiming {
+        let (compute_duration, _) = self
+            .clock
+            .now()
+            .since(compute_start)
+            .unwrap_or((Duration::ZERO, Duration::ZERO));
+        TickTiming {
+            compute_duration,
+            sensor_to_command_age: None,
+            decision_age: None,
+            deadline_margin: self.budget - compute_duration,
+        }
+    }
+
+    /// The source that would produce this tick's command: the operator or
+    /// script while one is pending, the policy otherwise.
+    fn operator_source_now(&self) -> ControlSource {
+        if self.operator_stamp.is_some() {
+            self.operator_source
+        } else {
+            ControlSource::Policy
+        }
+    }
+
+    /// The age of the pending operator command at `now`.
+    ///
+    /// A stamp the clock cannot subtract — a different clock, or an instant
+    /// in the future — is reported as one nanosecond past expiry rather
+    /// than as unknown or as zero: an unreadable age is the case the expiry
+    /// rule exists for, and reading it as fresh would fail open.
+    fn command_age_at(&self, now: Timestamp) -> Option<Duration> {
+        let issued = self.operator_stamp?;
+        Some(
+            now.since(issued)
+                .ok()
+                .map(|(age, _)| age)
+                .unwrap_or(self.supervisor.command_expiration() + Duration::from_nanos(1)),
+        )
+    }
+
+    /// Records the tick on the reserved safety-event channel, triggering a
+    /// capture when the supervisor escalated beyond a clamp.
+    ///
+    /// SPECS.md Section 5: the channel is reserved and the buffer bounded,
+    /// so a trigger that arrives while a capture is in progress or unread
+    /// is counted and discarded rather than queued — recording must never
+    /// delay actuation. The trigger precedes the record, so the triggering
+    /// tick is the first of the post-event window.
+    fn note_tick(&mut self, timing: TickTiming, response: Response) {
+        if response != Response::ClampAndContinue {
+            self.incidents.trigger(response.id(), self.tick_index);
+        }
+        self.incidents.record(TickRecord {
+            tick: self.tick_index,
+            timing,
+            response,
+        });
+        self.tick_index = self.tick_index.wrapping_add(1);
     }
 
     /// Runs one control tick: poll, infer, supervise, transmit.
@@ -525,6 +920,7 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
             self.last_feedback_time = Some(header.timestamp);
         }
         self.read_sensors();
+        self.feed_envelope();
 
         let observation_age = match self.last_feedback_time {
             Some(t) => now.since(t).ok().map(|(age, _)| age),
@@ -537,13 +933,52 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
         {
             return Err(match error {
                 VectorError::NotFinite { index } => {
-                    self.escalate_unusable_observation(now, observation_age, index)?;
+                    let response =
+                        self.escalate_unusable_observation(now, observation_age, index)?;
+                    let timing = self.partial_timing(compute_start);
+                    self.note_tick(timing, response);
                     TickError::NonFiniteObservation { index }
                 }
                 _ => TickError::ObservationWidth {
                     width: self.feedback.len(),
                 },
             });
+        }
+
+        // An operator or scripted command, while one is pending, is what
+        // this tick applies. The hook operation does not run on such a
+        // tick: it is a training sampler, and recording an operator's
+        // action as the policy's would poison the data it collects.
+        let command_age = self.command_age_at(now);
+        if let Some(age) = command_age {
+            let source = self.operator_source;
+            self.raw_action.copy_from_slice(&self.operator_command);
+            let response =
+                self.supervise_and_transmit(now, observation_age, source, command_age)?;
+            if age > self.supervisor.command_expiration() {
+                // Section 4.8: stale operator input is not held. The
+                // supervisor has already escalated this tick; dropping the
+                // command stops it being applied again on the next one.
+                self.operator_stamp = None;
+            }
+            let compute_end = self.clock.now();
+            let (compute_duration, _) = compute_end
+                .since(compute_start)
+                .unwrap_or((Duration::ZERO, Duration::ZERO));
+            let timing = TickTiming {
+                compute_duration,
+                sensor_to_command_age: match self.last_feedback_time {
+                    Some(t) => compute_end.since(t).ok().map(|(age, _)| age),
+                    None => None,
+                },
+                // The operator is the upper tier on this tick, so the
+                // command's own age is this tick's decision age in the
+                // sense of SPECS.md Section 5.1.
+                decision_age: Some(age),
+                deadline_margin: self.budget - compute_duration,
+            };
+            self.note_tick(timing, response);
+            return Ok(timing);
         }
 
         self.operation.observe_time(now);
@@ -559,12 +994,16 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
                 // A failed policy produced no usable action: supervise it as a
                 // non-finite command so the declared safe response is sent.
                 self.raw_action.fill(f64::NAN);
-                self.supervise_and_transmit(now, observation_age)?;
+                let response =
+                    self.supervise_and_transmit(now, observation_age, ControlSource::Policy, None)?;
+                let timing = self.partial_timing(compute_start);
+                self.note_tick(timing, response);
                 return Err(TickError::Policy(error));
             }
         };
 
-        let response = self.supervise_and_transmit(now, observation_age)?;
+        let response =
+            self.supervise_and_transmit(now, observation_age, ControlSource::Policy, None)?;
         self.operation.after_tick(&TickView {
             observation: &self.normalized,
             raw_action: &self.raw_action,
@@ -582,17 +1021,19 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
             None => None,
         };
 
-        Ok(TickTiming {
+        let timing = TickTiming {
             compute_duration,
             sensor_to_command_age,
             decision_age: self.operation.decision_age(compute_end),
             deadline_margin: self.budget - compute_duration,
-        })
+        };
+        self.note_tick(timing, response);
+        Ok(timing)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use robot_hardware::device::AdapterError;
     use robot_hardware::loopback::LoopbackDevice;
@@ -602,14 +1043,14 @@ mod tests {
     use robot_supervisor::supervisor::CommandKind;
     use robot_types::time::{ClockId, SteppedClock, Timestamp};
 
-    fn identity_policy() -> Mlp {
+    pub(crate) fn identity_policy() -> Mlp {
         let layer = Linear::new(2, 2, vec![1.0, 0.0, 0.0, 1.0], vec![0.0, 0.0]).unwrap();
         Mlp::new(vec![layer], vec![Activation::Identity]).unwrap()
     }
 
     /// A minimal two-joint profile, just enough for `Supervisor::new` to
     /// extract limits from. Not a claim about any real robot.
-    fn two_joint_profile() -> robot_model::profile::RobotProfile {
+    pub(crate) fn two_joint_profile() -> robot_model::profile::RobotProfile {
         use robot_model::actuator::{
             ActuatorSpec, PdGains, ThermalLimits, TorqueSpeedEnvelope, Transmission,
         };
@@ -692,7 +1133,7 @@ mod tests {
     /// A supervisor whose envelope monitor attests the mode's required
     /// interlocks closed: without one, a hardware mode is (correctly)
     /// refused with `InterlockOpen` on every tick.
-    fn attested_supervisor(
+    pub(crate) fn attested_supervisor(
         profile: &robot_model::profile::RobotProfile,
         mode: OperatingMode,
     ) -> Supervisor<8> {
@@ -714,7 +1155,11 @@ mod tests {
                 max_saturated_ticks: u32::MAX,
                 contact_budgets: Vec::new(),
             },
-        ));
+        ))
+        // `hw-supported` requires `Interlock::ReducedEnvelope`, which the
+        // supervisor will not report closed unless an envelope is actually
+        // loaded. Half of the profile's torque and velocity limits.
+        .with_reduced_envelope(robot_supervisor::envelope::ReducedEnvelope::new(0.5, 0.5).unwrap());
         s.envelope_mut().unwrap().measure(
             &[0.0, 0.0],
             &[Celsius(25.0), Celsius(25.0)],
@@ -723,6 +1168,17 @@ mod tests {
             mode.required_interlocks(),
         );
         s
+    }
+
+    /// A loop whose interlocks are attested on every tick, which is what
+    /// SPECS.md Section 12.2 requires: before the loop fed the envelope
+    /// monitor, the attestation in `attested_supervisor` was made once at
+    /// construction and then stood forever, so a loop could run a hardware
+    /// mode for an hour on an interlock report taken before it started.
+    fn build_attested_loop() -> ControlLoop<LoopbackDevice, SteppedClock, 8> {
+        let mut loop_ = build_loop();
+        loop_.set_closed_interlocks(OperatingMode::HwSupported.required_interlocks());
+        loop_
     }
 
     fn build_loop() -> ControlLoop<LoopbackDevice, SteppedClock, 8> {
@@ -1189,9 +1645,337 @@ mod tests {
         }
     }
 
+    /// SPECS.md Section 4.7: teleoperation and scripted control are bound
+    /// by the same envelope and supervisor as the enclosing hardware mode.
+    /// The operator's command displaces the policy's, and takes the same
+    /// path to the device.
+    #[test]
+    fn an_operator_command_displaces_the_policy_and_is_still_supervised() {
+        let mut loop_ = build_attested_loop();
+        nominal_tick(&mut loop_);
+        assert_eq!(loop_.command, vec![0.1, -0.1], "the policy's own output");
+
+        let issued = loop_.clock.now();
+        loop_
+            .submit_command(&[0.4, -0.4], issued, ControlSource::Teleoperation)
+            .unwrap();
+        assert!(loop_.command_pending());
+        nominal_tick(&mut loop_);
+        assert_eq!(
+            loop_.command,
+            vec![0.4, -0.4],
+            "the operator's command, not the policy's"
+        );
+
+        // And it is clamped by the same limits: the fixture's position
+        // range is [-3, 3] rad, so an out-of-range operator command is
+        // clamped exactly as a policy command would be, not passed through.
+        loop_
+            .submit_command(&[9.0, -9.0], loop_.clock.now(), ControlSource::Scripted)
+            .unwrap();
+        nominal_tick(&mut loop_);
+        assert_eq!(loop_.command, vec![3.0, -3.0]);
+
+        loop_.clear_command();
+        assert!(!loop_.command_pending());
+        nominal_tick(&mut loop_);
+        assert_ne!(
+            loop_.command,
+            vec![3.0, -3.0],
+            "with the operator stood down its command is no longer applied"
+        );
+        assert_eq!(
+            loop_.command, loop_.raw_action,
+            "the policy's own action drives the tick again"
+        );
+    }
+
+    /// SPECS.md Section 4.8: command expiry stops motion, and stale
+    /// operator input is not held. The loop drops the command rather than
+    /// re-applying it on the next tick.
+    #[test]
+    fn an_expired_operator_command_stops_motion_and_is_not_held() {
+        use robot_supervisor::fault::Fault;
+
+        let mut loop_ = build_attested_loop();
+        let issued = loop_.clock.now();
+        loop_
+            .submit_command(&[0.4, -0.4], issued, ControlSource::Teleoperation)
+            .unwrap();
+
+        // The profile's firmware expiry is 100 ms; step the clock past it.
+        loop_.clock.advance(Duration::from_millis(101));
+        nominal_tick(&mut loop_);
+        assert_eq!(loop_.command, vec![0.0, 0.0], "expiry stops motion");
+        assert!(loop_
+            .supervisor_log()
+            .entries()
+            .iter()
+            .flatten()
+            .any(|f| matches!(f, Fault::CommandExpired { .. })));
+        assert!(
+            !loop_.command_pending(),
+            "the stale command is dropped, not held"
+        );
+
+        // The next tick is the policy's again: no expiry fault, because
+        // there is no longer a command to be stale. (The commanded values
+        // are not asserted here: the loopback device still holds the echo
+        // of the stop this loop transmitted, so the next observation is
+        // that stop, not the value just submitted.)
+        nominal_tick(&mut loop_);
+        assert!(!loop_
+            .supervisor_log()
+            .entries()
+            .iter()
+            .flatten()
+            .any(|f| matches!(f, Fault::CommandExpired { .. })));
+    }
+
+    /// A malformed command is refused at submission, where it is a
+    /// property of the message, rather than reaching the tick path.
+    #[test]
+    fn a_misshapen_or_non_finite_operator_command_is_refused_at_submission() {
+        let mut loop_ = build_attested_loop();
+        let now = loop_.clock.now();
+        assert_eq!(
+            loop_.submit_command(&[0.1], now, ControlSource::Teleoperation),
+            Err(CommandRefused::Width {
+                expected: 2,
+                found: 1
+            })
+        );
+        assert_eq!(
+            loop_.submit_command(&[0.1, f64::NAN], now, ControlSource::Teleoperation),
+            Err(CommandRefused::NotFinite { index: 1 })
+        );
+        assert!(
+            !loop_.command_pending(),
+            "a refused command leaves nothing pending"
+        );
+    }
+
+    /// SPECS.md Section 12.2 requires every interlock a mode needs to be
+    /// *reported* closed, which is a per-tick statement about now, not a
+    /// fact established once at startup. A loop that stops renewing the
+    /// report must stop the robot.
+    #[test]
+    fn a_hardware_mode_stops_when_the_interlock_report_is_not_renewed() {
+        use robot_supervisor::fault::Fault;
+
+        let mut loop_ = build_loop();
+        loop_
+            .adapter
+            .send_command(&[0.1, -0.1], loop_.clock.now())
+            .unwrap();
+        loop_.tick().unwrap();
+        assert_eq!(
+            loop_.command,
+            vec![0.0, 0.0],
+            "no interlock report this tick, so hw-supported cannot run"
+        );
+        assert!(loop_
+            .supervisor_log()
+            .entries()
+            .iter()
+            .flatten()
+            .any(|f| matches!(f, Fault::InterlockOpen { .. })));
+    }
+
+    /// One nominal tick: fresh feedback and a renewed interlock report.
+    /// Both are needed — with nothing pending the loopback device reports no
+    /// feedback header, the observation reads as stale, and the supervisor
+    /// escalates, which would make every tick an incident.
+    fn nominal_tick(loop_: &mut ControlLoop<LoopbackDevice, SteppedClock, 8>) {
+        loop_.set_closed_interlocks(OperatingMode::HwSupported.required_interlocks());
+        let now = loop_.clock.now();
+        loop_.adapter.send_command(&[0.1, -0.1], now).unwrap();
+        loop_.tick().unwrap();
+    }
+
+    /// The channel of SPECS.md Section 5, end to end: a tick the supervisor
+    /// escalates freezes the preceding window and collects the following
+    /// one, and the capture is drained off the control path.
+    #[test]
+    fn an_escalating_tick_captures_the_window_around_it() {
+        let mut loop_ = build_attested_loop();
+        for _ in 0..4 {
+            nominal_tick(&mut loop_);
+            assert_eq!(loop_.command, vec![0.1, -0.1], "this tick is nominal");
+        }
+        assert!(
+            loop_.take_incident().is_none(),
+            "nominal ticks trigger nothing"
+        );
+        assert_eq!(loop_.dropped_incidents(), 0);
+
+        // A person in the exclusion zone: an emergency stop, and the tick
+        // the capture is anchored on.
+        loop_.report_presence(Some(PresenceSource::AreaSensor));
+        nominal_tick(&mut loop_);
+        let trigger_tick = loop_.tick_index - 1;
+        loop_.report_presence(None);
+
+        for _ in 0..INCIDENT_POST {
+            nominal_tick(&mut loop_);
+        }
+
+        let incident = loop_.take_incident().expect("the capture completed");
+        assert_eq!(incident.reason, Response::EmergencyStop.id());
+        assert_eq!(incident.at_tick, trigger_tick);
+        let before: Vec<u64> = incident.before.iter().flatten().map(|r| r.tick).collect();
+        let after: Vec<u64> = incident.after.iter().flatten().map(|r| r.tick).collect();
+        assert_eq!(
+            before.last().copied(),
+            Some(trigger_tick - 1),
+            "the pre-event window ends on the tick before the trigger"
+        );
+        assert_eq!(
+            after.first().copied(),
+            Some(trigger_tick),
+            "the triggering tick is the first of the post-event window"
+        );
+        assert_eq!(after.len(), INCIDENT_POST);
+        assert_eq!(
+            incident.after[0].map(|r| r.response),
+            Some(Response::EmergencyStop),
+            "the captured record carries the response that triggered it"
+        );
+        assert!(loop_.take_incident().is_none(), "the channel is freed");
+    }
+
+    /// Section 5 again: "Log overflow must never block actuation; emit
+    /// dropped-record counts." A standing fault triggers on every tick; the
+    /// channel holds one capture and counts the rest.
+    #[test]
+    fn triggers_arriving_during_a_capture_are_counted_not_queued() {
+        let mut loop_ = build_attested_loop();
+        loop_.report_presence(Some(PresenceSource::Operator));
+        for _ in 0..8 {
+            nominal_tick(&mut loop_);
+        }
+        assert!(
+            loop_.dropped_incidents() >= 7,
+            "one capture, the rest counted: {}",
+            loop_.dropped_incidents()
+        );
+    }
+
+    /// A presence report is not a policy input: it reaches the supervisor
+    /// and stops the robot while the observation and the policy are
+    /// perfectly healthy.
+    #[test]
+    fn a_person_in_the_area_stops_an_otherwise_healthy_loop() {
+        use robot_supervisor::fault::Fault;
+
+        let mut loop_ = build_attested_loop();
+        nominal_tick(&mut loop_);
+        assert_eq!(loop_.command, vec![0.1, -0.1]);
+
+        loop_.report_presence(Some(PresenceSource::BoundaryContact));
+        nominal_tick(&mut loop_);
+        assert_eq!(loop_.command, vec![0.0, 0.0]);
+        assert_eq!(loop_.presence(), Some(PresenceSource::BoundaryContact));
+        assert!(loop_
+            .supervisor_log()
+            .entries()
+            .iter()
+            .flatten()
+            .any(|f| matches!(f, Fault::PersonInArea { .. })));
+    }
+
+    /// The envelope feed of SPECS.md Section 12.2: contact energy is
+    /// integrated from measured power by the supervisor, outside the
+    /// policy, and trips its budget. Before the loop fed the monitor this
+    /// check could not fire at all on the control path.
+    #[test]
+    fn the_envelope_feed_integrates_contact_energy_until_the_budget_trips() {
+        use robot_supervisor::envelope::{EnvelopeConfig, EnvelopeMonitor};
+        use robot_supervisor::fault::Fault;
+        use robot_types::units::Celsius;
+
+        let profile = two_joint_profile();
+        let site = ContactSiteId::new(1);
+        let mode = OperatingMode::HwSupported;
+        let mut supervisor = Supervisor::<8>::new(
+            &profile,
+            FaultPolicy::conservative_default(),
+            FreshnessLimits {
+                observation: Duration::from_millis(50),
+                comms: Duration::from_millis(100),
+            },
+            CommandKind::Position,
+        )
+        .with_envelope(EnvelopeMonitor::new(
+            &profile,
+            EnvelopeConfig {
+                derate_start: 0.9,
+                max_saturated_ticks: u32::MAX,
+                // 2 mJ: two ticks of 1 W over a 1 ms period.
+                contact_budgets: vec![(site, 0.002)],
+            },
+        ));
+        supervisor.envelope_mut().unwrap().measure(
+            &[0.0, 0.0],
+            &[Celsius(25.0), Celsius(25.0)],
+            &[],
+            0.0,
+            mode.required_interlocks(),
+        );
+        let mut loop_ = ControlLoop::new(ControlLoopConfig {
+            policy: identity_policy(),
+            normalizer: Normalizer::new(2, 5.0),
+            supervisor,
+            adapter: LoopbackDevice::new(2, 0),
+            clock: SteppedClock::new(0, ClockId::Simulation),
+            mode,
+            budget: Duration::from_millis(8),
+            freshness: FreshnessLimits {
+                observation: Duration::from_millis(50),
+                comms: Duration::from_millis(100),
+            },
+        })
+        .with_safety_taps(SafetyTaps {
+            joint_speeds: vec![0, 1],
+            // Feedback entry 0 doubles as the site's contact power in this
+            // fixture; the loopback device echoes the command, so the
+            // commanded value is the measured watts on the next tick.
+            contact_power: vec![(site, 0)],
+            tick_period: Duration::from_millis(1),
+            closed_interlocks: mode.required_interlocks().to_vec(),
+        })
+        .unwrap();
+        assert!(loop_.envelope_is_fed());
+
+        let mut tripped = None;
+        for tick in 0..6 {
+            loop_.set_closed_interlocks(mode.required_interlocks());
+            loop_
+                .adapter
+                .send_command(&[1.0, 0.0], loop_.clock.now())
+                .unwrap();
+            loop_.tick().unwrap();
+            if loop_
+                .supervisor_log()
+                .entries()
+                .iter()
+                .flatten()
+                .any(|f| matches!(f, Fault::ContactEnergyExceeded { .. }))
+            {
+                tripped = Some(tick);
+                break;
+            }
+        }
+        assert!(
+            tripped.is_some(),
+            "1 W over 1 ms ticks must exhaust a 2 mJ budget"
+        );
+        assert_eq!(loop_.command, vec![0.0, 0.0], "the budget trip stops it");
+    }
+
     #[test]
     fn default_policy_command_is_the_policy_output_for_a_fixed_observation() {
-        let mut loop_ = build_loop();
+        let mut loop_ = build_attested_loop();
         loop_
             .adapter
             .send_command(&[0.1, -0.1], loop_.clock.now())
@@ -1224,7 +2008,7 @@ mod tests {
     fn a_nan_observation_is_a_supervisor_fault_and_transmits_the_safe_command() {
         use robot_supervisor::fault::Fault;
 
-        let mut loop_ = build_loop();
+        let mut loop_ = build_attested_loop();
         // A good tick first, so a non-zero last command exists.
         loop_
             .adapter
