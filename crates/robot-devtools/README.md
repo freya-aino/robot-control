@@ -109,3 +109,25 @@ The ledger and knowledge-base tooling adds tests for:
 
 `ledger-diff` run on the committed ledger against the working copy reports
 one renamed row and no unsupported promotion.
+
+## R0 containment (SPECS.md §10.6, §7.6 item 6)
+
+`exclusion_gate::offline_in_control_path` refuses a shipping dependency from
+a deadline-critical control-path crate (`robot-control`,
+`robot-supervisor`, `robot-hardware`) onto an offline or training crate
+(`robot-learn`, `robot-eval`, `robot-adapt`, the four `motion-*` crates).
+`[dev-dependencies]` are exempt: a control-path crate's own tests may build
+a rollout buffer or an evaluation fixture, which is not a shipping
+dependency.
+
+This is §10.6's R0 row made checkable. R0 — offline corpus retrieval for
+training data — does not exist yet, so the clause's requirements *about R0's
+own behaviour* ("offline, on a developer or CI host", "never present in a
+deployed bundle") are vacuous today. What can be enforced now is the
+containment that keeps them vacuous: the crate that will own R0 is
+`robot-learn`, which already owns the stores and samplers it would draw on,
+and it must stay unreachable from the control path so no future corpus
+retrieval arrives there by inheriting a dependency. Six tests cover the
+failing case, the `[dependencies.<crate>]` header form, the dev-dependency
+exemption, a non-control-path crate, a near-miss name (`robot-learner` is
+not `robot-learn`), and the committed manifests themselves.

@@ -1,6 +1,9 @@
 # robot-skills
 
-Skill descriptors, exact retrieval and the R0/R1/R2 tiers of SPECS.md §10.6.
+Skill descriptors, exact retrieval, and the R1 and R2 tiers of SPECS.md
+§10.6. **R0 is not here**: offline corpus retrieval for training data
+(§9.7) belongs to `robot-learn`'s offline track, and the exclusion gate
+enforces that no control-path crate can reach it.
 Depends on `robot-types` and `robot-artifacts` (the bounded TOML subset, and
 `manifest::load_from_blob` loading a skill library from a content-addressed,
 checksum-verified blob).

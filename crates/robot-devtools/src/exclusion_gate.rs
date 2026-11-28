@@ -70,6 +70,16 @@ pub enum Violation {
         /// The manifest section the dependency appears in.
         section: String,
     },
+    /// A deadline-critical control-path crate depends on an offline or
+    /// training crate outside `[dev-dependencies]`.
+    OfflineInControlPath {
+        /// The control-path crate.
+        krate: String,
+        /// The offline crate it reaches.
+        offline: String,
+        /// The manifest section the dependency appears in.
+        section: String,
+    },
 }
 
 impl fmt::Display for Violation {
@@ -82,6 +92,17 @@ impl fmt::Display for Violation {
             Self::ForeignPackage { entry } => write!(
                 f,
                 "default closure contains a non-workspace package: {entry} (ADR 0003)"
+            ),
+            Self::OfflineInControlPath {
+                krate,
+                offline,
+                section,
+            } => write!(
+                f,
+                "control-path crate `{krate}` depends on offline crate `{offline}` in [{section}]: \
+                 SPECS.md Section 7.6 item 6 (training interfaces \"MUST NOT be reachable from the \
+                 deadline-critical control path\") and Section 10.6 (R0 corpus retrieval runs \
+                 offline and is never present in a deployed bundle)"
             ),
             Self::DevtoolsDependent { krate, section } => write!(
                 f,
@@ -181,6 +202,103 @@ pub fn devtools_dependents(manifests: &[(String, String)]) -> Vec<Violation> {
     found
 }
 
+/// The crates on the deadline-critical control path of SPECS.md Section 5.
+///
+/// A dependency added here is a claim that the crate runs inside the control
+/// process under a deadline, which is what makes reaching an offline
+/// interface from it a defect rather than a layering preference.
+pub const CONTROL_PATH_CRATES: &[&str] = &["robot-control", "robot-supervisor", "robot-hardware"];
+
+/// The offline and training crates that must stay out of that closure.
+///
+/// `robot-learn` owns the experience stores, the samplers and the R0 corpus
+/// track of Section 9.7; `robot-eval` is the offline evaluation harness;
+/// the `motion-*` crates process captures on a developer host. None of them
+/// may be reachable from a crate that runs under a control deadline, and
+/// none may be carried into a deployed bundle through one.
+pub const OFFLINE_CRATES: &[&str] = &[
+    "robot-learn",
+    "robot-eval",
+    "robot-adapt",
+    "motion-io",
+    "motion-process",
+    "motion-retarget",
+    "motion-validate",
+];
+
+/// Section 7.6 item 6 and Section 10.6, as a check rather than a
+/// convention: no control-path crate may reach an offline or training crate
+/// outside `[dev-dependencies]`.
+///
+/// Section 10.6's R0 row requires corpus retrieval to run "offline, on a
+/// developer or CI host" and to be "never present in a deployed bundle".
+/// R0 itself does not exist yet, so the half of that clause about its own
+/// behaviour is vacuous; what *can* be enforced today is the containment
+/// that keeps it vacuous — the crate that will own R0 (`robot-learn`,
+/// which already owns the stores and samplers it would draw on) must not
+/// be reachable from the control path, so no future corpus retrieval can
+/// arrive there by inheriting a dependency.
+///
+/// `[dev-dependencies]` are exempt deliberately: a control-path crate's
+/// own tests may build a rollout buffer or an evaluation fixture, and that
+/// is not a shipping dependency. The same exemption `devtools_dependents`
+/// already relies on.
+#[must_use]
+pub fn offline_in_control_path(manifests: &[(String, String)]) -> Vec<Violation> {
+    let mut found = Vec::new();
+    for (krate, text) in manifests {
+        if !CONTROL_PATH_CRATES.contains(&krate.as_str()) {
+            continue;
+        }
+        let mut section = String::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.starts_with('[') {
+                section = line.trim_matches(|c| c == '[' || c == ']').to_owned();
+                // `[dependencies.robot-learn]` names the crate in the
+                // header itself, with no `key = value` line to match.
+                if is_shipping_dependency_table(&section) {
+                    let named = section.rsplit('.').next().unwrap_or("");
+                    if OFFLINE_CRATES.contains(&named) {
+                        found.push(Violation::OfflineInControlPath {
+                            krate: krate.clone(),
+                            offline: named.to_owned(),
+                            section: section.clone(),
+                        });
+                    }
+                }
+                continue;
+            }
+            if !is_shipping_dependency_table(&section) {
+                continue;
+            }
+            for offline in OFFLINE_CRATES {
+                if names_crate(line, offline) {
+                    found.push(Violation::OfflineInControlPath {
+                        krate: krate.clone(),
+                        offline: (*offline).to_owned(),
+                        section: section.clone(),
+                    });
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether `line` declares a dependency on `name`.
+///
+/// The same shape as [`names_devtools`]: a key, then a delimiter, so
+/// `robot-learn-extras = ...` is not mistaken for `robot-learn`. A section
+/// header such as `[dependencies.robot-learn]` is handled by the caller,
+/// which tracks the section and asks about its last segment.
+fn names_crate(line: &str, name: &str) -> bool {
+    let Some(rest) = line.strip_prefix(name) else {
+        return false;
+    };
+    rest.trim_start().starts_with(['=', '.', ']']) || rest.is_empty()
+}
+
 fn names_devtools(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("robot-devtools") else {
         return false;
@@ -205,6 +323,120 @@ fn parenthesised(line: &str) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn manifest(krate: &str, body: &str) -> Vec<(String, String)> {
+        vec![(krate.to_owned(), body.to_owned())]
+    }
+
+    #[test]
+    fn a_control_path_crate_reaching_an_offline_crate_is_reported() {
+        // The check exists so that R0 corpus retrieval cannot arrive on the
+        // control path by inheriting a dependency, which is why a gate that
+        // only ever passes would be worthless: this is the failing case.
+        let found = offline_in_control_path(&manifest(
+            "robot-control",
+            "[dependencies]\nrobot-types = { path = \"../robot-types\" }\n\
+             robot-learn = { path = \"../robot-learn\" }\n",
+        ));
+        assert_eq!(
+            found,
+            vec![Violation::OfflineInControlPath {
+                krate: "robot-control".to_owned(),
+                offline: "robot-learn".to_owned(),
+                section: "dependencies".to_owned(),
+            }]
+        );
+        // The message names the clause, not just the crates.
+        let text = found[0].to_string();
+        assert!(text.contains("Section 7.6 item 6"), "{text}");
+        assert!(text.contains("R0 corpus retrieval"), "{text}");
+    }
+
+    #[test]
+    fn the_dependency_table_header_form_is_caught_too() {
+        // `[dependencies.robot-eval]` names the crate in the header, with no
+        // `key = value` line to match.
+        let found = offline_in_control_path(&manifest(
+            "robot-supervisor",
+            "[dependencies.robot-eval]\npath = \"../robot-eval\"\n",
+        ));
+        assert_eq!(
+            found,
+            vec![Violation::OfflineInControlPath {
+                krate: "robot-supervisor".to_owned(),
+                offline: "robot-eval".to_owned(),
+                section: "dependencies.robot-eval".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_dev_dependency_on_an_offline_crate_is_allowed() {
+        // A control-path crate's own tests may build a rollout buffer or an
+        // evaluation fixture; that is not a shipping dependency. The same
+        // exemption `devtools_dependents` relies on.
+        assert!(offline_in_control_path(&manifest(
+            "robot-control",
+            "[dev-dependencies]\nrobot-learn = { path = \"../robot-learn\" }\n\
+             motion-io = { path = \"../motion-io\" }\n",
+        ))
+        .is_empty());
+        assert!(offline_in_control_path(&manifest(
+            "robot-hardware",
+            "[dev-dependencies.motion-validate]\npath = \"../motion-validate\"\n",
+        ))
+        .is_empty());
+    }
+
+    #[test]
+    fn a_non_control_path_crate_may_depend_on_offline_crates() {
+        // `robot-cli` and `robot-tasks` are not on the deadline path and are
+        // expected to reach the training stack.
+        assert!(offline_in_control_path(&manifest(
+            "robot-cli",
+            "[dependencies]\nrobot-learn = { path = \"../robot-learn\" }\n",
+        ))
+        .is_empty());
+    }
+
+    #[test]
+    fn a_crate_whose_name_merely_starts_with_an_offline_name_is_not_a_match() {
+        // `robot-learner` is not `robot-learn`. The key must be followed by a
+        // delimiter, the same rule `names_devtools` applies.
+        assert!(offline_in_control_path(&manifest(
+            "robot-control",
+            "[dependencies]\nrobot-learner = { path = \"../robot-learner\" }\n",
+        ))
+        .is_empty());
+        assert!(offline_in_control_path(&manifest(
+            "robot-control",
+            "[dependencies.motion-io-extras]\npath = \"../x\"\n",
+        ))
+        .is_empty());
+    }
+
+    #[test]
+    fn the_committed_control_path_manifests_are_clean() {
+        // The property the gate asserts about this repository, read from the
+        // real manifests rather than a fixture.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut manifests = Vec::new();
+        for krate in CONTROL_PATH_CRATES {
+            let path = root.join("crates").join(krate).join("Cargo.toml");
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{} is readable: {e}", path.display()));
+            manifests.push(((*krate).to_owned(), text));
+        }
+        assert_eq!(offline_in_control_path(&manifests), Vec::new());
+        // And the lists themselves are disjoint, or the check would be
+        // self-contradictory.
+        for krate in CONTROL_PATH_CRATES {
+            assert!(
+                !OFFLINE_CRATES.contains(krate),
+                "{krate} is listed as both control-path and offline"
+            );
+        }
+    }
 
     #[test]
     fn an_excluded_runtime_in_the_lockfile_is_reported_once() {

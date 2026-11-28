@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use robot_devtools::exclusion_gate::{
-    devtools_dependents, excluded_names_in_lock, foreign_packages_in_tree, Violation,
+    devtools_dependents, excluded_names_in_lock, foreign_packages_in_tree, offline_in_control_path,
+    Violation,
 };
 use robot_devtools::services_gate::{check_services, ServiceEntry};
 use robot_devtools::sources_gate;
@@ -104,6 +105,7 @@ fn main() -> ExitCode {
     let mut violations: Vec<Violation> = excluded_names_in_lock(&lock);
     violations.extend(foreign_packages_in_tree(&tree, &root));
     violations.extend(devtools_dependents(&manifests));
+    violations.extend(offline_in_control_path(&manifests));
     let service_violations = check_services(&service_entries);
     let source_violations: Vec<sources_gate::Violation> = source_entries
         .iter()
@@ -118,7 +120,7 @@ fn main() -> ExitCode {
             .filter(|l| l.trim_start().starts_with("name = "))
             .count();
         println!(
-            "exclusion gate: ok ({} default-closure entries, all workspace paths; {} lockfile packages, none an excluded runtime; {} manifests, none reach robot-devtools; {} service record(s), all valid robot-service/1; {} data source record(s), all valid data-source/1)",
+            "exclusion gate: ok ({} default-closure entries, all workspace paths; {} lockfile packages, none an excluded runtime; {} manifests, none reach robot-devtools and no control-path crate reaches an offline crate; {} service record(s), all valid robot-service/1; {} data source record(s), all valid data-source/1)",
             packages,
             lock_entries,
             manifests.len(),
