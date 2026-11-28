@@ -60,7 +60,14 @@ CARGO_TARGET_DIR=/tmp/<session>/target cargo test --workspace
 
 State: the exact commands, the target directory, the host, the counts (passed,
 failed, ignored, result lines), and the git revision plus whether the working
-tree was dirty and with whose changes. Name every failing test with its
+tree was dirty and with whose changes.
+
+**A count means nothing without the revision it was measured at**, and in a
+shared checkout the revision can change while the run is in flight: read
+`git log --oneline -1` before and after, and if it moved, say so and say that
+the number measures approximately that range rather than one commit. Two counts
+taken minutes apart can both be honest and differ by whatever landed between
+them; reconcile them by naming what landed, not by picking the larger. Name every failing test with its
 assertion text and file:line. Where a failure is infrastructure rather than
 code — build contention, a missing asset, a feature not enabled — say so and
 say what distinguishes the two. If you cannot tell, say that instead of
