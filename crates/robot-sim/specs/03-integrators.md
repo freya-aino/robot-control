@@ -54,7 +54,11 @@ the same dynamics and not a different model.
 
 On the G1's **declared** gains it changes nothing measurable — a 2-second stance
 gives a pelvis minimum of 0.7882 m under Euler and 0.7881 m under
-`implicitfast`, and both PASS. That is the expected and correct outcome, worth
+`implicitfast`, and both PASS. The Euler figure survives the contact-point
+change of Appendix D
+[M-29](appendix-d-mathematical-challenges.md#m-29): re-measured after it, the
+same run gives 0.788209 m, still 0.7882 m to four decimals and still PASS. The
+`implicitfast` figure was **not** re-measured and remains the pre-M-29 number. That is the expected and correct outcome, worth
 stating so the feature is not oversold: the layer's damping (0.05 to 5.3
 N m s/rad) is far below the explicit ceiling, so the integrator removes a limit
 rather than changing an answer. It is what makes a stiffer gain set usable, and

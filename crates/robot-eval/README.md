@@ -13,7 +13,7 @@ Depends on `robot-types` and `robot-artifacts`.
 | `stats` | `summarize` (mean, standard deviation, normal and Student-t 95 % half-widths), `welch` (unequal-variance t test), `tost` (two one-sided tests for equivalence within a margin), `confidence_intervals_overlap` |
 | `distribution` | Student's t CDF and quantile via log-gamma and the regularized incomplete beta function, std-only |
 | `evaluate` | `evaluate`: a metric passes only if its whole t interval clears the threshold, fails if the whole interval misses, and is otherwise inconclusive. Missing and unlisted seeds are recorded, and the profile is marked evaluated. `regression_gate`: Welch per metric between two evaluations of the same profile, refusing a different profile with both IDs named |
-| `matrix` | The fifty §14 rows (a test keeps them in step with SPECS.md), and `status`, which closes a row only where the evidence ledger's "Acceptance rows" table names an artifact |
+| `matrix` | Every §14 acceptance row (a test keeps them in step with SPECS.md, in order, so a row is appended and never inserted), and `status`, which closes a row only where the evidence ledger's "Acceptance rows" table names an artifact |
 
 ## Decisions worth knowing
 

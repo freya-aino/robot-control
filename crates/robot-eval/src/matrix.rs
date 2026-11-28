@@ -11,7 +11,7 @@
 //! support.
 
 /// `(id, area, requirement source)` for every row.
-pub const ROWS: [(&str, &str, &str); 62] = [
+pub const ROWS: [(&str, &str, &str); 63] = [
     ("A-01", "Rust constraint", "§2, §1.1"),
     ("A-02", "Dependency promotion", "B.6"),
     ("A-03", "Evidence discipline", "§3"),
@@ -85,9 +85,17 @@ pub const ROWS: [(&str, &str, &str); 62] = [
     ("A-51", "Service records valid", "§2.4"),
     ("A-52", "Services ship in nothing", "§2.4 item 3"),
     ("A-53", "Multi-entity scene composition", "§9.8.1"),
-    ("A-54", "Cross-entity contact", "§9.8.1 item 6"),
+    (
+        "A-54",
+        "Cross-entity contact",
+        "§9.8.1 item 6, §9.8.5 item 1",
+    ),
     ("A-55", "Agent identity recorded", "§9.8.2"),
-    ("A-56", "Opponent state stays privileged", "§9.8.2 item 5"),
+    (
+        "A-56",
+        "Opponent state stays privileged",
+        "§9.8.2 item 5, §9.8.4 item 6",
+    ),
     ("A-57", "Multi-entity determinism", "§9.8.3 item 5"),
     ("A-58", "Two-entity CPU-GPU agreement", "§9.8.3 item 4"),
     ("A-59", "Interaction volumes are inert", "§9.8.4"),
@@ -99,9 +107,10 @@ pub const ROWS: [(&str, &str, &str); 62] = [
     (
         "A-61",
         "Bout outcome representable",
-        "§9.8.5 items 3, 5 and 6",
+        "§9.8.5 items 3, 5 and 6, §9.8.3 item 2",
     ),
     ("A-62", "Multi-entity is removable", "§9.8.6 item 3"),
+    ("A-63", "Multi-entity replay round-trip", "§9.8.1 item 7"),
 ];
 
 /// A row's state.

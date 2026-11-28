@@ -43,7 +43,7 @@ Each step file links back to this index in its first line. Cross-references to o
 
 ## Current priorities
 
-Two Appendix D entries (M-22, M-28), two further gaps and one unscheduled prerequisite are open. In the order the dependencies run:
+Two Appendix D entries (M-22 and M-28) and two further gaps are open, plus the unaddressed half of M-29 — its contact-point remedy landed on 2026-11-28, its canonical-row-order remedy did not. The two-entity prerequisite that used to be fifth here is answered, and what it uncovered took its place. In the order the dependencies run:
 
 1. **Narrow-phase support cost** ([07](07-collision-pipeline.md)). M-27 is
    resolved and every one of the G1's 33 colliders is now simulated, but the
@@ -71,13 +71,24 @@ Two Appendix D entries (M-22, M-28), two further gaps and one unscheduled prereq
    remains is a sparse Hessian, the sparse tree factorization of example `12`
    section 7.2, and the `f32`/`MAX_DOF` questions against the G1's 35 degrees of
    freedom at `cond(M) ~ 1e5`.
-5. **A two-entity state** ([13](13-multi-entity-worlds.md), B/S-12). Unscheduled,
-   and listed here because it is the prerequisite for everything else in
-   `SPECS.md` Section 9.8 and because it is cheap to answer: build a two-entity
-   model by hand, step it through `composite`, and find out whether the per-tree
-   `rootid` already carries it before deciding where multi-entity description
-   lives. Nothing downstream of it — cross-entity contact, volumes, batching —
-   can be measured until a two-entity state exists.
+5. **The two-entity state exists; what is next is attribution**
+   ([13](13-multi-entity-worlds.md), B/S-12). Answered on 2026-11-28 the
+   way this entry proposed — a two-entity model built, stepped through
+   `composite`, and found bit-for-bit identical to its two single-entity models
+   — so `composite` needed no change and the description lives above the
+   profile (ADR 0029). Of the two things it uncovered, one is done and one is
+   the work. **Done**: a two-entity contact was not invariant under a
+   permutation of entity order (D/M-29), because the narrow phase reported the
+   contact on the first shape's surface rather than midway between the surfaces
+   as the example does; that change landed on 2026-11-28 with the
+   before-and-after it wanted, and it did move every contact number in this
+   crate — the 40-step golden run went from 37 contact rows and 5 active joint
+   limits to 34 and 2. **The work**: contact rows carry no identity, so
+   cross-entity hit attribution (13.2 item 4, `TODO(ME-06)`) still has nothing
+   to build on. Behind it, two smaller items from the same change — a canonical
+   constraint-row order, the half of M-29 not taken, and a battery row that
+   reaches `World::build_rows`, without which the fidelity battery cannot see a
+   contact-convention change at all (D/M-20, §1.8.2).
 
 One methodological point earned the hard way and recorded in
 [Appendix D](appendix-d-mathematical-challenges.md) sections 1.7.4 and 1.7.6,
@@ -100,13 +111,13 @@ converge, not by reading it.
 | [04-fidelity-loop.md](04-fidelity-loop.md) | Source-faithful oracle plan: oracle definitions, tolerance table per tier, derivation rules | Schema v8: ten checks including a plane force-balance, a friction-cone bound and a narrow-phase depth row (D/M-20 closed, ADR 0008 amended). Writing them found a real collision defect on the first sample | 02, 03 |
 | [05-passive-forces-and-actuators.md](05-passive-forces-and-actuators.md) | Passive forces, actuators, tendons (deferred) | **The model's own actuators are simulated and run** — `mj_fwdActuation` as the example's position servo, with the force clamp, the target clamp and the transmission (D/M-17, M-25, M-26 closed). D/M-28 open: the G1's declared gains are generated defaults, so `ActuationMode` makes applying them a choice. Activation dynamics, tendons and the non-spring passive terms unported | 02, 03 |
 | [06-equality-constraints-and-solver.md](06-equality-constraints-and-solver.md) | Contact and equality constraint solver | **Implemented, both algorithms, running.** One convex problem over contact, limit and equality rows; the example's generator-direction pyramid cone; primal Newton (example `08` §6) as the **default** with projected Gauss-Seidel as its cross-check, agreeing to 1e-8. All four `condim` values, including torsional and rolling friction on the rotational Jacobian. D/M-08 to M-13 and M-23 closed; B/S-09 resolved. Missing: elliptic cone, islands | 03, 05 |
-| [07-collision-pipeline.md](07-collision-pipeline.md) | Broad, mid and narrow phase collision | Broad phase, pair filter, signed-volume GJK with the polytope2/3/4 constructions, exact plane manifolds and the edge-edge fix all landed (D/M-04 to M-07, M-15, M-16 closed). **D/M-27 resolved** (0.1.7-draft): the 15 mesh colliders are reduced to convex hulls at import (`robot_model::hull`) and collided through the support query; 33 of 33 shapes modelled and the two fabricated proxies are gone. Hill-climbing support and the multi-point plane-hull manifold landed in 0.1.10-draft on `collision::HullTopology`. Remaining: a mid-phase BVH | 01 |
+| [07-collision-pipeline.md](07-collision-pipeline.md) | Broad, mid and narrow phase collision | Broad phase, pair filter, signed-volume GJK with the polytope2/3/4 constructions, exact plane manifolds and the edge-edge fix all landed (D/M-04 to M-07, M-15, M-16 closed). **D/M-27 resolved** (0.1.7-draft): the 15 mesh colliders are reduced to convex hulls at import (`robot_model::hull`) and collided through the support query; 33 of 33 shapes modelled and the two fabricated proxies are gone. Hill-climbing support and the multi-point plane-hull manifold landed in 0.1.10-draft on `collision::HullTopology`. **D/M-29 fixed** (found and closed 2026-11-28): a contact row was built at the witness on the first shape's surface where the example's convention is the midpoint of the two witnesses, measured as an entity-order dependence of a two-entity contact; `collision::Contact::point` is now `0.5 (point_a + point_b)`, `plane_sample_contact` puts the ground branch through it, and the depth-proportional order dependence is gone rather than reduced. M-29's other remedy, a canonical constraint-row order, is **open** and is what would remove the residual ~1e-6 projected-Gauss-Seidel sweep-order term. Remaining: a mid-phase BVH, and M-29's row order | 01 |
 | [08-model-compilation-and-sensors.md](08-model-compilation-and-sensors.md) | Model compilation, asset import, sensors | **USD import exists and is audited exact** on masses (33.341142 kg to the digit), all 30 inertia tensors through `principalAxes` to 1e-6, and all 29 joint limits, velocities, efforts and axes with zero mismatches. **Item 3 met** (D/M-27 resolved): meshes are hulled at import, 27,061 hull vertices from 15 colliders. Sensors: ideal encoders and site IMU (`sensors`); noise in `robot-perception` per S-06 | 01, 02 |
 | [09-fidelity-tiers.md](09-fidelity-tiers.md) | Enumerated fidelity knobs and named tiers | Knobs implemented as `options::SimOptions`: per-run, validated rather than clamped, recorded per run (D/M-21 closed). Three were added by measurement — `limit_margin`, `max_faces` as a termination condition, and the solver algorithm. `contact_slots` is enforced in `World::build_rows` with the dropped count reported per step (0.1.10-draft). Named tiers landed in 0.1.11-draft as `options::Tier` (`rollout`/`reference`/`acceptance`), grounded in the stance sweep that resolves B/S-03 | 03, 06, 07 |
 | [10-cpu-reference-backend.md](10-cpu-reference-backend.md) | CPU reference backend and backend-agnostic interface | **One simulation path, two backends behind one interface**: `cpu-world` (corrected path) and `cpu-multibody` (legacy). Both names reported, because their observation layouts differ for a `Free` joint. `ArticulatedBody` retained deliberately as the independent oracle | 02, 03 |
 | [11-gpu-batched-backend.md](11-gpu-batched-backend.md) | GPU-batched execution architecture | Partial: CubeCL f32 kernel subset (ADR 0012). **The CPU prerequisite has landed** — the primal Newton solver the batched path needs now exists, for two independent reasons (Gauss-Seidel neither vectorises nor converges). Still needed: a sparse Hessian and the sparse tree factorization of example `12` §7.2. D/M-22 open: `MAX_DOF = 6` against 35, f32 against `cond(M) ~ 1e5` | 10 |
 | [12-cpu-gpu-agreement.md](12-cpu-gpu-agreement.md) | Validation, evidence and cross-backend agreement | Partial: feature-gated CubeCL f32 agreement subset (ADR 0012). **The CPU reference is no longer unoracled for contact** (D/M-20 closed) and the two CPU solvers cross-check to 1e-8, so a GPU backend now has something to agree with. D/M-22 sets the f32 tolerance; D/M-27 is resolved, so a contact agreement test now has geometry to use, but none is written because the GPU has no contact solver | 10, 11 |
-| [13-multi-entity-worlds.md](13-multi-entity-worlds.md) | Multi-entity worlds, cross-entity contact, interaction volumes | **Specification only; nothing exists.** `World` takes one profile and a profile declares one `root_link`, so a second kinematic tree cannot be described, compiled or stepped today. Specializes `SPECS.md` §9.8 (ADR 0026) for the physics layer: entity-indexed state, the cross-entity pair class, both-sided contact records with the applied impulse, multi-instance import by prim path, and inert interaction volumes over the §7.1 primitives. B/S-12, S-13, S-14 open | 01, 02, 07, 08, 10 |
+| [13-multi-entity-worlds.md](13-multi-entity-worlds.md) | Multi-entity worlds, cross-entity contact, interaction volumes | **A two-entity world compiles, is placed and steps** (2026-11-28, ADR 0029): the scene is composed above `RobotProfile` in `robot_model::scene`, `composite` carries per-entity spans and needed **no change** — a two-tree model agrees bit-for-bit with its two single-entity models, `M` exactly block diagonal — `World::from_profiles` and `rest_state_at` place entities and refuse seven ways by name, and `pair_can_collide` returns the pair class with per-class contact parameters. **Not implemented**: contact attribution (`TODO(ME-06)`), entity-indexed replay writers and observations (`TODO(ME-07)`), multi-instance import beyond one prim path, interaction volumes. Item 4 of "Done when" **holds in its first form under Newton and in its "or the dependency is recorded" form under projected Gauss-Seidel**: the contact-point convention that dominated the entity-order dependence is fixed (D/M-29), permuting entity order now changes a Newton run only to round-off at every penetration depth measured, and the recorded dependency is the Gauss-Seidel sweep order alone — ~1e-6, independent of depth, not accumulating. The ME-18 marker on that item stays: no run record carries the dependency yet. B/S-12 first half resolved; S-12 second half, S-13, S-14 open | 01, 02, 07, 08, 10 |
 
 Dependencies are derived from the cross-references in the old spec; they are a starting point to be confirmed at each step's review.
 

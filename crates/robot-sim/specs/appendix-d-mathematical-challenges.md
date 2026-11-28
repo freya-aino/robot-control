@@ -229,6 +229,7 @@ repository.
 | [M-26](#m-26) | A USD angular drive's stiffness and damping are per degree and were read as per radian | defect | [05](05-passive-forces-and-actuators.md) |
 | [M-27](#m-27) | 15 of the G1's 33 colliders are dropped, and two boxes the model does not declare are fabricated | divergence (**resolved**) | [07](07-collision-pipeline.md) |
 | [M-28](#m-28) | The model's declared drive gains are generated defaults, and holding a posture with them says nothing about the robot | divergence | [05](05-passive-forces-and-actuators.md) |
+| [M-29](#m-29) | A contact row was built at the contact point on the *first* shape's surface, not midway between the surfaces, so a two-entity contact depended on entity order | defect (**fixed** 2026-11-28 by remedy 2; remedy 1, a canonical row order, **not taken and open**) | [07](07-collision-pipeline.md) |
 
 ### 1.5 Status after the 2026-11-01 corrections
 
@@ -326,11 +327,17 @@ that remain are named with what they need.
 | [M-17](#m-17) | **fixed** in the third pass | See 1.7.1 and 1.7.5. `robot sim multibody` now runs the corrected path by default |
 | [M-18](#m-18) | **fixed** | `crb`, `factor_m`, `solve_ld` |
 | [M-19](#m-19) | **fixed** | `CompositeState::rk4_step` with the Runge-Kutta-Munthe-Kaas correction, asserted higher order rather than merely better |
-| [M-20](#m-20) | **fixed** | Battery schema v8 adds a plane force-balance, a friction-cone and a narrow-phase row (ADR 0008 amendment) |
+| [M-20](#m-20) | **fixed** as the entry is worded, with a measured residual coverage gap | Battery schema v8 adds a plane force-balance, a friction-cone and a narrow-phase row (ADR 0008 amendment). None of the three reaches `World::build_rows`, so the battery abstained on the contact-point convention of [M-29](#m-29); see 1.8.2. The entry is not closed-and-forgotten |
 | [M-21](#m-21) | **fixed** | `options::SimOptions` holds all seven knobs, rejects invalid values rather than clamping, and records every knob for a run record. `CcdConfig` is threaded through the narrow phase |
 | [M-22](#m-22) | **open** | See 1.6.2 |
 | [M-23](#m-23) | **fixed** | `cholesky_factor` / `cholesky_substitute`, one factorisation per solve |
 | [M-24](#m-24) | **fixed** | One factorisation plus `nv` back-substitutions |
+
+Entries [M-25](#m-25) to [M-29](#m-29) postdate both this table and the one in
+1.5, so neither table has a row for them and adding one to a superseded table
+would misdate it. Their state is carried in the entry itself and in the pass
+section that changed it: §1.7.6 for M-25 and M-26, and **§1.8 for M-29, which is
+fixed by the second of its two remedies and open on the first**.
 
 #### 1.6.1 What M-17 needs
 
@@ -537,6 +544,26 @@ The same run, G1 floating base with the stance hold, 4000 steps at 0.5 ms:
 | max kinetic energy after 0.5 s | 0.1332 J | 0.2309 J |
 | stance qualification | PASS | PASS |
 
+**Two cells of that table are superseded, and one of them does not reproduce at
+HEAD.** Recorded here rather than patched, because patching a cell to a newer
+number would assert that the old one had been right.
+
+- The **−0.0044 m** lowest-contact minimum is superseded by the [M-29](#m-29)
+  change, and it also disagrees with what this configuration produces on the
+  implementing unit's host **before** that change: a replication of the same
+  configuration measures −0.004566 m before and −0.004525 m after. So the
+  recorded −0.0044 m already differed from the configuration as replicated at
+  HEAD — most likely a gravity or effort detail of the original `robot-cli` run
+  that was not reproduced. The cell is left as the number that run printed, and
+  what it is not is stated here.
+- The **0.7854 m at t = 1.224 s** pelvis minimum belongs to the same 4000-step
+  run, which the implementing unit measures as 0.788226 m at t = 0.0605 s. That
+  is a large enough disagreement in both value and time of occurrence that it
+  is not a consequence of the contact-point change, and it is **not** patched
+  from these numbers. The row needs re-measuring **through the CLI**, on the
+  command and configuration that produced it, before either cell can be
+  replaced.
+
 Both qualify. Two differences are worth reading rather than just recording.
 Penetration is **smaller** on the corrected path, which is the contact
 constraint doing its job where a penalty spring has to be penetrated to push
@@ -584,6 +611,101 @@ under a controller of our own choosing is weak evidence that the *model* is
 being read correctly. The invented `kp = 300, kd = 30` hold produced a passing
 stance for weeks while the drives it was standing in for were wrong by a factor
 of 57.
+
+---
+
+### 1.8 Fourth pass, 2026-11-28: the contact point moved to the midpoint
+
+[M-29](#m-29) is **fixed**, by remedy 2 of its entry and not by remedy 1. This
+section records what the change was, what it moved, and three findings that are
+about the project's own test coverage rather than about the contact point. Every
+number here was measured by the implementing unit on its own development host,
+one run each, and none is promoted to `reproduced_in_sim`: there are no seeds
+and no recorded comparison budget (§1.3, `SPECS.md` Section 3).
+
+**What exists now.** `collision::Contact::point()` returns
+`0.5 (point_a + point_b)`, the reference formulation's contact position
+(`docs/example-system-specs/04`, "midway between the two surfaces", and `05`,
+`con[i].pos = 0.5*(x1_i + x2_i)`). `collision::plane_sample_contact` puts the
+ground branch through the same type, so the plane now has a second witness
+instead of the scalar `height` it had before. `point_a` and `point_b` are
+retained and relabelled as **witnesses**; `depth` is unchanged.
+`World::build_rows` calls `c.point()` in both branches, and `ContextIdentity`,
+the per-row identity record, reports `point` — the midpoint, where the Jacobian
+was built — plus new `witness_a`/`witness_b` fields, with its
+`relative_velocity` now evaluated at the midpoint. Nothing changed in
+`solver.rs`, `newton.rs`, `composite.rs` or `articulated.rs`: `contact_rows`
+already took the point as an argument, so the convention was entirely on the
+caller's side.
+
+Guarding tests, the ones that would fail if this regressed:
+`collision::tests::a_plane_sample_contact_is_the_midpoint_of_its_two_witnesses`,
+`world::tests::a_ground_contact_row_is_applied_midway_between_the_surfaces`,
+`world::tests::a_cross_entity_contact_names_both_sides_with_the_solver_impulse`
+and `world::tests::permuting_entity_order_is_measured_rather_than_assumed`.
+
+**Entity order.** The before-and-after table is in the [M-29](#m-29) entry, so
+that the measurement M-29 was written from and the measurement that closed it
+sit in one place. In summary: the depth-proportional term is gone rather than
+reduced, and what survives under projected Gauss-Seidel is the
+zero-penetration sweep-order term, now independent of depth and not
+accumulating.
+
+#### 1.8.1 The single-entity stance figures moved, and one of them is a change in character
+
+Re-measured on the implementing unit's host, one run each:
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| pelvis minimum over 2 s at `dt` = 1e-4 (USD G1, declared drives) | 0.788191 m (PASS) | **0.788209 m (PASS)** |
+| lowest contact minimum, same run | −0.004583 m | **−0.004542 m** |
+| same at `dt` = 5e-4 | 0.788207 / −0.004566 m | 0.788226 / −0.004525 m |
+| clamped-PD hold, 4000 steps at 5e-4: pelvis min / penetration | 0.782327 / −0.009431 m | 0.783001 / −0.008808 m |
+| …peak kinetic energy after t = 0.5 s | 0.311604 J | 0.258357 J |
+| zero-torque collapse, final pelvis height at 1e-4 | 0.118771 m | **0.108325 m** |
+
+The direction, as the implementing unit explained it and as this section records
+it rather than endorses it: penetration is smaller everywhere because the normal
+row and both friction generators are applied where the surfaces meet instead of
+`depth/2` inside one of them, so each row's `r × n` no longer carries a
+systematic offset that fed a spurious torque about the contacting link's centre
+of mass. That is a mechanism consistent with six numbers that all moved the way
+it predicts; it is not itself measured, and no test isolates the spurious torque.
+
+The zero-torque collapse settling 1 cm lower is a **change in character, not an
+improvement**. That run is the robot folded onto limb hulls through unmodelled
+pelvis and torso geometry (§1.7.1), so its final height is a property of which
+hulls happen to carry the trunk, and a lower number there is neither better nor
+worse.
+
+The pelvis-minimum figures of [09](09-fidelity-tiers.md) and
+[03](03-integrators.md) survive: 0.788191 → 0.788209 m is still 0.788 m to three
+decimals and still PASS. Only the two semi-implicit-Euler cells (`dt` = 1e-4 and
+5e-4) were re-measured; the `implicitfast` and RK4 cells of that sweep were not,
+and the step files now say so.
+
+#### 1.8.2 The battery abstained, and that is the coverage finding
+
+All 20 cells of the fidelity battery are bitwise identical before and after,
+the three contact rows included, and the reason is that none of the three
+reaches `World::build_rows`. This is recorded in full under [M-20](#m-20),
+because it is that entry's gap rather than this change's result. Two points
+belong here. First, 20 unchanged cells are **not** a vindication of this change:
+the battery could not see the convention it moved. Second, the implementing unit
+deliberately did **not** move those checks' idealised contact points — in
+`plane_normal_force_balance` and `friction_cone_bound` the body's origin *is*
+the contact point, with no second surface and no witnesses — because doing so
+would have changed archival numbers that have no defect in them. That is the
+right call and is recorded so a later reader does not "fix" the inconsistency.
+
+#### 1.8.3 A contact-point change is not confined to contact rows
+
+In the 40-step golden run the contact inventory went from 37 rows and 5 active
+joint limits to 34 rows and 2, and `normal_force` from 7.878e3 N to 3.201e3 N.
+Nothing changed about the joint-limit formulation: the posture shifted enough
+that a different set of joints sits inside its limit margin. Any future change
+to a contact convention should expect its before-and-after to include the limit
+rows, the row count and the posture, not only the contact forces.
 
 ## 2. Entries
 
@@ -1337,6 +1459,24 @@ frictionless sliding at equilibrium is a conservation law; an analytic
 sphere-sphere or plane-box penetration depth is a hand-derived value for the
 narrow phase.
 
+**What the v8 rows did and did not close, measured 2026-11-28.** Schema v8 added
+`plane_normal_force_balance`, `friction_cone_bound` and `narrowphase_depth`, and
+§1.6 records this entry as fixed on that basis. The [M-29](#m-29) change then
+supplied the first test of what those rows cover: it moved the contact-point
+convention of every contact row the stepper builds, and **all 20 cells of the
+battery were bitwise identical before and after**, the three contact rows
+included. The reason is structural rather than a tolerance. The two contact-force
+rows call `solver::contact_rows` directly on a hand-written scenario — a free
+body whose origin *is* the contact point, with no second surface and so no
+second witness — and `narrowphase_depth` is geometry-only and reads `depth`,
+which M-29 does not move. **No row in the battery reaches
+`World::build_rows`**, which is where the convention lives and where every
+simulated contact row is built. The battery therefore abstained: it neither
+vindicated nor condemned the change, and a report of 20 unchanged cells is not
+evidence about it. The residual gap is a row that steps a `World` and reads the
+contact row the stepper actually built; until there is one, this entry is fixed
+as worded and is not evidence that the contact path is covered.
+
 ### M-21
 
 **Fidelity knobs are compile-time constants.** Severity: **gap**. Owning step:
@@ -1610,6 +1750,148 @@ robot's own tuning.
 Measured over one second, floating base: `drives` holds the pelvis at 0.7882 m
 with 0.0114 J settled; `damping` folds to 0.5638 m with 54.2 J; `zero` collapses
 to 0.1227 m with 126.0 J.
+
+### M-29
+
+**A contact row was built at the contact point on the *first* shape's surface,
+not midway between the surfaces, so a two-entity contact depended on entity
+order.** Severity: **defect**, **fixed 2026-11-28** by remedy 2 below; remedy 1,
+a canonical row order, was **not** taken and is open. Owning step:
+[07](07-collision-pipeline.md). Surfaced by
+[13](13-multi-entity-worlds.md) item 4 of "Done when". The entry below is kept
+in the tense it was written in, because the before column of its table is what
+makes the after column mean anything; what changed is in section 1.8 and in the
+closing paragraphs here.
+
+What the code did. `collision::Contact` carries both witness points, `point_a`
+on shape `a`'s surface and `point_b` on shape `b`'s. `World::build_rows` passes
+`c.point_a` to `solver::contact_rows` for a shape-pair contact, and for a ground
+contact it passes `[point[0], point[1], point[2] - radius]`, the point on the
+shape's surface, with the plane at `height = point[2] - radius + depth`. In both
+cases the row's point of application sits on one of the two surfaces rather than
+between them, and the two surfaces are `depth` apart. Evidence:
+**code_inspected**.
+
+What the example does. The contact position is the **midpoint of the two
+witnesses**, for the analytic primitive routines — `04`'s pipeline-role
+paragraph: "world position `pos` (midway between the two surfaces)" — and for
+the convex-convex path alike: `05` writes `con[i].pos = 0.5*(x1_i + x2_i)` and
+states "Contact pos is the midpoint of the witnesses" in its own list of what
+getting the witness points wrong changes. Under section 1.0.2 of this appendix
+that makes the present choice a category-1 competing formulation rather than a
+recorded deviation: the example's convention governs, and the formulation is
+overwritten with it rather than recorded against it. This is also why `plane_sphere_contact`
+is listed as agreeing with the example in section 1.1 — it computes
+`pos = centre - normal (dist/2 + radius)`, which *is* the midpoint — while the
+stepper that consumes contacts does not use that convention for the pairs it
+builds rows from.
+
+Measured consequence, two entities. Two identical 0.3 m balls on the ground
+plane, composed in both entity orders with their root placements swapped with
+them so that entity 0 of one run is the same body in the same place with the same
+contacts as entity 1 of the other, compared body for body on final `q` and `qd`.
+`dt` = 1 ms, `condim` 3, margin 10 mm, cross-entity friction 0.5, Newton and
+projected Gauss-Seidel both run. Measured 2026-11-28 on the development host of
+the agent that wrote the code; deterministic.
+
+Both columns are kept per the discipline of this appendix: **before** is the
+detached worktree at `152a8b1`, **after** is the working tree carrying the
+remedy-2 change, re-measured on the implementing unit's development host,
+one run each, 2026-11-28.
+
+| Configuration | Steps | Newton before | Newton after | PGS before | PGS after |
+| --- | --- | --- | --- | --- | --- |
+| Fixed order, repeated | 100 | bitwise | bitwise | bitwise | bitwise |
+| Permuted, entities apart (no cross-entity row) | 100 | bitwise | bitwise | bitwise | bitwise |
+| Permuted, coupled row at **zero** penetration | 1 | 9.714e-17 | 9.714e-17 | 8.364e-7 | 8.364e-7 |
+| Permuted, coupled row at **5 mm** penetration | 1 | 8.546e-4 | **3.469e-17** | 8.547e-4 | **1.407e-6** |
+| Permuted, coupled row at **5 mm** penetration | 100 | 4.298e-3 | **1.110e-16** | 4.298e-3 | **2.990e-7** |
+| Permuted, coupled row at **1 mm** penetration | 1 | 1.247e-4 | 2.082e-17 | — | 9.437e-7 |
+| Permuted, coupled row at **0.1 mm** penetration | 1 | 1.144e-5 | 3.469e-17 | — | 8.470e-7 |
+
+The before column was also first order in the penetration depth at one step:
+1e-3 m of overlap gave 1.247e-4, 1e-4 m gave 1.144e-5, 1e-5 m gave 1.133e-6.
+In the after column that proportionality is **absent, not reduced**: the three
+Newton depths sit at round-off (2e-17 to 3e-17) and the three projected
+Gauss-Seidel depths sit at 8.5e-7 to 1.4e-6 with no depth trend, which is the
+zero-penetration sweep-order term of row 3 and nothing else. That term does
+**not** accumulate — 1.407e-6 after one step against 2.990e-7 after 100 — which
+is consistent with a sweep stopping at a different iterate and inconsistent with
+a residual geometric asymmetry, since a geometric asymmetry would integrate.
+The before column's 5 mm term accumulated by a factor of five over the same 100
+steps.
+
+Reading the rows, because three distinct facts are in them. **Disjoint rows are
+genuinely decoupled**: with no cross-entity row the permutation is bitwise, so
+permuting the state layout, the shape list and the ground rows together changes
+nothing by itself. **The solver's own order dependence exists and is small**: at
+zero penetration the two orders differ by round-off under Newton and by 8.364e-7
+under projected Gauss-Seidel, which is the Gauss-Seidel sweep-order effect an
+audit of `solver.rs` predicted — rows are swept in index order and the sweep
+stops on a residual tolerance, so a permuted problem stops at a different
+iterate. **The dominant term is not the solver**: at 5 mm the difference is four
+orders of magnitude larger, agrees between the two solvers to four significant
+figures, and scales with the penetration depth. A quantity that is the same under
+two different solvers and proportional to depth is not produced by either
+solver; it is produced by the contact point moving by `depth` when the shapes
+change places, which moves the Jacobian's lever arms about each body's centre of
+mass. Evidence: **measured**, deterministic, single host, single fixture. Not
+promoted to `reproduced_in_sim`, which per `SPECS.md` Section 3 additionally
+requires multiple seeds and a recorded comparison budget.
+
+Why this is a specification matter and not a bug report. The two remedies are
+not equivalent and the measurement says which one matters:
+
+1. **A canonical row order** — ordering the constraint rows by a key that does
+   not depend on entity index before the solve. This removes the
+   8.364e-7 Gauss-Seidel term and **nothing else**. It leaves the 8.546e-4 term
+   untouched, because that term is already present in the problem the solver is
+   handed.
+2. **A symmetrised contact point** — `0.5 (point_a + point_b)` for a shape pair,
+   and `height - depth/2` for a ground contact. This removes the dominant term,
+   by making the row's point of application independent of which shape is
+   called first, and it is what the example's convention already is.
+
+**Remedy 2 was taken, on 2026-11-28, in its own change with its own
+before-and-after; remedy 1 was not and is open.** When this entry was first
+written neither had been taken, because the measurement came out of the
+multi-entity placement work rather than out of a contact change and the
+convention moves every existing contact number in this crate. Remedy 2 is now
+implemented as `collision::Contact::point`, which returns
+`0.5 (point_a + point_b)`, with `plane_sample_contact` putting the ground branch
+through the same type and `World::build_rows` calling `point()` in both
+branches; `point_a`/`point_b` are retained and relabelled as **witnesses**, and
+`depth` is unchanged. What that removed and what it left is the after column
+above and section 1.8.
+
+Remedy 1 is **not** taken. The ~1e-6 projected Gauss-Seidel sweep-order term is
+what it would remove, and that term is now the whole of the residual
+entity-order dependence rather than a thousandth of it, so the remedy is worth
+more after this change than before it. It is tracked here, under this entry, and
+is deliberately not given an identifier of its own: closing M-29's register row
+requires either taking remedy 1 or recording the dependency it leaves on a run
+record, which is the second branch of item 4 of
+[13](13-multi-entity-worlds.md)'s "Done when".
+
+Scope note, wider than the multi-entity case. The asymmetry is a property of the
+narrow-phase convention, not of entities: any reordering of two shapes moves the
+contact point, and the ground path's offset of `depth/2` is present in every
+single-entity run this crate has ever measured, where it does not show up as an
+order dependence only because the plane is always the second shape. The
+single-entity magnitude is therefore half the penetration depth — about 2.2 mm
+at the −0.0044 m stance minimum recorded in section 1.7.5 — in the lever arm of
+every ground contact row. That consequence was **code_inspected**, not measured,
+and was stated so that the remedy above would not be mistaken for a
+multi-entity fix. It is now measured: section 1.8.1 reports what the
+single-entity stance figures did when the offset was removed, and they moved,
+which is the confirmation this paragraph was asking for. One detail of the
+ground branch that nobody had written down and is now tested: the plane had no
+second witness at all, existing only as the scalar `height`, which is the
+structural reason the defect was invisible in single-entity runs; and **inside
+the margin `depth` is negative, so the midpoint sits above the shape's surface,
+between it and the plane**. That is correct, and
+`collision::tests::a_plane_sample_contact_is_the_midpoint_of_its_two_witnesses`
+asserts it.
 
 ## 3. Cross-cutting observations
 

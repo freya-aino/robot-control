@@ -25,6 +25,21 @@ What runs:
   [example 04](../../../docs/example-system-specs/04_collision_primitives.md)
   sections 1.3 and 1.4 — a box's four lowest corners, a cylinder's four-point
   rule — instead of sampling a shape into points.
+- **Contact position**: the **midpoint of the two witnesses**,
+  `0.5 (point_a + point_b)`, returned by `collision::Contact::point` and used by
+  `World::build_rows` for every row it builds. This is where the convention
+  lives, and it is the example's — `04`'s pipeline-role paragraph ("world
+  position `pos`, midway between the two surfaces") and `05`'s
+  `con[i].pos = 0.5*(x1_i + x2_i)`. `point_a` and `point_b` are retained as
+  **witnesses**, one per surface, and `depth` is the distance between them. The
+  ground branch reaches the same convention through
+  `collision::plane_sample_contact`, which gives the plane the second witness it
+  previously lacked (it existed only as the scalar `height`); inside the margin
+  `depth` is negative and the midpoint therefore sits above the shape's surface,
+  between it and the plane. Appendix D
+  [M-29](appendix-d-mathematical-challenges.md#m-29) records what the previous
+  convention — the row applied at the first shape's own surface — was measured
+  to cost, and the before-and-after of removing it.
 - **Margin and gap** per run (item 4), through `options::SimOptions`.
 
 - **Mesh colliders**: reduced to their convex hull at import by
@@ -100,6 +115,17 @@ containing it, the box-box edge-edge contact placed at a corner, the absent
 broad phase, and the fixed `ADJACENT_OVERLAP_ALLOWANCE` standing in for an
 exclusion mechanism.
 
+**M-29 is fixed** (found and closed on 2026-11-28): a contact row was built at
+the witness on the first shape's surface where the example's convention is the
+midpoint of the two witnesses, which was measured as an entity-order dependence
+of a two-entity contact (the Multi-entity note below) and was present in every
+single-entity ground row as an offset of half the penetration depth. The
+convention is now the midpoint, in `collision::Contact::point`, and is part of
+this step's own description above ("Contact position"). What remains open under
+M-29 is its **other** remedy, a canonical constraint-row order, which is what
+would remove the residual ~1e-6 projected-Gauss-Seidel sweep-order term; that
+term is solver-specific and does not depend on penetration depth.
+
 **M-27 is resolved** (details in Appendix D). It was found by
 flattening the G1 layer and counting colliders *through the instance
 prototypes*, since the model instances its collision geometry and a naive count
@@ -157,3 +183,30 @@ platform level is built on exactly that. Interaction volumes reuse this step's
 proximity queries and MUST NOT reach its contact rows. Open: S-14. Platform
 requirement: `SPECS.md` Section 9.8.1 item 6 and Section 9.8.5 items 1 and 2
 (`TODO(ME-06)`, `TODO(ME-26)`, `TODO(ME-27)`).
+
+Measured 2026-11-28, and it landed on this step rather than on step 13: the
+narrow phase's **contact-point convention** made a two-entity contact depend on
+entity order. `World::build_rows` built a shape-pair row at `Contact::point_a`,
+the witness on the first shape's surface, and a ground row at the point on the
+shape's surface, where the example's convention — `04`'s pipeline-role paragraph
+and `05`'s `pos = 0.5*(x1 + x2)` — is the **midpoint of the two witnesses**.
+Permuting two entities swapped which shape is first, which moved the contact
+point by the penetration depth and with it the Jacobian's lever arms: two 0.3 m
+balls in 5 mm of penetration differed by 8.5e-4 after one step under both
+solvers and by 4.3e-3 after 100, first order in the depth, against 8.4e-7 for
+the projected Gauss-Seidel sweep order and round-off for Newton.
+
+**Fixed the same day, by the symmetrised contact point.** `Contact::point` is
+`0.5 (point_a + point_b)`, `plane_sample_contact` puts the ground branch through
+the same type, and `World::build_rows` applies both branches' rows there. Nothing
+in `solver`, `newton`, `composite` or `articulated` changed: `contact_rows`
+already took the point as an argument, so the convention was entirely on the
+caller's side. Re-measured on the same fixture, the depth-proportional term is
+**gone rather than reduced** — round-off under Newton at 5 mm, 1 mm and 0.1 mm —
+and what survives is 8.5e-7 to 1.4e-6 under projected Gauss-Seidel with no depth
+dependence and no accumulation over 100 steps.
+[Appendix D](appendix-d-mathematical-challenges.md) **M-29** holds both
+measurements, the mechanism and the two remedies; the one still open is a
+canonical row order, which addresses only that solver term. No requirement in
+this step changes here: the convention was already the example's, and the code
+is what moved.

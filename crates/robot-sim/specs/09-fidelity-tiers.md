@@ -58,7 +58,15 @@ at every integrator over `dt` 1e-4 to 1e-3:
 | `rk4` | PASS (132.5 s) | PASS | PASS (18.6 s) | **diverges** (singular mass matrix at 0.58 s) |
 
 The pelvis-height minimum is 0.788 m in every passing cell — the knobs here
-trade stability and energy behaviour, not the stance geometry. The pattern
+trade stability and energy behaviour, not the stance geometry. That sweep is
+from 2026-11-15 and predates the contact-point change of Appendix D
+[M-29](appendix-d-mathematical-challenges.md#m-29). **Two of its twelve cells
+have been re-measured since and still read 0.788 m**: semi-implicit Euler at
+`dt` = 1e-4 (0.788191 → 0.788209 m, PASS) and at `dt` = 5e-4 (0.788207 →
+0.788226 m, PASS), one run each on the development host of the unit that made
+the change. The `implicitfast` and RK4 cells were **not** re-measured, so the
+"every passing cell" claim rests on the 2026-11-15 sweep for them, not on a
+post-M-29 measurement. The pattern
 is the textbook one, measured rather than assumed: implicit-in-velocity
 damping extends the stable timestep (step [03](03-integrators.md)), an
 explicit high-order method does not, and at 1 ms only `implicitfast`
