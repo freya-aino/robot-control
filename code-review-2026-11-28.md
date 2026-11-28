@@ -488,7 +488,28 @@ ruled out, each by measurement rather than argument:
 
 The remaining explanation is an actor outside the repository, acting on the main checkout while
 two sessions shared it. The mechanism is unidentified and the event did not recur once each
-session moved into its own worktree. `sudo fatrace -f D` would name the deleting process
+session moved into its own worktree.
+
+**Note added 2026-11-28, and a withdrawn explanation.** A related hazard was identified the
+same day and is worth recording next to this, but it is *not* the explanation: two sessions
+working in the **same checkout** share that checkout's HEAD and index, which is how one
+session's commits landed on a branch another session had switched to. Git **worktrees** do not
+share HEAD — verified directly here, each of `.git/HEAD`,
+`.git/worktrees/b6-spec-closure/HEAD` and `.git/worktrees/f2-main/HEAD` is a separate file — so
+a session in its own worktree cannot move another reader's HEAD, and the sessions that were in
+worktrees are excluded from the hazard.
+
+I briefly offered that hazard as an explanation for a `git status` read of mine that I could not
+reconcile, and I withdraw it: I cannot point to a specific read of this review's that it
+corrupted, the reads I can reconstruct are all accounted for by another session's concurrent
+edits, and the one branch switch I did observe in the main checkout announced itself in
+`git worktree list` at the time. An explanation that cannot name the read it explains is not
+better than no explanation.
+
+So the observation above stands as it was: **observed twice, restored twice, not reproduced,
+mechanism unknown.** It is the second unattributed event in that checkout that day, and if the
+two share a cause, replacing "unknown" with a mechanism that does not hold would bury the only
+lead. `sudo fatrace -f D` would name the deleting process
 directly; it is not installed here and needs `CAP_SYS_ADMIN`, so that is the user's call rather
 than something to run unprompted. Recorded here because a tracked file vanishing twice deserves
 a record, not because anything in `crates/` does it.
