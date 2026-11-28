@@ -99,6 +99,12 @@ pub struct HumanoidEnv<T: HumanoidTask> {
     prev_action: Vec<f64>,
     outcome: OutcomeCell,
     observation: Vec<f64>,
+    /// Set when a reset could not extract the state it had just built, so
+    /// `observation` and `prev_state` do not describe `state`. The next
+    /// [`Environment::step`] reports it as a physics failure instead of
+    /// acting on a stale observation and rewarding against a stale
+    /// `prev_state`; `reset` itself has no error channel.
+    undescribed: bool,
 }
 
 impl<T: HumanoidTask> HumanoidEnv<T> {
@@ -157,6 +163,8 @@ impl<T: HumanoidTask> HumanoidEnv<T> {
             prev_action,
             outcome: Rc::new(RefCell::new(None)),
             observation: Vec::new(),
+            // `new` extracted the home state above, by `?`.
+            undescribed: false,
         };
         env.observation = env.observe(&env.prev_state.clone());
         Ok(env)
@@ -226,15 +234,31 @@ impl<T: HumanoidTask> Environment for HumanoidEnv<T> {
         self.time = 0.0;
         self.step_count = 0;
         self.prev_action = vec![0.0; self.world.actuator_count()];
-        if let Ok(s) = self
+        match self
             .extractor
             .extract(&self.world, &self.state, &[], self.time)
         {
-            self.observation = self.observe(&s);
-            self.prev_state = s;
+            Ok(s) => {
+                self.observation = self.observe(&s);
+                self.prev_state = s;
+                self.undescribed = false;
+            }
+            // A reset that cannot describe its own state must not be
+            // indistinguishable from a good one: keeping the previous
+            // episode's observation and `prev_state` here would hand the
+            // policy an observation of a state it is not acting on and
+            // compute the first reward against a stale comparison, with
+            // nothing reported. The flag makes the next `step` a physics
+            // failure, which `outcome_task_fn` turns into a terminal
+            // episode with zero reward.
+            Err(_) => self.undescribed = true,
         }
-        let width = observation.len().min(self.observation.len());
-        observation[..width].copy_from_slice(&self.observation[..width]);
+        assert_eq!(
+            observation.len(),
+            self.observation.len(),
+            "reset buffer must be observation_width() wide"
+        );
+        observation.copy_from_slice(&self.observation);
         *self.outcome.borrow_mut() = None;
     }
 
@@ -246,7 +270,7 @@ impl<T: HumanoidTask> Environment for HumanoidEnv<T> {
             observation,
             physics_failure: true,
         };
-        if action.len() != self.world.actuator_count() {
+        if self.undescribed || action.len() != self.world.actuator_count() {
             return failure(self.observation.clone());
         }
         let nv = self.world.nv();
@@ -452,6 +476,50 @@ mod tests {
         assert_eq!(a, b, "the same seed must reproduce the same start");
         env.reset(SeedStream::new(12, 0), &mut b);
         assert_ne!(a, b, "a different seed must move the start");
+    }
+
+    #[test]
+    fn a_reset_that_cannot_describe_its_state_makes_the_next_step_a_failure() {
+        // `reset` has no error channel, so a failed extraction used to
+        // leave the previous episode's observation and `prev_state` in
+        // place against a freshly perturbed `state` — the policy acting on
+        // an observation of a state it is not in, with the first reward
+        // computed against a stale comparison, and nothing reported.
+        let mut env = standing_env();
+        let mut obs = vec![0.0; env.observation_width()];
+        env.reset(SeedStream::new(5, 0), &mut obs);
+        assert!(
+            !env.step(&vec![0.0; env.action_width()], Duration::ZERO)
+                .physics_failure
+        );
+
+        env.undescribed = true;
+        let step = env.step(&vec![0.0; env.action_width()], Duration::ZERO);
+        assert!(
+            step.physics_failure,
+            "an undescribed reset must report a physics failure"
+        );
+        // And therefore a terminal episode with zero reward.
+        let f = outcome_task_fn(env.outcome_cell());
+        let (reward, termination) = f(&[], &[], &[], 1, step.physics_failure);
+        assert_eq!(termination, Termination::Terminal);
+        assert_eq!(reward.total(), 0.0);
+
+        // A good reset clears it.
+        env.reset(SeedStream::new(6, 0), &mut obs);
+        assert!(!env.undescribed);
+        assert!(
+            !env.step(&vec![0.0; env.action_width()], Duration::ZERO)
+                .physics_failure
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "observation_width")]
+    fn a_reset_buffer_of_the_wrong_width_is_a_named_caller_bug() {
+        let mut env = standing_env();
+        let mut short = vec![0.0; env.observation_width() - 1];
+        env.reset(SeedStream::new(1, 0), &mut short);
     }
 
     #[test]
