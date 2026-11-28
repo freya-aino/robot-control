@@ -4,12 +4,21 @@
 //! A `robot-bridge/1` file names the robot it serves, maps every actuated
 //! joint of that robot's profile onto a wire index, and declares the link
 //! timing it expects. Loading it against the profile validates the whole
-//! mapping before any transport exists: every actuated joint mapped exactly
-//! once, indices dense, the command validity agreeing with the profile's
-//! own firmware contract — a mismatch is refused by name, never averaged.
+//! mapping before any transport exists: the declared robot being the
+//! profile's own, every actuated joint mapped exactly once, indices dense,
+//! the command validity agreeing with the profile's own firmware contract —
+//! a mismatch is refused by name, never averaged.
 //! The validated bridge then builds the existing [`crate::link::WireAdapter`]
 //! and permutes values between the profile's joint order and the wire's,
 //! so `robot-control` never learns a robot-specific ordering.
+//!
+//! The identity is checked, not inferred from the mapping. Two profiles of
+//! one robot family share joint names while differing in the identity the
+//! rest of the stack gates on (`robot-cli`'s activation check builds a
+//! host's identity as `"{name}/{profile_version}"`), so a bridge whose
+//! joints happen to validate is not thereby a bridge for this robot: a
+//! wrong file would permute commands onto the wrong wire slots and impose
+//! its own watchdog timing, both silently.
 //!
 //! The protocol stays `robot-wire/1`: this module adds no transport and no
 //! vendor code. For a robot whose firmware speaks something else (the G1's
@@ -49,6 +58,16 @@ pub enum BridgeError {
     UnknownKey(String),
     /// The `protocol` is not `robot-wire/1`, the only committed protocol.
     UnknownProtocol(String),
+    /// The declared `robot` is not the name of the profile the bridge was
+    /// loaded against. The joint mapping alone cannot catch this: profiles
+    /// of one robot family share joint names, so the identity is compared
+    /// rather than inferred.
+    RobotMismatch {
+        /// The robot the bridge file declares.
+        bridge: String,
+        /// The name of the profile it was loaded against.
+        profile: String,
+    },
     /// The profile has an actuated joint the mapping does not name.
     UnmappedJoint(String),
     /// The mapping names a joint the profile does not have.
@@ -85,6 +104,11 @@ impl fmt::Display for BridgeError {
             Self::UnknownProtocol(p) => {
                 write!(f, "bridge protocol {p:?} is not \"robot-wire/1\"")
             }
+            Self::RobotMismatch { bridge, profile } => write!(
+                f,
+                "bridge serves robot {bridge:?}, but the profile it was loaded \
+                 against is {profile:?}"
+            ),
             Self::UnmappedJoint(j) => {
                 write!(f, "actuated joint {j:?} has no wire index in the bridge")
             }
@@ -158,6 +182,12 @@ impl BridgeConfig {
             return Err(BridgeError::UnknownProtocol(protocol));
         }
         let robot = get("robot")?;
+        if robot != profile.name.as_str() {
+            return Err(BridgeError::RobotMismatch {
+                bridge: robot,
+                profile: profile.name.as_str().to_owned(),
+            });
+        }
         let endpoint = get("endpoint")?;
         let interface_source = get("interface_source")?;
         let int = |key: &'static str| -> Result<i64, BridgeError> {
@@ -304,6 +334,39 @@ mod tests {
         let mut back = vec![0.0; 29];
         bridge.from_wire(&wire, &mut back);
         assert_eq!(back, vals);
+    }
+
+    #[test]
+    fn a_bridge_naming_a_different_robot_is_refused_even_when_the_mapping_fits() {
+        // The mapping cannot catch a wrong file: change only the identity
+        // line and every joint still maps exactly once onto a dense, unique
+        // index, so the whole mapping validates. What makes this file the
+        // wrong one is the robot it declares, which is why the identity is
+        // compared against the profile instead of inferred from the joints.
+        let (text, profile) = g1();
+        let foreign = text.replace(
+            "robot = \"unitree-g1-29dof-usd\"",
+            "robot = \"boston-dynamics-atlas\"",
+        );
+        assert_ne!(foreign, text, "the identity line must have been replaced");
+        let err = BridgeConfig::load(&foreign, &profile).unwrap_err();
+        assert_eq!(
+            err,
+            BridgeError::RobotMismatch {
+                bridge: "boston-dynamics-atlas".to_owned(),
+                profile: "unitree-g1-29dof-usd".to_owned(),
+            },
+            "{err}"
+        );
+        // A profile of the same family: joint names and the mapping are
+        // identical, only the identity differs, and that alone is the
+        // refusal. This is the case the mapping check can never see.
+        let mut variant = profile.clone();
+        variant.name = robot_types::ids::Name::new("unitree-g1-29dof-usd-rev2").unwrap();
+        assert!(matches!(
+            BridgeConfig::load(&text, &variant),
+            Err(BridgeError::RobotMismatch { .. })
+        ));
     }
 
     #[test]
