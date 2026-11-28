@@ -14,8 +14,62 @@ dev-dependency, for the test suite only).
 | `gae` | Generalized advantage estimation, taking a correct per-step bootstrap value — see the bug below |
 | `gaussian_policy` | A diagonal Gaussian policy: a mean network plus a state-independent log-std vector |
 | `checkpoint` | Save and resume for `PpoAgent` and `Rng`: manifest-based directory layout, atomic write, schema and digest-verified chunks (ADR 0007). |
-| `rollout` | `RolloutBuffer`: a bounded on-policy store over `robot_types::transition::Transition` itself, per §7.6 |
+| `rollout` | `RolloutBuffer`: a bounded on-policy store over `robot_types::transition::Transition` itself, per §7.6; implements `TransitionStore` |
+| `replay` | `TransitionStore`, the read interface every store offers, and `ReplayRing`: the preallocated fixed-capacity ring with explicit overwrite and generation IDs of §7.6 item 1 |
+| `sampler` | `Sampler` over any store, `SumTree`, `UniformSampler` and `PrioritizedSampler` (proportional variant), with probabilities, importance weights and source generations on every batch — §7.6 item 2 |
 | `ppo` | `PpoAgent`: ties everything above into one trainable agent against any `robot_sim::env::Environment` |
+
+## Storage and sampling are separate, and PPO still does not sample
+
+SPECS.md §7.6 item 2 requires that "storage and sampling MUST be separate
+interfaces", with prioritized sampling "including a sum-tree
+implementation", and that "stale or overwritten references MUST be
+rejected". All three are implemented:
+
+- **One read interface, two retention policies.** `replay::TransitionStore`
+  exposes occupancy, a `SlotRef` per slot and the transition behind a
+  reference. `ReplayRing` declares `RetentionPolicy::BoundedRing` and
+  overwrites its oldest slot; `RolloutBuffer` declares
+  `RetentionPolicy::OnPolicyBatch` and refuses a push past capacity. A
+  sampler draws from either and knows neither.
+- **Generations make a reference checkable.** Every ring write bumps that
+  slot's generation, so a `SlotRef` taken before the write fails with
+  `TransitionError::StaleGeneration` instead of reading the transition that
+  replaced it — the failure that would otherwise train a learner on data it
+  did not select. The on-policy buffer never overwrites a live slot, so its
+  only staleness boundary is `clear()`, which bumps a buffer-wide
+  generation. Clearing deliberately does *not* reset generations: a
+  reference taken before a clear has to stay refusable after it.
+- **Prioritized sampling over a sum-tree.** `(|error| + epsilon)^alpha`
+  priorities, stratified selection over equal segments of the total mass,
+  and `(1 / (n * p))^beta` importance weights normalized so the batch
+  maximum is 1. The tree is a complete binary heap in one array, leaves
+  rounded up to a power of two; padding leaves hold zero mass and can never
+  be drawn. A zero total mass, a negative or non-finite priority, a
+  non-finite exponent, and a tree too small to address the store are each
+  refused by name rather than resolved by picking index zero.
+- **A stale priority is reported, not resampled.** If the tree selects a
+  slot the store no longer holds, the draw fails with
+  `SamplerError::StaleSlot`. Quietly redrawing would bias the distribution
+  by exactly the stale mass, which is the kind of silent bias this project
+  refuses elsewhere.
+
+**PPO deliberately does not use a sampler.** `PpoAgent::update` still reads
+`RolloutBuffer::as_slice` in collection order, and that is not an omission:
+generalized advantage estimation is a *sequential derived view* over a
+trajectory (§7.6 item 3), so drawing its transitions out of order would
+compute wrong advantages, not merely different ones. The separation the
+clause asks for is between the interfaces, and it is real — the same
+`UniformSampler` draws from the on-policy buffer in a test. A learner that
+genuinely wants prioritized replay (an off-policy critic, the §9.4
+competitive learner's behaviour buffer) is what `PrioritizedSampler` is
+built for, and it needs no new transition format to use it.
+
+**Not implemented, and not claimed.** Item 2's other MAYs — sequence/window
+sampling and HER-style goal relabeling — are further implementors of the
+same trait and do not exist. No persistence path exists for a ring (§7.6
+item 5 chunks cover the on-policy buffer only), and no derived cache records
+a computation version yet (item 3's second sentence).
 
 ## A real bug `gae.rs`'s signature now prevents
 
