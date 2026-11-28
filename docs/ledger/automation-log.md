@@ -1548,3 +1548,64 @@ Specs at 0.1.9-draft. Gate: 1085 tests, fmt and clippy clean.
   definition's frontmatter was checked for a `name` matching its filename, a
   description, a tool list and a model. `AGENT.md`'s crate count of 25 carries
   over another session's uncommitted one-line correction, with its agreement.
+
+## Entry 2026-11-28 — the multi-agent integration guide
+
+- **Tool:** Claude Code (Anthropic CLI agent), session `robot-control-b8`, main
+  checkout. Third entry from this session today.
+- **Model identity/version:** `claude-opus-5`.
+- **Prompt in the owner's words:** "multi agent designations should be
+  mandatory, that means using multiple agents to resolve specifically
+  designated quantized integration tasks. mostly adding entries on top of the
+  pre-existing datamodels... there should not be specific agent runtime
+  definition but rather a guide to using multi agent systems to deligate and
+  organize tasks for integrating new elements", designating three classes — a
+  new simulation, a new goal with its metrics and tuning, and new policies and
+  multi-policy systems — and asking "am I missing something?". The answer given
+  was four further classes plus two smaller ones; the owner took all of them
+  and added the requirement that the designations be revised as the codebase
+  changes.
+- **Produced:** `docs/multi-agent-integration.md`, which designates nine
+  integration classes and cuts each into units declaring owned paths,
+  interface, done-when, record and blockers. No new agent runtime definition
+  was added, per the instruction; the guide names roles that already exist in
+  `.claude/agents/`.
+- **The argument it rests on, which is the specification's and not this
+  session's:** SPECS.md §9.5 items 1-3, §9.4.2 item 6, §9.7.2 item 3 and
+  §2.3.1 already require that held-out sets, acceptance thresholds and
+  measurements be fixed independently of whatever proposed the training
+  distribution — "otherwise the generator and the examiner are the same
+  process". Mandatory decomposition is therefore how those clauses are
+  satisfied rather than a preference, and the unit tables name which units may
+  not be the same agent. The strictest case is the goal class: the held-out set
+  and the acceptance profile may not be the agent that proposes the training
+  distribution, and the measurement may not be the agent that authored the
+  reward terms or the rule set.
+- **The negative designation:** work inside SPECS.md §12's isolation boundary
+  — supervisor, hardware, control — is not fanned out. One named owner,
+  serial, with a safety case. No agent enables a hardware path, promotes an
+  evidence state or closes an acceptance row.
+- **The maintenance requirement, made enforceable rather than requested:** the
+  new `robot_devtools::extension_points` reads the extension-point table of
+  SPECS.md §9.3 and the guide's provider-class list, compares them name by name
+  and in order, and reports every disagreement. A seam added to the
+  specification and not listed in the guide fails the gate; so does a seam
+  invented in the guide; so does a renamed section, which would otherwise let
+  the check pass by finding nothing on either side. Five tests, one of them the
+  live cross-document comparison through `include_str!`. The same obligation is
+  written into AGENT.md's records section and into the `spec-author`,
+  `crate-implementer` and `record-keeper` definitions.
+- **A miscount corrected in passing:** §9.3 has **fourteen** extension points,
+  not the thirteen stated in conversation; the three added for §9.8 took it
+  from eleven. The guide's list is generated from the specification's own table
+  rather than retyped, which is why the check can be exact.
+- **What this entry does not claim:** no designation in the guide has been
+  revised by use, because the file is a day old. It says so in its own closing
+  section and tells the first task in each class to expect a unit that was
+  really two, and to correct the table rather than work around it.
+- **Verification:** `cargo fmt --all -- --check` clean, `cargo clippy -p
+  robot-devtools --all-targets -- -D warnings` clean, `cargo test -p
+  robot-devtools --lib` 39 passed (34 before, so five are this entry's). The
+  workspace run for this change is reported in the commit rather than here,
+  because `main` moved under this session mid-run when another session landed
+  five commits.

@@ -51,7 +51,14 @@ so a sentence you write loosely becomes a defect someone implements faithfully.
    two line by line, so **run `cargo test --workspace`, not a per-crate
    test** — a per-crate run cannot see it, and it will fail for the next
    session instead of for you.
-7. **Open questions, not silence.** Where you cannot decide, add an Appendix C
+7. **An extension point obliges the guide.** Adding a row to the Section 9.3
+   extension-point table means adding the same name, in the same order, to the
+   provider class of `docs/multi-agent-integration.md`.
+   `robot_devtools::extension_points` compares the two documents and fails the
+   gate on a mismatch, in either direction. Adding or renaming a record type,
+   or adding a crate, means checking that guide's class and unit lists still
+   describe the work.
+8. **Open questions, not silence.** Where you cannot decide, add an Appendix C
    entry: the question, what it blocks, what closes it, and the interim
    position. An interim position is what happens until the question is
    answered, not a preference.

@@ -12,13 +12,17 @@
 //! `services/` registry of containerized foreign services (rows A-51 and
 //! A-52), run by the same binary. [`publish`] snapshots the knowledge base
 //! into a content-addressed blob store, so other records can cite one
-//! specific state of it by identity.
+//! specific state of it by identity. [`extension_points`] compares the
+//! extension-point table of SPECS.md Section 9.3 against the list
+//! `docs/multi-agent-integration.md` carries, so the delegation guide cannot
+//! drift from the seams it designates work for.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
 pub mod exclusion_gate;
+pub mod extension_points;
 pub mod inventory;
 pub mod knowledge_base;
 pub mod ledger;
