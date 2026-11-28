@@ -70,3 +70,22 @@ Whichever batching strategy is used, variable per-environment active-contact cou
 4. **Candle's custom-kernel path (`cutile`) is not recommended** for this use. It is CUDA-only (no AMD, no Apple, no CPU fallback), requires GPU compute capability `sm_80`+ (Ampere or newer) and a heavier native toolchain (CUDA 13.2+, `clang`, NVIDIA's own `tileiras` compiler) at kernel-build time, and is structurally scoped to implementing one custom tensor operation inside Candle's existing op-graph — a narrower, newer, more hardware-constrained path than CubeCL's, with no found precedent beyond Candle's own introductory guide [Rust-GPU §16].
 5. **No existing Rust-native GPU-batched rigid-body physics engine was found to build on or benchmark against** — a credible-looking "RapierGPU" project surfaced in search was a single-day, one-star, eight-months-abandoned experiment, and no other candidate repository was found at all [Rust-GPU §16]. This document records that whatever gets built under this section is, as far as research could determine, close to first-of-its-kind in the Rust ecosystem specifically — a materially different risk profile than this project's other "author a scoped interim, validated independently" decisions have had (the IK solver, the linear algebra, the URDF importer, this session's own CPU ABA/RNE — every one of those had an established non-Rust reference implementation to validate numerical correctness against; a Rust-native GPU-batched contact solver does not, beyond the CPU reference backend this project builds for itself in 11.4).
 6. A C/CUDA-authored kernel, or a binding to an existing foreign GPU physics library, remains available only through the `SPECS.md` Section 2.1 foreign-dependency exception procedure. This document does not request that exception and does not assume it will be granted; Sections 11.3 items 1-5 are the default path pending that procedure, not a placeholder for it.
+
+## Multi-entity note
+
+Two G1 entities in one environment roughly double the degrees of freedom and add
+a dense cross-entity contact block, so every argument in this step's *Size* and
+*Conditioning* notes, and in Appendix D M-22, gets worse rather than better: the
+per-thread dense Cholesky workspace one-thread-per-environment needs grows with
+the square of the combined degree-of-freedom count, and the conditioning of the
+combined mass matrix is no better than the worse of its blocks. `SPECS.md`
+Section 9.8.3 item 3 therefore forbids resting any multi-entity throughput claim
+on this path, and item 4 turns the strategy choice into a measurement on a
+two-entity G1 fixture — one thread per environment against per-tree-level
+vectorization, reporting per-thread working-set size and solver iteration counts
+alongside any timing. That measurement is [Appendix B](appendix-b-open-questions.md)
+S-13, which extends S-01 rather than replacing it; S-01's own question is
+unchanged. Nothing here is scheduled: the interim position is CPU only, and the
+AMD/NVIDIA target of `docs/decisions/0020-gpu-compute-targets-amd-nvidia.md`
+still postpones this work until those systems exist. Platform requirement:
+`SPECS.md` Section 9.8.3 (`TODO(ME-16)`, `TODO(ME-17)`, `TODO(ME-19)`).

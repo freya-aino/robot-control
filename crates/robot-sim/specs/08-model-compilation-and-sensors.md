@@ -95,3 +95,21 @@ is worth stating here because this step owns the import.
 1. `robot_model::urdf::parse_link`'s current behavior — a missing `<inertial>` element silently becomes `MassProperties::MASSLESS` — is a real, now-named gap against the reference's own URDF-import compiler behavior: the reference's `inertiafromgeom` defaults to `"auto"` (infer mass/inertia from the attached collision geometry's volume and a density when `<inertial>` is absent) specifically because, in its own documentation's words, "a number of publicly available URDF models [have] seemingly arbitrary inertias" [the reference simulator §9]. `robot-model` SHOULD add geometry-based inertia inference as an explicit, opt-in import mode (never a silent default change to existing behavior, consistent with `SPECS.md` §7.1's "reject unsupported constructs explicitly" ethos already governing this importer) rather than leaving every under-specified link massless.
 2. A static-body-fusing pass (collapsing a chain of links connected only by `Fixed` joints into their parent, matching the reference's own `fusestatic` default for URDF import specifically [the reference simulator §9]) MAY be added as a separate, explicit transform a caller opts into — the vendored G1 fixture's 39 links/38 joints (versus what the reference's own compiler would produce from the identical URDF) is the concrete, already-present example this would change. This MUST remain optional: `robot-viewer`'s inspection use case benefits from every named link surviving import; a GPU-batched dynamics pass benefits from fewer, fused bodies.
 3. Mesh collision geometry MUST be reduced to a convex hull before any narrow-phase collision routine sees it, matching the reference's own compile-time `qhull` step [the reference simulator §4, §9] — never at simulation time, and never passing a full concave mesh into a convex-convex collision routine.
+
+## Multi-entity note
+
+[Step 13](13-multi-entity-worlds.md) section 13.3 requires this importer to be
+addressable by prim path, and to report a stage's articulation roots when asked
+to discover them, instead of implying the stage's `defaultPrim` is the only
+robot. Two entities built from one source layer MUST compile to identical
+bodies, joints, actuators, limits and collision geometry, differing only in
+identity and placement, and the hulls built here are shared between instances
+rather than rebuilt per instance — hulling the G1's 15 mesh colliders twice is
+duplicated compile cost that also invites two instances which are not bitwise
+identical. Instancing lives in the scene layer that sublayers the vendored
+robot layer; the layer itself is not edited, exactly as `SPECS.md` Section 9.1
+already forbids editing it to add a collider. Interaction volumes are read in
+the same pass as colliders under that section's tag discipline, and a tagged
+volume the simulator cannot evaluate refuses the run by name; the tag names are
+`SPECS.md` C-32. Platform requirement: `SPECS.md` Section 9.8.1 items 1 and 2
+and Section 9.8.4 item 5 (`TODO(ME-01)`, `TODO(ME-02)`, `TODO(ME-24)`).

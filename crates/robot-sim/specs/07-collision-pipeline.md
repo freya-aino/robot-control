@@ -138,3 +138,22 @@ assumption; the ones on the GJK/EPA path are now relative.
 3. A body-pair exclusion mechanism equivalent to `contype`/`conaffinity` bitmasks and parent-child/same-body exclusion MUST exist, so adjacent-link self-collision (e.g. a URDF-imported humanoid's own forearm and upper arm) does not require per-model manual exclusion lists.
 4. Collision margin (a surface-inflation distance below which contacts are detected but only generate force below a tighter threshold) and gap (detection-only, for adhesion-style effects) SHOULD both be supported as per-geometry-pair parameters, matching the reference's own [the reference simulator §4].
 5. Signed-distance-field collision (non-convex shapes via SDF gradient descent, the reference simulator 3.x) is an explicit non-goal (Section 1.6).
+
+## Multi-entity note
+
+[Step 13](13-multi-entity-worlds.md) section 13.2 adds an entity dimension to
+item 3's pair filter: a pair is intra-entity (the adjacency and all-pairs
+self-collision rules above, unchanged), cross-entity, or
+entity-against-environment, and contact parameters — friction including the
+`condim` 4 and 6 coefficients, impedance and margin — are resolvable per class
+rather than inherited from the single intra-entity scalar
+`World::with_pair_friction` carries today. The narrow phase needs no new shape
+pair, because a cross-entity contact is a convex-pair query between two placed
+shapes, which is what this pipeline already answers; that is a claim step 13's
+"Done when" establishes rather than an assumption. What is new is the contact
+*record*: both sides' entity, link and shape identity with the solver's applied
+impulse, the normal and the relative velocity, because hit attribution at the
+platform level is built on exactly that. Interaction volumes reuse this step's
+proximity queries and MUST NOT reach its contact rows. Open: S-14. Platform
+requirement: `SPECS.md` Section 9.8.1 item 6 and Section 9.8.5 items 1 and 2
+(`TODO(ME-06)`, `TODO(ME-26)`, `TODO(ME-27)`).
