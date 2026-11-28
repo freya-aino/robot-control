@@ -76,9 +76,10 @@ Two things about measuring the gate, both learned by getting them wrong:
   binaries, and the failure looks like a test failure: `could not execute
   process target/debug/deps/<crate>-<hash> (never executed) / No such file or
   directory`. Run `CARGO_TARGET_DIR=/tmp/<session>/target cargo test
-  --workspace` instead. A workspace run that stops after some of the binaries
-  and still exits 0 is this, not a pass — count the `test result` lines and
-  compare against a full run before believing a number.
+  --workspace` instead. A workspace run that stops partway and still exits 0
+  is this, not a pass — count the `test result` lines and compare against a
+  full run before believing a number. Result lines are not binaries: a clean
+  run has 39 test binaries and 24 doc-test runs against 64 result lines.
 - **Summing `test result` lines overcounts by one.**
   `checkpoint_is_loaded_by_a_separate_process` re-spawns the test binary, so
   the child prints a second summary for a test already counted. Report distinct

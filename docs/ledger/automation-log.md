@@ -1531,6 +1531,19 @@ Specs at 0.1.9-draft. Gate: 1085 tests, fmt and clippy clean.
   `code-review-2026-11-28.md`'s own gate table and is not this session's; the
   shared-`target/` diagnosis and the Section 14 trap were measured here and in
   `robot-control-f9`'s gate runs respectively.
+- **Corrected the same day**, after review by the session that measured the
+  numbers (`robot-control-f9`): `gate-runner`'s shared-`target/` bullet said
+  "43 of 64 test binaries" where the measurement was 43 of the 64 `test result`
+  lines — the exact conflation that definition exists to prevent. A clean
+  isolated run has 39 test binaries plus 24 doc-test runs, 63
+  `Running`/`Doc-tests` lines, against 64 result lines, the extra one being the
+  re-spawned child. Both files now state the distinction. The definition also
+  gained the gate's lint-versus-test asymmetry: the gate lints feature-gated
+  code and does not test it, and the feature-on clippy lines are the only part
+  that compiles this workspace's `unsafe`. `enterTest` in `devenv.nix` is four
+  steps as of this entry's date; the two feature-on lines closing review
+  finding M1 are prepared in another session and not yet in `main`, which the
+  definition says rather than describing a gate that does not exist.
 - **Verification:** documentation and agent definitions only, no code. Every
   definition's frontmatter was checked for a `name` matching its filename, a
   description, a tool list and a model. `AGENT.md`'s crate count of 25 carries

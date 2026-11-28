@@ -15,6 +15,15 @@ Inside the devenv shell, `devenv test` is the whole thing: `cargo fmt --all --
 --check`, `cargo clippy --workspace --all-targets -- -D warnings`, the
 `exclusion-gate` binary (ADR 0013), and `cargo test --workspace`.
 
+The gate **lints** feature-gated code and does not **test** it, and that
+asymmetry is deliberate: the feature-on clippy lines are the only part of the
+gate that compiles this workspace's `unsafe` at all. Check `enterTest` in
+`devenv.nix` for the current step list rather than trusting this paragraph —
+as of 2026-11-28 it is four steps, and the two feature-on clippy lines
+(`-p robot-sim-gpu --features cubecl`, `-p robot-viewer-app --features bevy`)
+that close review finding M1 are prepared in another session and not yet in
+`main`.
+
 Run the pieces separately when you need to attribute a failure, and **always
 with your own target directory**:
 
@@ -28,10 +37,13 @@ CARGO_TARGET_DIR=/tmp/<session>/target cargo test --workspace
   directory delete each other's test binaries. The symptom reads as a test
   failure — `could not execute process target/debug/deps/<crate>-<hash> (never
   executed) / No such file or directory (os error 2)` — and a run that stops
-  after a fraction of the binaries can still exit 0. One measured instance: 43
-  of 64 test binaries, exit code 0, on a tree that gave 64 minutes later with
-  no edits. Always report how many `test result` lines you saw, so a short run
-  is visible.
+  after a fraction of the binaries can still exit 0. One measured instance: 43 of
+  the 64 `test result` lines, exit code 0, on a tree that produced all 64
+  minutes later with no edits. Always report how many `test result` lines you
+  saw, so a short run is visible — and note that result lines are not
+  binaries: a clean isolated run has 39 test binaries plus 24 doc-test runs,
+  63 `Running`/`Doc-tests` lines, against 64 result lines. The extra one is the
+  duplicate the next bullet explains.
 - **Summing `test result` lines overcounts by one.**
   `checkpoint_is_loaded_by_a_separate_process` re-spawns the test binary and
   the child prints its own summary for a test already counted. Report distinct
