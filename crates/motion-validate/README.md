@@ -92,7 +92,7 @@ and message, so a threshold change can revisit them.
 
 ## Testing
 
-`cargo test -p motion-validate`: 26 tests. They cover:
+`cargo test -p motion-validate`: 32 tests (measured 2026-11-28 at 152a8b1 with `cargo test --offline -p motion-validate`: 32 passed, 0 failed in the lib unit tests; 0 doc tests). They cover:
 - a point mass over a box sole with the hand-computed CoP margin (+0.04 m
   centred, −0.05 m with the sole shifted past the body), the standing G1's
   CoP inside its sole spheres, a 20 m/s² sideways acceleration pushing it

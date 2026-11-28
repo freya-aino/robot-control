@@ -70,17 +70,17 @@ a dropped frame a counted fact, not a guess.
 
 ## Testing
 
-`cargo test -p motion-io`: 35 tests. They cover:
-- BVH hierarchy, root handling, rotation order and rejection cases (8);
+`cargo test -p motion-io`: 40 tests (measured 2026-11-28 at 152a8b1 with `cargo test --offline -p motion-io`: 40 passed, 0 failed in the lib unit tests; 0 doc tests). They cover the following areas. Counts in parentheses are `#[test]` attributes in the named file, counted 2026-11-28 with `grep -c '#\[test\]' crates/motion-io/src/*.rs` at 152a8b1 (working tree dirty, so the revision alone does not identify the code counted); they sum to 40 (9+4+6+5+6+3+3+4), the measured total. A bullet that spans two files says so. Re-run the grep to check; the numbers are not maintained by hand.
+- BVH hierarchy, root handling, rotation order and rejection cases (`bvh.rs`: 9);
 - BVH export round-tripping through the parser in every Euler order,
-  including gimbal lock;
+  including gimbal lock (`bvh_export.rs`: 4);
 - C3D in integer Intel and float MIPS layouts, residuals, analog scaling,
-  VAX float conversion and truncation;
+  VAX float conversion and truncation (`c3d.rs`: 6);
 - stored, fixed-Huffman and dynamic-Huffman DEFLATE streams, the output
-  limit, and the CRC-32 check value;
-- NPY and ZIP round trips, corruption, Fortran order;
-- AMASS SMPL-H import with its tree and rate, and refused widths;
+  limit, (`inflate.rs`: 5; the CRC-32 check value is in `npz.rs`, counted there);
+- NPY and ZIP round trips, corruption, Fortran order (`npz.rs`: 6, including the CRC-32 test);
+- AMASS SMPL-H import with its tree and rate, and refused widths (`amass.rs`: 3);
 - content-based detection, originals stored before parsing, and Y-up
-  centimetre inspection;
+  centimetre inspection (`import.rs`: 3);
 - capture gaps, confidence, sampling time, malformed lines and UDP
-  delivery.
+  delivery (`capture.rs`: 4).

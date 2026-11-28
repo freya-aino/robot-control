@@ -5,9 +5,12 @@
 //! expected duration, contact assumptions, supported disturbances,
 //! inference memory requirement and outgoing transition contracts." Every
 //! field below is one of those. Section 10.1's Markdown prose descriptor is
-//! not implemented in this crate; if one is added it is a separate,
-//! non-authoritative catalog entry that "MUST NOT relax any feasibility
-//! check" against these typed fields.
+//! not part of this file: it lives in `catalog.rs` (TF-IDF lexical search,
+//! `compose`, `disagreements`) as a separate, non-authoritative catalog
+//! entry that "MUST NOT relax any feasibility check" against these typed
+//! fields. Nothing wires the catalog into routing yet: `Selector::decide`
+//! never consults it, and the CLI's `skills search` indexes name and tags,
+//! not Markdown.
 
 use robot_types::ids::Name;
 use robot_types::time::Duration;
