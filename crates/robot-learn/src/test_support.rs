@@ -27,6 +27,11 @@ pub fn transition_at(timestep: u32) -> Transition {
         episode_id: "ep-0".to_owned(),
         timestep,
         env_id: EnvId::new(0),
+        // The single-agent, single-entity case of SPECS.md §9.8: these
+        // fixtures exercise storage and sampling, not multi-entity identity.
+        agent: Transition::SOLE_AGENT,
+        entity: Transition::SOLE_ENTITY,
+        opposing: Vec::new(),
         robot_profile: "pendulum-fixture/1.0".to_owned(),
         observation: vec![0.0, 0.0],
         action: vec![0.1],
