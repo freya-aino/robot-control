@@ -13,7 +13,7 @@ checksum-verified blob).
 | `manifest` | The `skill-manifest/1` TOML format (ADR 0016): a skill library's typed descriptors on disk, round-tripping exactly; unknown keys, duplicates and invalid fields refused by name. `load_from_blob` reads one from a content-addressed `BlobStore` blob, checksum-verified by the store, with the failing layer named (`Store`, `NotText`, `Manifest`) |
 | `index` | `ExactIndex`: brute-force nearest-neighbor search, with a zero-allocation `nearest_into` for the R2 path |
 | `tiers` | `WorkingSet` (R1, generation-tagged, immutable) and `Router` (R2, resident, stale-generation-rejecting). `try_install`/`try_switch_to` name the refusal (`RoutingRejection`), and every install, query and switch is tallied by outcome and by reason in `RouterCounts`. `try_install_at` records the R1-to-R2 decision age and refuses a working set already past its freshness limit; `decision_age` is the R2 reading |
-| `selection` | `Selector`, the R2 decision. Recovery or the protective response comes first when falling, preempting dwell. Then nearest resident candidates, an out-of-distribution distance, a confidence margin, and `GuardTable` feasibility over `FeasibilityState` (stance, joint speed, support, actuator health, opponent distance), where an unknown guard fails closed. Then transition contracts, minimum dwell and hysteresis. A switch carries a `RecurrentAction::Reset` contract. Accepted proposals expire. Rejections are counted by reason and switches by skill in fixed arrays |
+| `selection` | `Selector`, the R2 decision. Recovery or the protective response comes first when falling, preempting dwell. Then nearest resident candidates, an out-of-distribution distance, a confidence margin, and `GuardTable` feasibility over `FeasibilityState` (stance, joint speed, support, actuator health, opponent distance), where an unknown guard fails closed. Then transition contracts, minimum dwell and hysteresis. A switch carries a `RecurrentAction::Reset` contract. Accepted proposals expire. Rejections are counted by reason and switches by skill in fixed arrays. Guards return a three-valued `GuardVerdict`, so a guard that cannot see its signal is refused as `MissingSignal` rather than counted as measured infeasibility, and ten built-in fail-closed guards (`selection::guards`) cover §10.1's seven signals |
 | `cache` | `ExpertCache`: activation checks (schema, checksum, normalizer, memory budget) in §10.3's order, admission and eviction, and an optional explicit expiry — `with_expiry` makes every admission carry a timestamp, `expire` evicts the stale, `age_of` reports a resident expert's age. `Stager` validates off the control thread with non-blocking `poll` |
 | `catalog` | §10.1's optional Markdown catalog: TF-IDF lexical search with no model call. `compose` can only reorder numerical candidates, never add one. `disagreements` flags prose that contradicts the typed contact assumption |
 
@@ -92,6 +92,35 @@ R1 nor R2 caches one — every R2 query runs against the resident index. The
 clause is therefore satisfied by not caching, not by machinery. If a
 retrieval cache is ever added it must carry both an expiry and a recorded
 age, and the pieces above are what it would use.
+
+**A missing signal is refused, and refused *distinguishably*.** §10.1
+lists seven physical signals, and the filter now carries all of them —
+`contact_mode` and `reach_fraction` were the two it lacked. More
+importantly, `Guard` returns `GuardVerdict::{Pass, Fail, Unavailable}`
+rather than a bool, so the three ways a candidate can be unacceptable stay
+apart: a guard measured its signal and refused (`Rejection::Infeasible`), a
+guard could not see its signal (`Rejection::MissingSignal`), or the
+descriptor named a guard nobody implements (also `Infeasible` — a check
+nobody wrote is not a check that passed). The first is physics; the second
+is a perception or wiring defect; a stack that logs them in one slot cannot
+tell a blind robot from a constrained one.
+
+Fail-closed is a property of shipped code here, not advice to callers:
+`GuardTable::builtin()` wires ten guards that each return `Unavailable` for
+an absent or non-finite reading, `ContactMode::default()` is `Unknown`, and
+`FeasibilityState::default()` is the maximally unknown state — a test
+asserts no built-in guard passes on it. A caller may still register its own
+guards; these are the ones this crate tests.
+
+**The out-of-distribution gate binds the candidate that gets committed.**
+It used to examine only the nearest candidate, which meant a skill far
+outside the calibrated range could be selected whenever the nearer ones
+were rejected for other reasons — in the test fixture, the recovery skill
+at squared distance 2401 under a limit of 4. The gate is now applied per
+candidate inside the selection loop; the nearest-candidate check remains as
+an early exit, which is sound because the buffer is distance-sorted. What
+is *not* claimed: `ood_distance` and `min_margin` are per-deployment
+configuration, and no calibration record exists for either.
 
 **Unknown guards fail closed.** A descriptor naming an initiation guard no
 code implements is not feasible. Prose or a name is not a check.

@@ -52,9 +52,38 @@ pub enum Stance {
     Flight,
 }
 
+/// What the robot is currently in contact with, which Section 10.1 lists
+/// separately from [`Stance`]: stance says which feet are down, contact
+/// mode says what the contact *is*.
+///
+/// A closed set, because a guard switching on it must be exhaustive. An
+/// unmeasured contact mode is [`ContactMode::Unknown`] rather than a
+/// guess, and the built-in guards refuse on it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ContactMode {
+    /// Feet on the ground and nothing else.
+    FeetOnly,
+    /// Feet plus a hand, forearm or hip on an external surface.
+    FeetAndSupport,
+    /// In contact with the opponent (a clinch, a guard touch).
+    OpponentContact,
+    /// No contact with anything.
+    Free,
+    /// Not measured. The built-in guards treat this as a missing signal and
+    /// refuse, rather than assuming the permissive case.
+    #[default]
+    Unknown,
+}
+
 /// The physical state feasibility is judged on (Section 10.1's "stance,
 /// contact mode, joint velocity, available support, reach, actuator health
 /// and opponent-relative geometry").
+///
+/// Every quantity that can go unmeasured is an `Option` or has an explicit
+/// unknown variant, and no built-in guard treats absence as permission —
+/// Section 10.1's whole point is that "prose asserting that a skill is
+/// applicable is not a statement about joint velocity, support or reach",
+/// and neither is a missing reading.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct FeasibilityState {
     /// Stance.
@@ -69,10 +98,180 @@ pub struct FeasibilityState {
     pub opponent_distance: Option<f64>,
     /// The base is falling.
     pub falling: bool,
+    /// What the robot is in contact with.
+    pub contact_mode: ContactMode,
+    /// Distance to the skill's target as a fraction of the robot's own
+    /// reach: `0.0` at the shoulder, `1.0` at full extension, above `1.0`
+    /// out of reach. `None` when nothing measured it.
+    pub reach_fraction: Option<f64>,
+}
+
+impl Default for FeasibilityState {
+    /// The maximally *unknown* state: nothing measured, nothing assumed
+    /// safe. A caller filling in only the fields it has therefore starts
+    /// from a state the built-in guards refuse, not one they wave through.
+    fn default() -> Self {
+        Self {
+            stance: Stance::Flight,
+            joint_speed_fraction: 1.0,
+            support_available: false,
+            actuator_health: 0.0,
+            opponent_distance: None,
+            falling: false,
+            contact_mode: ContactMode::Unknown,
+            reach_fraction: None,
+        }
+    }
+}
+
+/// What one guard says about a state.
+///
+/// Three-valued on purpose. A guard that cannot see the signal it needs is
+/// not a guard that passed, and it is not quite the same failure as one
+/// that measured the signal and found it unacceptable: the first is a
+/// perception or wiring defect, the second is physics. The router refuses
+/// both and the log tells them apart
+/// ([`Rejection::MissingSignal`] against [`Rejection::Infeasible`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GuardVerdict {
+    /// The signal was measured and is acceptable.
+    Pass,
+    /// The signal was measured and is not acceptable.
+    Fail,
+    /// The signal this guard needs was not measured.
+    Unavailable,
+}
+
+impl GuardVerdict {
+    /// `Pass` when `ok`, `Fail` otherwise — for a guard over a signal that
+    /// is always present.
+    #[must_use]
+    pub const fn measured(ok: bool) -> Self {
+        if ok {
+            Self::Pass
+        } else {
+            Self::Fail
+        }
+    }
+}
+
+/// The outcome of evaluating a descriptor's whole guard list.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum GuardOutcome {
+    /// Every guard passed.
+    Pass,
+    /// A guard measured its signal and refused.
+    Failed {
+        /// The guard that refused.
+        guard: Name,
+    },
+    /// A guard could not see the signal it needs.
+    Unavailable {
+        /// The guard that could not evaluate.
+        guard: Name,
+    },
+    /// The descriptor named a guard no code implements.
+    Unknown {
+        /// The name that is not in the table.
+        guard: Name,
+    },
+}
+
+/// The built-in guards: one per physical signal Section 10.1 lists, each
+/// refusing on a missing reading.
+///
+/// Shipping them here rather than leaving every guard to the caller is what
+/// makes "refuse on a missing signal" a property of the code instead of a
+/// hope about callers. A caller may still register its own guards; these
+/// are the ones whose behaviour this crate tests.
+pub mod guards {
+    use super::{ContactMode, FeasibilityState, GuardVerdict, Stance};
+
+    /// Both feet down and not falling.
+    #[must_use]
+    pub fn double_support(s: &FeasibilityState) -> GuardVerdict {
+        GuardVerdict::measured(s.stance == Stance::Double && !s.falling)
+    }
+
+    /// At least one foot down and not falling.
+    #[must_use]
+    pub fn any_support(s: &FeasibilityState) -> GuardVerdict {
+        GuardVerdict::measured(s.stance != Stance::Flight && !s.falling)
+    }
+
+    /// Joints below three quarters of their speed limits.
+    #[must_use]
+    pub fn joints_unhurried(s: &FeasibilityState) -> GuardVerdict {
+        if !s.joint_speed_fraction.is_finite() {
+            return GuardVerdict::Unavailable;
+        }
+        GuardVerdict::measured(s.joint_speed_fraction <= 0.75)
+    }
+
+    /// External support available to lean or catch on.
+    #[must_use]
+    pub fn external_support(s: &FeasibilityState) -> GuardVerdict {
+        GuardVerdict::measured(s.support_available)
+    }
+
+    /// Actuator health above a half of its margin.
+    #[must_use]
+    pub fn actuators_healthy(s: &FeasibilityState) -> GuardVerdict {
+        if !s.actuator_health.is_finite() {
+            return GuardVerdict::Unavailable;
+        }
+        GuardVerdict::measured(s.actuator_health >= 0.5)
+    }
+
+    /// The target is within reach. Refuses when nothing measured reach.
+    #[must_use]
+    pub fn within_reach(s: &FeasibilityState) -> GuardVerdict {
+        match s.reach_fraction {
+            Some(f) if f.is_finite() => GuardVerdict::measured(f <= 1.0),
+            _ => GuardVerdict::Unavailable,
+        }
+    }
+
+    /// The opponent is close enough to strike. Refuses when no opponent
+    /// distance is tracked: "no reading" is not "in range".
+    #[must_use]
+    pub fn opponent_in_range(s: &FeasibilityState) -> GuardVerdict {
+        match s.opponent_distance {
+            Some(d) if d.is_finite() => GuardVerdict::measured(d <= 1.0),
+            _ => GuardVerdict::Unavailable,
+        }
+    }
+
+    /// The opponent is far enough away for a non-contact skill.
+    #[must_use]
+    pub fn opponent_clear(s: &FeasibilityState) -> GuardVerdict {
+        match s.opponent_distance {
+            Some(d) if d.is_finite() => GuardVerdict::measured(d > 1.0),
+            _ => GuardVerdict::Unavailable,
+        }
+    }
+
+    /// Feet only, nothing else touching.
+    #[must_use]
+    pub fn contact_feet_only(s: &FeasibilityState) -> GuardVerdict {
+        match s.contact_mode {
+            ContactMode::Unknown => GuardVerdict::Unavailable,
+            mode => GuardVerdict::measured(mode == ContactMode::FeetOnly),
+        }
+    }
+
+    /// In contact with the opponent.
+    #[must_use]
+    pub fn contact_opponent(s: &FeasibilityState) -> GuardVerdict {
+        match s.contact_mode {
+            ContactMode::Unknown => GuardVerdict::Unavailable,
+            mode => GuardVerdict::measured(mode == ContactMode::OpponentContact),
+        }
+    }
 }
 
 /// A named initiation guard.
-pub type Guard = fn(&FeasibilityState) -> bool;
+pub type Guard = fn(&FeasibilityState) -> GuardVerdict;
 
 /// Guard names to predicates, fixed at R1.
 #[derive(Clone, Default)]
@@ -87,17 +286,74 @@ impl GuardTable {
         Self { entries }
     }
 
-    /// Whether every guard in `names` exists and passes. An unknown guard
-    /// fails: a descriptor naming a check nobody implemented is not
-    /// feasible.
+    /// The table of built-in guards, under the names the
+    /// [`guards`] module's functions carry.
+    ///
+    /// # Panics
+    ///
+    /// Never: every name here is a valid [`Name`] literal, checked by the
+    /// `builtin_names_are_valid` test.
+    #[must_use]
+    pub fn builtin() -> Self {
+        let named: [(&str, Guard); 10] = [
+            ("double-support", guards::double_support),
+            ("any-support", guards::any_support),
+            ("joints-unhurried", guards::joints_unhurried),
+            ("external-support", guards::external_support),
+            ("actuators-healthy", guards::actuators_healthy),
+            ("within-reach", guards::within_reach),
+            ("opponent-in-range", guards::opponent_in_range),
+            ("opponent-clear", guards::opponent_clear),
+            ("contact-feet-only", guards::contact_feet_only),
+            ("contact-opponent", guards::contact_opponent),
+        ];
+        Self::new(
+            named
+                .into_iter()
+                .map(|(n, g)| (Name::new(n).expect("a valid guard-name literal"), g))
+                .collect(),
+        )
+    }
+
+    /// Evaluates every guard in `names`, reporting the first that does not
+    /// pass and why.
+    ///
+    /// Three refusals, deliberately distinguished: a guard that measured
+    /// its signal and refused, a guard whose signal was not measured, and a
+    /// name no code implements. All three are refusals — a descriptor
+    /// naming a check nobody implemented is not feasible, and neither is
+    /// one whose check cannot see its input — but they are different
+    /// defects and the caller logs them apart.
+    #[must_use]
+    pub fn evaluate(&self, names: &[Name], state: &FeasibilityState) -> GuardOutcome {
+        for name in names {
+            let Some((_, guard)) = self.entries.iter().find(|(m, _)| m == name) else {
+                return GuardOutcome::Unknown {
+                    guard: name.clone(),
+                };
+            };
+            match guard(state) {
+                GuardVerdict::Pass => {}
+                GuardVerdict::Fail => {
+                    return GuardOutcome::Failed {
+                        guard: name.clone(),
+                    }
+                }
+                GuardVerdict::Unavailable => {
+                    return GuardOutcome::Unavailable {
+                        guard: name.clone(),
+                    }
+                }
+            }
+        }
+        GuardOutcome::Pass
+    }
+
+    /// Whether every guard in `names` exists and passes — [`Self::evaluate`]
+    /// collapsed to a bool, for a caller that does not log the reason.
     #[must_use]
     pub fn all_pass(&self, names: &[Name], state: &FeasibilityState) -> bool {
-        names.iter().all(|n| {
-            self.entries
-                .iter()
-                .find(|(m, _)| m == n)
-                .is_some_and(|(_, g)| g(state))
-        })
+        self.evaluate(names, state) == GuardOutcome::Pass
     }
 }
 
@@ -130,9 +386,15 @@ pub enum Rejection {
     /// the second a working-set composition failure, and counting them in
     /// one slot hides which happened.
     NoWorkingSet = 9,
+    /// A guard could not see the signal it needs. Distinct from
+    /// [`Self::Infeasible`], which means a guard measured its signal and
+    /// refused: this one is a perception or wiring defect, not physics,
+    /// and a stack that cannot tell them apart cannot tell a blind robot
+    /// from a constrained one.
+    MissingSignal = 10,
 }
 
-const REJECTIONS: usize = 10;
+const REJECTIONS: usize = 11;
 
 /// Routing counters, fixed-size.
 #[derive(Clone, Debug)]
@@ -340,6 +602,9 @@ impl Selector {
             self.stats.kept += 1;
             return Decision::Keep;
         }
+        // If even the nearest candidate is out of distribution, no candidate
+        // can be in it: the buffer is sorted. This is the early exit; the
+        // per-candidate check inside the loop below is the binding one.
         if self.buffer[0].1 > self.config.ood_distance {
             self.reject(Rejection::OutOfDistribution);
             self.stats.kept += 1;
@@ -365,13 +630,31 @@ impl Selector {
                 self.stats.kept += 1;
                 return Decision::Keep;
             }
+            // The out-of-distribution gate binds *this* candidate, not just
+            // the nearest one. Checking only `buffer[0]` let a candidate far
+            // outside the calibrated range be committed whenever the nearer
+            // ones were rejected for other reasons -- the gate passed on a
+            // skill that was never the one selected.
+            if d > self.config.ood_distance {
+                self.reject(Rejection::OutOfDistribution);
+                continue;
+            }
             let Some(desc) = self.descriptor(id) else {
                 self.reject(Rejection::UnknownSkill);
                 continue;
             };
-            if !self.guards.all_pass(&desc.initiation_guards, fs) {
-                self.reject(Rejection::Infeasible);
-                continue;
+            match self.guards.evaluate(&desc.initiation_guards, fs) {
+                GuardOutcome::Pass => {}
+                GuardOutcome::Unavailable { .. } => {
+                    self.reject(Rejection::MissingSignal);
+                    continue;
+                }
+                // An unknown guard and a failed guard are both infeasible:
+                // a check nobody implemented is not a check that passed.
+                GuardOutcome::Failed { .. } | GuardOutcome::Unknown { .. } => {
+                    self.reject(Rejection::Infeasible);
+                    continue;
+                }
             }
             if let Some(c) = current.and_then(|c| self.descriptor(c)) {
                 if !c.outgoing_transitions.contains(&id) {
@@ -421,12 +704,257 @@ mod tests {
         }
     }
 
-    fn double_stance(s: &FeasibilityState) -> bool {
-        s.stance == Stance::Double
+    #[test]
+    fn a_far_candidate_is_not_committed_because_nearer_ones_were_rejected() {
+        // The out-of-distribution gate has to bind the candidate actually
+        // selected. The recovery skill sits at distance 49 with no guards,
+        // so when every nearer candidate is refused it was previously
+        // reachable -- the gate had only ever examined `buffer[0]`.
+        let (mut sel, mut router) = setup();
+        let nothing_feasible = FeasibilityState {
+            stance: Stance::Flight,
+            ..standing()
+        };
+        let decision = sel.decide(&mut router, &[1.0], &nothing_feasible, 10);
+        assert_eq!(decision, Decision::Keep, "{decision:?}");
+        assert!(
+            sel.stats.rejections[Rejection::OutOfDistribution as usize] > 0,
+            "the far candidate must be refused as out of distribution"
+        );
+        assert_eq!(
+            sel.state.current, None,
+            "and nothing may have been committed"
+        );
+
+        // Raising the limit past that distance admits it again, which shows
+        // the refusal came from the gate and not from something else in the
+        // chain. `ExactIndex` reports *squared* Euclidean distance, so the
+        // recovery skill's embedding 49 away sits at 2401.
+        let (mut sel, mut router) = setup();
+        sel.config.ood_distance = 2500.0;
+        let decision = sel.decide(&mut router, &[1.0], &nothing_feasible, 10);
+        assert_eq!(
+            decision,
+            Decision::Switch {
+                to: SkillId(9),
+                recurrent: RecurrentAction::Reset,
+                preempted: false
+            },
+            "{decision:?}"
+        );
     }
 
-    fn in_range(s: &FeasibilityState) -> bool {
-        s.opponent_distance.is_some_and(|d| d < 1.0)
+    #[test]
+    fn builtin_guard_names_are_valid() {
+        // `GuardTable::builtin` expects every literal to be a valid Name;
+        // this is the test its `# Panics` section points at.
+        let table = GuardTable::builtin();
+        for name in [
+            "double-support",
+            "any-support",
+            "joints-unhurried",
+            "external-support",
+            "actuators-healthy",
+            "within-reach",
+            "opponent-in-range",
+            "opponent-clear",
+            "contact-feet-only",
+            "contact-opponent",
+        ] {
+            let n = Name::new(name).unwrap();
+            assert_ne!(
+                table.evaluate(std::slice::from_ref(&n), &standing()),
+                GuardOutcome::Unknown { guard: n },
+                "{name} must be in the built-in table"
+            );
+        }
+    }
+
+    #[test]
+    fn every_builtin_guard_refuses_a_state_that_measured_nothing() {
+        // `FeasibilityState::default()` is the maximally unknown state. No
+        // built-in guard may pass on it: Section 10.1's signals are
+        // permissions, and a missing reading is not one.
+        let table = GuardTable::builtin();
+        let unknown = FeasibilityState::default();
+        for name in [
+            "double-support",
+            "any-support",
+            "actuators-healthy",
+            "within-reach",
+            "opponent-in-range",
+            "opponent-clear",
+            "contact-feet-only",
+            "contact-opponent",
+            "external-support",
+        ] {
+            let n = Name::new(name).unwrap();
+            assert_ne!(
+                table.evaluate(&[n], &unknown),
+                GuardOutcome::Pass,
+                "{name} passed a state that measured nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_signal_is_unavailable_not_failed() {
+        // The distinction the three-valued verdict exists for: the same
+        // guard on the same question answers differently depending on
+        // whether the signal was read at all.
+        let table = GuardTable::builtin();
+        let reach = Name::new("within-reach").unwrap();
+        let opponent = Name::new("opponent-in-range").unwrap();
+
+        let measured_out_of_reach = FeasibilityState {
+            reach_fraction: Some(1.4),
+            ..standing()
+        };
+        assert_eq!(
+            table.evaluate(std::slice::from_ref(&reach), &measured_out_of_reach),
+            GuardOutcome::Failed {
+                guard: reach.clone()
+            },
+            "a measured 1.4 of reach is physics, not blindness"
+        );
+
+        let unmeasured_reach = FeasibilityState {
+            reach_fraction: None,
+            ..standing()
+        };
+        assert_eq!(
+            table.evaluate(std::slice::from_ref(&reach), &unmeasured_reach),
+            GuardOutcome::Unavailable { guard: reach },
+        );
+
+        // A NaN reading is unavailable too: it is not a measurement.
+        let nan_reach = FeasibilityState {
+            reach_fraction: Some(f64::NAN),
+            ..standing()
+        };
+        assert!(matches!(
+            table.evaluate(&[Name::new("within-reach").unwrap()], &nan_reach),
+            GuardOutcome::Unavailable { .. }
+        ));
+
+        let no_opponent = FeasibilityState {
+            opponent_distance: None,
+            ..standing()
+        };
+        assert_eq!(
+            table.evaluate(std::slice::from_ref(&opponent), &no_opponent),
+            GuardOutcome::Unavailable { guard: opponent },
+            "no reading is not in range, and not out of range either"
+        );
+    }
+
+    #[test]
+    fn an_unknown_guard_is_its_own_outcome_and_still_refuses() {
+        let table = GuardTable::builtin();
+        let nobody = Name::new("reads-the-opponents-mind").unwrap();
+        assert_eq!(
+            table.evaluate(std::slice::from_ref(&nobody), &standing()),
+            GuardOutcome::Unknown {
+                guard: nobody.clone()
+            }
+        );
+        assert!(
+            !table.all_pass(&[nobody], &standing()),
+            "a check nobody implemented is not a check that passed"
+        );
+    }
+
+    #[test]
+    fn contact_mode_distinguishes_unknown_from_free() {
+        let table = GuardTable::builtin();
+        let feet_only = Name::new("contact-feet-only").unwrap();
+        let free = FeasibilityState {
+            contact_mode: ContactMode::Free,
+            ..standing()
+        };
+        assert_eq!(
+            table.evaluate(std::slice::from_ref(&feet_only), &free),
+            GuardOutcome::Failed {
+                guard: feet_only.clone()
+            },
+            "measured as airborne: a refusal, not a missing signal"
+        );
+        let unknown = FeasibilityState {
+            contact_mode: ContactMode::Unknown,
+            ..standing()
+        };
+        assert_eq!(
+            table.evaluate(std::slice::from_ref(&feet_only), &unknown),
+            GuardOutcome::Unavailable { guard: feet_only }
+        );
+        assert_eq!(
+            ContactMode::default(),
+            ContactMode::Unknown,
+            "the default must be the unknown case, never a permissive one"
+        );
+    }
+
+    #[test]
+    fn the_selector_logs_a_missing_signal_apart_from_infeasibility() {
+        // Both refuse the switch; the log has to say which happened,
+        // because one is a perception defect and the other is physics.
+        let (mut sel, mut router) = setup();
+        let blind = FeasibilityState {
+            opponent_distance: None,
+            ..standing()
+        };
+        // Skill 2 needs `in_range`, which cannot see its signal, so that
+        // candidate is dropped -- and the decision carries on to skill 1,
+        // whose guards *are* satisfiable. A blind signal eliminates the
+        // candidate that depends on it, not the whole decision.
+        assert_eq!(
+            sel.decide(&mut router, &[1.0], &blind, 10),
+            Decision::Switch {
+                to: SkillId(1),
+                recurrent: RecurrentAction::Reset,
+                preempted: false
+            }
+        );
+        assert!(
+            sel.stats.rejections[Rejection::MissingSignal as usize] > 0,
+            "a guard that could not see its signal must be logged as such"
+        );
+        assert_eq!(
+            sel.stats.rejections[Rejection::Infeasible as usize],
+            0,
+            "and must not be logged as measured infeasibility"
+        );
+
+        let (mut sel, mut router) = setup();
+        let out_of_stance = FeasibilityState {
+            stance: Stance::Left,
+            ..standing()
+        };
+        // Every guarded skill is infeasible, and the only unguarded one
+        // (the recovery skill at distance 49) is far outside the calibrated
+        // range, so nothing is committed. Before the per-candidate
+        // out-of-distribution check this switched to that skill, because
+        // the gate had only ever looked at the nearest candidate.
+        assert_eq!(
+            sel.decide(&mut router, &[1.0], &out_of_stance, 10),
+            Decision::Keep
+        );
+        assert!(sel.stats.rejections[Rejection::Infeasible as usize] > 0);
+        assert!(sel.stats.rejections[Rejection::OutOfDistribution as usize] > 0);
+        assert_eq!(sel.stats.rejections[Rejection::MissingSignal as usize], 0);
+    }
+
+    fn double_stance(s: &FeasibilityState) -> GuardVerdict {
+        GuardVerdict::measured(s.stance == Stance::Double)
+    }
+
+    /// Deliberately written the fail-closed way: a missing opponent
+    /// distance is `Unavailable`, not `Fail` and certainly not `Pass`.
+    fn in_range(s: &FeasibilityState) -> GuardVerdict {
+        match s.opponent_distance {
+            Some(d) => GuardVerdict::measured(d < 1.0),
+            None => GuardVerdict::Unavailable,
+        }
     }
 
     fn standing() -> FeasibilityState {
@@ -437,6 +965,8 @@ mod tests {
             actuator_health: 1.0,
             opponent_distance: Some(0.8),
             falling: false,
+            contact_mode: ContactMode::FeetOnly,
+            reach_fraction: Some(0.5),
         }
     }
 

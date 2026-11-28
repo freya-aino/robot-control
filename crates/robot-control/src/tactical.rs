@@ -368,6 +368,7 @@ mod tests {
             actuator_health: 1.0,
             opponent_distance: None,
             falling: false,
+            ..FeasibilityState::default()
         }
     }
 
