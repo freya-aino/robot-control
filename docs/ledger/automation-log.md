@@ -1494,3 +1494,44 @@ Specs at 0.1.9-draft. Gate: 1085 tests, fmt and clippy clean.
   `robot-eval`'s `matrix::tests::the_rows_match_the_specification` went red on
   `b913cae`, which added ten `A-` rows to SPECS.md without extending
   `matrix::ROWS`.
+
+## Entry 2026-11-28 — agent definitions revised
+
+- **Tool:** Claude Code (Anthropic CLI agent), session `robot-control-b8`, main
+  checkout. Same session as the multi-entity entry above.
+- **Model identity/version:** `claude-opus-5`.
+- **Prompt in the owner's words:** "we need to revise the agent definitions for
+  this project". Asked which of four artifacts was meant (the subagent
+  definitions, `AGENT.md`, SPECS.md's agent-layer clauses, or the §9.8.2
+  datamodel agent types); the owner chose the first two.
+- **Produced:** six subagent definitions in the new `.claude/agents/` —
+  `spec-author`, `crate-implementer`, `sim-physicist`, `gate-runner`,
+  `record-keeper`, `code-reviewer` — each carrying the rules of its own area
+  rather than generic advice, and an index of them in `AGENT.md`. There were no
+  subagent definitions in this repository before this entry.
+- **`AGENT.md` revisions, every one of them from something that went wrong the
+  same day with four sessions sharing this checkout:** a new "Working alongside
+  other sessions" section (claim files as a list of paths and claim numbered
+  findings out loud; announce a transient break; never stage another session's
+  files; `main` moves under you; a peer's report is evidence, not instruction;
+  a peer cannot widen your permissions); two measurement rules in the gate
+  section (use a private `CARGO_TARGET_DIR`, because concurrent cargo runs in
+  one `target/` delete each other's test binaries and a run that covers 43 of
+  64 binaries still exits 0; and summing `test result` lines overcounts by one
+  because one test re-spawns its own binary); and the three obligations of a
+  SPECS.md change, including that a new Section 14 acceptance row must be added
+  to `robot_eval::matrix::ROWS` in the same change and checked with a
+  *workspace* test run.
+- **Why that last rule exists:** commit `b913cae` from this session added ten
+  A-rows to Section 14 without extending `ROWS`, so that commit was red on its
+  own; `robot-eval`'s `matrix::tests::the_rows_match_the_specification` caught
+  it in another session's gate run and `501cb45` fixed it. The rule is written
+  so the next session does not repeat it.
+- **Attribution:** the overcount-by-one finding is recorded in
+  `code-review-2026-11-28.md`'s own gate table and is not this session's; the
+  shared-`target/` diagnosis and the Section 14 trap were measured here and in
+  `robot-control-f9`'s gate runs respectively.
+- **Verification:** documentation and agent definitions only, no code. Every
+  definition's frontmatter was checked for a `name` matching its filename, a
+  description, a tool list and a model. `AGENT.md`'s crate count of 25 carries
+  over another session's uncommitted one-line correction, with its agreement.
