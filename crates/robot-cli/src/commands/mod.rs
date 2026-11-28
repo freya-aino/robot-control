@@ -9,6 +9,10 @@ pub mod sim;
 pub mod stepper;
 pub mod usd_replay;
 
+/// Exit code for a command that did what it was asked. `--help` is a
+/// request a build answers, not a malformed invocation, so it exits with
+/// this rather than [`EXIT_USAGE`].
+pub const EXIT_OK: i32 = 0;
 /// Exit code for a command that ran and found a problem (a rejected
 /// motion, a failed qualification run, bad input).
 pub const EXIT_FAILURE: i32 = 1;

@@ -49,6 +49,12 @@ wired, not an evaluation.
 - `robot deps`: deliberately not here (see below). Run
   `cargo run -p robot-devtools --bin devtools -- kb-sweep|kb-search|ledger-diff`.
 
+Every implemented command path also answers `--help` (or `-h`) with its
+own synopsis on stdout and exit code `0`, from the one usage table
+`print_usage` is generated from; a command this build does not implement
+answers its `--help` with its reason and code `2` instead, which is more
+use than a synopsis it cannot honour.
+
 Each of these exits with code `2` and a one-line reason on stderr, distinct
 from code `64` for a genuine usage error (bad flags, unknown command, `--out`
 without `--floating`), code `1` for a command that ran and found a real

@@ -9,7 +9,7 @@
 
 mod commands;
 
-use commands::{EXIT_NOT_IMPLEMENTED, EXIT_USAGE};
+use commands::{EXIT_NOT_IMPLEMENTED, EXIT_OK, EXIT_USAGE};
 use std::path::PathBuf;
 
 fn main() {
@@ -17,7 +17,104 @@ fn main() {
     std::process::exit(run(&args));
 }
 
+/// Usage line per command path, the single place each command's synopsis
+/// lives: `print_usage` promises "see each command's `--help`", so the
+/// promise and the text are one table rather than two.
+const USAGE: &[(&str, &str)] = &[
+    ("data", "robot data <inspect|import> ..."),
+    ("data inspect", "robot data inspect <path>"),
+    (
+        "data import",
+        "robot data import <source> --store <dir> [--license <id>] [--training]",
+    ),
+    ("motion", "robot motion <validate|retarget> ..."),
+    (
+        "motion validate",
+        "robot motion validate <bvh> [--reference <csv> --map <file> [--robot g1]]",
+    ),
+    (
+        "motion retarget",
+        "robot motion retarget <bvh> --map <file> --out <csv> [--robot g1|g1-usd] [--unit m|cm|mm] [--up y|z]",
+    ),
+    (
+        "sim",
+        "robot sim <qualify|multibody|fidelity> [--steps N] [--dt SECONDS] [--floating] [--zero-torque] [--out DIR] [--scene FILE] [--actuation drives|damping|zero] [--limit-margin RAD] [--integrator euler|implicitfast|implicit|rk4] [--tier rollout|reference|acceptance]",
+    ),
+    (
+        "sim qualify",
+        "robot sim qualify [--steps N] [--dt SECONDS]",
+    ),
+    (
+        "sim multibody",
+        "robot sim multibody [--steps N] [--dt SECONDS] [--floating] [--zero-torque] [--out DIR] [--scene FILE] [--actuation drives|damping|zero] [--limit-margin RAD] [--integrator euler|implicitfast|implicit|rk4] [--tier rollout|reference|acceptance]",
+    ),
+    ("sim fidelity", "robot sim fidelity [--out DIR]"),
+    (
+        "eval",
+        "robot eval <summarize|run|--bundle> ...",
+    ),
+    ("eval summarize", "robot eval summarize <values...>"),
+    (
+        "eval run",
+        "robot eval run --profile <toml> --results <csv>",
+    ),
+    (
+        "eval --bundle",
+        "robot eval --bundle <dir> --robot <g1-usd|go2-usd|h1-usd>",
+    ),
+    (
+        "train",
+        "robot train --out <dir> [--iterations N] [--seed N]",
+    ),
+    (
+        "replay",
+        "robot replay <run-dir> [--svg <out> [--robot g1-usd|g1] [--every N]]",
+    ),
+    ("adapt", "robot adapt identify <csv> [--dead-band RAD_PER_S]"),
+    (
+        "adapt identify",
+        "robot adapt identify <csv> [--dead-band RAD_PER_S]",
+    ),
+    (
+        "skills",
+        "robot skills <list|search> --manifest <skill-manifest.toml> [query...]",
+    ),
+];
+
+/// Position of the first `--help`/`-h` in `args`, which is a request for
+/// help on the command path that precedes it.
+fn help_at(args: &[String]) -> Option<usize> {
+    args.iter().position(|a| a == "--help" || a == "-h")
+}
+
+/// Prints the usage of the longest command path in `args` that the table
+/// knows, or the whole surface when it knows none.
+fn print_help(path: &[String]) -> i32 {
+    let joined: Vec<&str> = path.iter().map(String::as_str).collect();
+    for take in (1..=joined.len()).rev() {
+        let key = joined[..take].join(" ");
+        if let Some((_, usage)) = USAGE.iter().find(|(name, _)| *name == key) {
+            println!("usage: {usage}");
+            return EXIT_OK;
+        }
+    }
+    print_usage_to_stdout();
+    EXIT_OK
+}
+
 fn run(args: &[String]) -> i32 {
+    // `--help` anywhere is a request for help on what precedes it, answered
+    // before any argument is interpreted: `robot train --help` must print
+    // train's synopsis, not "train needs --out <dir>". A command this
+    // build does not implement still answers its own `--help` through the
+    // not-implemented path below, which states the reason, so help is only
+    // taken over for commands the table knows.
+    if let Some(i) = help_at(args) {
+        let path = &args[..i];
+        if path.is_empty() || first_is_known(path) {
+            return print_help(path);
+        }
+    }
     match args.first().map(String::as_str) {
         Some("data") => run_data(&args[1..]),
         Some("motion") => run_motion(&args[1..]),
@@ -289,27 +386,99 @@ fn usage_error(usage: &str) -> i32 {
     EXIT_USAGE
 }
 
+/// True when `path` starts at a command the usage table covers, so its
+/// `--help` is answered from the table rather than by the command.
+fn first_is_known(path: &[String]) -> bool {
+    USAGE
+        .iter()
+        .any(|(name, _)| *name == path[0].as_str() || name.starts_with(&format!("{} ", path[0])))
+}
+
+/// The whole surface, one string so that the usage error on stderr and the
+/// answer to `robot --help` on stdout cannot drift apart.
+fn usage_text() -> String {
+    let mut out = String::from("usage: robot <command> ...\n\nimplemented:\n");
+    for (name, usage) in USAGE {
+        // Group lines (`data`, `sim`, ...) are the `<a|b>` summaries; the
+        // per-command lines below them carry the flags.
+        if name.contains(' ')
+            || !USAGE
+                .iter()
+                .any(|(n, _)| n.starts_with(&format!("{name} ")))
+        {
+            out.push_str("  ");
+            out.push_str(usage);
+            out.push('\n');
+        }
+    }
+    out.push_str("\nany command path above also answers --help (or -h).\n");
+    out.push_str("\nnamed in PLAN.md but not implemented yet (each refuses with its reason):\n");
+    out.push_str("  robot deps, robot deploy\n");
+    out
+}
+
 fn print_usage() {
-    eprintln!("usage: robot <command> ...");
-    eprintln!();
-    eprintln!("implemented:");
-    eprintln!("  robot data inspect <path>");
-    eprintln!("  robot motion validate <path>");
-    eprintln!("  robot sim qualify [--steps N] [--dt SECONDS]");
-    eprintln!("  robot sim multibody [--steps N] [--dt SECONDS] [--floating] [--zero-torque]\n           [--out DIR] [--scene FILE] [--actuation drives|damping|zero]\n           [--limit-margin RAD] [--integrator euler|implicitfast|implicit|rk4]\n           [--tier rollout|reference|acceptance]");
-    eprintln!("  robot eval summarize <values...>");
-    eprintln!("  robot eval --bundle <dir> --robot <g1-usd|go2-usd|h1-usd>");
-    eprintln!("  robot skills <list|search> --manifest <skill-manifest.toml> [query...]");
-    eprintln!("  robot data import, robot motion retarget, robot eval run,");
-    eprintln!("  robot train, robot adapt, robot replay (see each command's --help)");
-    eprintln!();
-    eprintln!("named in PLAN.md but not implemented yet (each refuses with its reason):");
-    eprintln!("  robot deps, robot deploy");
+    eprint!("{}", usage_text());
+}
+
+fn print_usage_to_stdout() {
+    print!("{}", usage_text());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn every_command_path_answers_its_own_help() {
+        // The usage text promises "see each command's --help"; measured
+        // before this existed, `robot --help` was `error: unknown command
+        // "--help"` with exit 64, `robot train --help` was "train needs
+        // --out <dir>", and `robot replay --help` tried to read `--help` as
+        // a run directory. Help is an answer, so it exits 0.
+        assert_eq!(run(&argv(&["--help"])), EXIT_OK);
+        assert_eq!(run(&argv(&["-h"])), EXIT_OK);
+        for (name, _) in USAGE {
+            let path = argv(&name.split(' ').collect::<Vec<_>>());
+            let mut with_help = path.clone();
+            with_help.push("--help".to_owned());
+            assert_eq!(run(&with_help), EXIT_OK, "robot {name} --help");
+            let mut with_short = path;
+            with_short.push("-h".to_owned());
+            assert_eq!(run(&with_short), EXIT_OK, "robot {name} -h");
+        }
+    }
+
+    #[test]
+    fn help_does_not_hide_a_commands_own_refusal() {
+        // A command this build does not implement answers with its reason,
+        // which is more informative than a synopsis it cannot honour.
+        assert_eq!(run(&argv(&["deploy", "--help"])), EXIT_NOT_IMPLEMENTED);
+        assert_eq!(run(&argv(&["deps", "--help"])), EXIT_NOT_IMPLEMENTED);
+        // And an unknown command is still unknown, not helped.
+        assert_eq!(run(&argv(&["frobnicate", "--help"])), EXIT_USAGE);
+    }
+
+    #[test]
+    fn the_usage_table_covers_every_dispatched_command() {
+        // The table is what `--help` answers from, so a command missing
+        // from it would promise help it cannot give.
+        for command in [
+            "data", "motion", "sim", "eval", "train", "replay", "adapt", "skills",
+        ] {
+            assert!(
+                first_is_known(&argv(&[command])),
+                "`robot {command}` has no usage entry"
+            );
+        }
+        let text = usage_text();
+        assert!(text.contains("robot train --out"), "{text}");
+        assert!(text.contains("--help"), "{text}");
+    }
 
     #[test]
     fn no_arguments_is_a_usage_error() {
