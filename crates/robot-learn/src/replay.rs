@@ -18,6 +18,14 @@
 //! silently reading whatever now lives there — the failure mode that makes a
 //! prioritized replay buffer train on the wrong transition.
 //!
+//! **A bound reports what it cost.** Item 1 permits the ring's overwrite,
+//! but a store that drops a transition and says nothing leaves a learner
+//! unable to tell a full buffer from a lossy one.
+//! [`TransitionStore::capacity_accounting`] therefore makes every store
+//! report, in O(1) and without a scan, how many pushes it accepted, how many
+//! stored transitions it evicted to make room and how many pushes it refused
+//! for want of room.
+//!
 //! Nothing here is reachable from the control path (item 6): this crate is a
 //! training dependency, and `robot-control` does not depend on it.
 
@@ -69,6 +77,72 @@ pub trait TransitionStore {
 
     /// The retention policy this store declares (item 7).
     fn retention_policy(&self) -> RetentionPolicy;
+
+    /// What this store's capacity has cost so far (item 1).
+    ///
+    /// O(1) and allocation-free in both implementations: three counters kept
+    /// at push time, never a scan. There is deliberately no default
+    /// implementation — a store that returned
+    /// [`CapacityAccounting::default`] would claim losslessness it had not
+    /// measured, so a new store has to say what it counts.
+    fn capacity_accounting(&self) -> CapacityAccounting;
+}
+
+/// What a bounded store lost to its own capacity, as counters a caller can
+/// read without scanning the store.
+///
+/// SPECS.md Section 7.6 item 1 bounds training storage ("preallocated
+/// fixed-capacity ring storage with explicit overwrite", "MUST report
+/// capacity exhaustion rather than silently overwrite samples"). A bound is
+/// only honest if the store can say what the bound cost: a ring that evicts
+/// the oldest transition is doing its job, but a learner that never learns
+/// how many transitions it never saw cannot tell a full buffer from a lossy
+/// one. These are the three outcomes of a push, counted separately because
+/// they mean different things — accepted, evicted to make room, refused for
+/// want of room.
+///
+/// A schema rejection is deliberately *not* counted here: it is a refusal
+/// about the transition, not about capacity, and
+/// [`robot_types::transition::TransitionError`] already names it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CapacityAccounting {
+    /// Pushes the store accepted over its lifetime.
+    pub accepted: u64,
+    /// Stored transitions the store evicted to make room for a later push.
+    ///
+    /// Zero for a store whose retention policy refuses instead of
+    /// overwriting (`RetentionPolicy::may_overwrite() == false`).
+    pub evicted: u64,
+    /// Pushes the store refused because it had no room.
+    ///
+    /// Zero for a store whose retention policy overwrites instead of
+    /// refusing, except for the degenerate zero-capacity case, which has no
+    /// slot to overwrite and so can only refuse.
+    pub refused: u64,
+}
+
+impl CapacityAccounting {
+    /// Transitions the store's bound cost: evicted plus refused.
+    #[must_use]
+    pub const fn lost(&self) -> u64 {
+        self.evicted.saturating_add(self.refused)
+    }
+
+    /// Whether capacity has cost this store nothing yet.
+    #[must_use]
+    pub const fn is_lossless(&self) -> bool {
+        self.lost() == 0
+    }
+}
+
+impl fmt::Display for CapacityAccounting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "accepted {}, evicted {}, refused {}",
+            self.accepted, self.evicted, self.refused
+        )
+    }
 }
 
 /// An out-of-range or empty slot, as a typed error rather than a panic.
@@ -107,8 +181,9 @@ impl core::error::Error for ReplayError {}
 /// SHOULD use preallocated fixed-capacity ring storage with explicit
 /// overwrite and generation-ID semantics." Both vectors are sized once at
 /// construction and never grow; a push past capacity overwrites the oldest
-/// slot and says so through [`Self::overwritten`], which is the documented
-/// difference from the on-policy buffer's refusal.
+/// slot and says so through [`Self::overwritten`] and
+/// [`Self::capacity_accounting`], which is the documented difference from the
+/// on-policy buffer's refusal.
 pub struct ReplayRing {
     schema: TransitionSchema,
     slots: Vec<Option<Transition>>,
@@ -117,6 +192,7 @@ pub struct ReplayRing {
     len: usize,
     written: u64,
     overwritten: u64,
+    refused: u64,
 }
 
 impl ReplayRing {
@@ -133,6 +209,7 @@ impl ReplayRing {
             len: 0,
             written: 0,
             overwritten: 0,
+            refused: 0,
         }
     }
 
@@ -148,6 +225,9 @@ impl ReplayRing {
     /// transition (width, schema version, action space, profile).
     pub fn push(&mut self, transition: Transition) -> Result<SlotRef, ReplayError> {
         if self.slots.is_empty() {
+            // A zero-capacity ring has no slot to overwrite, so this is the
+            // one way a ring refuses for want of room rather than evicting.
+            self.refused = self.refused.saturating_add(1);
             return Err(ReplayError::ZeroCapacity);
         }
         self.schema
@@ -155,7 +235,7 @@ impl ReplayRing {
             .map_err(ReplayError::SchemaRejected)?;
         let index = self.next;
         if self.slots[index].is_some() {
-            self.overwritten += 1;
+            self.overwritten = self.overwritten.saturating_add(1);
         } else {
             self.len += 1;
         }
@@ -164,7 +244,7 @@ impl ReplayRing {
         self.generations[index] = Generation(self.generations[index].0 + 1);
         self.slots[index] = Some(transition);
         self.next = (index + 1) % self.slots.len();
-        self.written += 1;
+        self.written = self.written.saturating_add(1);
         Ok(SlotRef {
             index,
             generation: self.generations[index],
@@ -178,6 +258,10 @@ impl ReplayRing {
     }
 
     /// How many pushes overwrote an occupied slot.
+    ///
+    /// The same number as [`CapacityAccounting::evicted`]; this accessor
+    /// predates the trait method and is kept for callers that hold a
+    /// `ReplayRing` concretely.
     #[must_use]
     pub const fn overwritten(&self) -> u64 {
         self.overwritten
@@ -186,7 +270,13 @@ impl ReplayRing {
     /// Drops every stored transition, invalidating outstanding references.
     ///
     /// Generations are *not* reset: a reference taken before the clear must
-    /// stay refusable afterwards, which resetting to zero would undo.
+    /// stay refusable afterwards, which resetting to zero would undo. For
+    /// the same reason the capacity counters of
+    /// [`Self::capacity_accounting`] are not reset either: they record what
+    /// the ring's bound cost over its life, and a learner that cleared
+    /// between phases would otherwise erase the evidence that it dropped
+    /// data it never read. Transitions dropped by this call are not counted
+    /// as evicted — a caller asked for them to go, capacity did not.
     pub fn clear(&mut self) {
         for (slot, generation) in self.slots.iter_mut().zip(&mut self.generations) {
             if slot.take().is_some() {
@@ -234,6 +324,14 @@ impl TransitionStore for ReplayRing {
     fn retention_policy(&self) -> RetentionPolicy {
         RetentionPolicy::BoundedRing {
             capacity: self.slots.len(),
+        }
+    }
+
+    fn capacity_accounting(&self) -> CapacityAccounting {
+        CapacityAccounting {
+            accepted: self.written,
+            evicted: self.overwritten,
+            refused: self.refused,
         }
     }
 }
@@ -337,6 +435,82 @@ mod tests {
             Err(ReplayError::SchemaRejected(_))
         ));
         assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn the_ring_reports_what_its_bound_cost_without_a_scan() {
+        let mut ring = ReplayRing::new(schema(), 3);
+        assert!(ring.capacity_accounting().is_lossless(), "nothing lost yet");
+        for t in 0..7 {
+            ring.push(transition_at(t)).unwrap();
+        }
+        assert_eq!(
+            ring.capacity_accounting(),
+            CapacityAccounting {
+                accepted: 7,
+                evicted: 4,
+                refused: 0,
+            },
+            "seven pushes into three slots evict four transitions"
+        );
+        assert_eq!(ring.capacity_accounting().lost(), 4);
+        assert_eq!(ring.capacity_accounting().evicted, ring.overwritten());
+        assert_eq!(ring.capacity_accounting().accepted, ring.written());
+    }
+
+    #[test]
+    fn a_zero_capacity_ring_counts_its_refusals_as_capacity_loss() {
+        // The one case in which a ring refuses rather than evicting: there
+        // is no slot to overwrite, so the loss belongs under `refused`.
+        let mut ring = ReplayRing::new(schema(), 0);
+        for t in 0..2 {
+            assert_eq!(
+                ring.push(transition_at(t)),
+                Err(ReplayError::ZeroCapacity),
+                "a zero-capacity ring refuses by name every time"
+            );
+        }
+        assert_eq!(
+            ring.capacity_accounting(),
+            CapacityAccounting {
+                accepted: 0,
+                evicted: 0,
+                refused: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn clearing_the_ring_does_not_reset_its_capacity_counters() {
+        let mut ring = ReplayRing::new(schema(), 2);
+        for t in 0..4 {
+            ring.push(transition_at(t)).unwrap();
+        }
+        let before = ring.capacity_accounting();
+        assert_eq!(before.evicted, 2);
+        ring.clear();
+        assert!(ring.is_empty());
+        assert_eq!(
+            ring.capacity_accounting(),
+            before,
+            "a clear is the caller's choice, not capacity pressure, and it \
+             must not erase the record of what capacity already cost"
+        );
+    }
+
+    #[test]
+    fn a_schema_rejection_is_not_counted_as_capacity_loss() {
+        let mut ring = ReplayRing::new(schema(), 2);
+        let mut bad = transition_at(0);
+        bad.action.push(9.0);
+        assert!(matches!(
+            ring.push(bad),
+            Err(ReplayError::SchemaRejected(_))
+        ));
+        assert!(
+            ring.capacity_accounting().is_lossless(),
+            "the width refusal says nothing about capacity"
+        );
     }
 
     #[test]

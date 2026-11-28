@@ -15,9 +15,9 @@ dev-dependency, for the test suite only).
 | `gaussian_policy` | A diagonal Gaussian policy: a mean network plus a state-independent log-std vector |
 | `checkpoint` | Save and resume for `PpoAgent` and `Rng`: manifest-based directory layout, atomic write, schema and digest-verified chunks (ADR 0007). |
 | `rollout` | `RolloutBuffer`: a bounded on-policy store over `robot_types::transition::Transition` itself, per §7.6; implements `TransitionStore` |
-| `replay` | `TransitionStore`, the read interface every store offers, and `ReplayRing`: the preallocated fixed-capacity ring with explicit overwrite and generation IDs of §7.6 item 1 |
+| `replay` | `TransitionStore`, the read interface every store offers, `CapacityAccounting`, what a store's bound cost it, and `ReplayRing`: the preallocated fixed-capacity ring with explicit overwrite and generation IDs of §7.6 item 1 |
 | `sampler` | `Sampler` over any store, `SumTree`, `UniformSampler` and `PrioritizedSampler` (proportional variant), with probabilities, importance weights and source generations on every batch — §7.6 item 2 |
-| `ppo` | `PpoAgent`: ties everything above into one trainable agent against any `robot_sim::env::Environment` |
+| `ppo` | `PpoAgent`: ties everything above into one trainable agent against any `robot_sim::env::Environment`, plus `RolloutReport`/`RolloutStop`, which say why a collection stopped |
 
 ## Storage and sampling are separate, and PPO still does not sample
 
@@ -54,6 +54,109 @@ rejected". All three are implemented:
   by exactly the stale mass, which is the kind of silent bias this project
   refuses elsewhere.
 
+## A bound that reports what it cost
+
+SPECS.md §7.6 item 1 bounds training storage and requires that "on-policy
+rollout storage MUST report capacity exhaustion rather than silently
+overwrite samples before the learner consumes them". The refusal itself was
+already there (`RolloutError::CapacityExhausted { capacity }`); what was
+missing is that nothing *counted* it, so a caller that handled a push error
+by stopping — which is exactly what `PpoAgent::collect_rollout` did, before
+the section below — left no record that the rollout had been truncated. A bound you cannot
+measure is indistinguishable from a bound you never hit.
+
+`TransitionStore::capacity_accounting` now returns
+`CapacityAccounting { accepted, evicted, refused }` for any store: pushes
+accepted, stored transitions evicted to make room, pushes refused for want
+of room, plus `lost()` (evicted + refused) and `is_lossless()`. Three
+counters, read in O(1), never a scan and never an allocation, incremented
+with `saturating_add` so a long run cannot panic on overflow.
+
+- `ReplayRing` reports `evicted` (the same number as its existing
+  `overwritten()`) and, for the degenerate zero-capacity ring that has no
+  slot to overwrite, `refused`. Its eviction policy is unchanged: a ring
+  that overwrites its oldest entry is doing its job, and the defect was
+  only that it did so without a readable total.
+- `RolloutBuffer` reports `refused` and can never report an `evicted`, which
+  is the measurable form of its declared
+  `RetentionPolicy::OnPolicyBatch` — plus concrete `accepted()` and
+  `refused()` accessors for callers holding the buffer by type.
+- **A schema rejection is not capacity loss** and is not counted. It is a
+  refusal about the transition, not about room, and
+  `TransitionError`/`RolloutError::SchemaRejected` already name it. Both
+  stores have a test asserting the counters stay at zero across one.
+- **The counters survive `clear()`**, deliberately, for the same reason
+  generations do: they record what the store's bound cost over its whole
+  life, and a learner that clears between collection phases would otherwise
+  erase the evidence that phase three dropped samples. There is no reset
+  method; a counter that can be zeroed is a counter a report can be wrong
+  about.
+- The trait method has **no default implementation**. A default returning
+  zeroes would let a new store claim losslessness it had not measured, so a
+  new store has to say what it counts.
+
+What this does *not* cover: the accounting is in-memory only. §7.6 item 5's
+persistent chunks would need the counters in the ADR 0007 checkpoint
+schema, which is a schema version bump in `checkpoint.rs` and is not done —
+a resumed run reports the losses of its own process, not of the run it
+resumed.
+
+## The collector says why it stopped
+
+`PpoAgent::collect_rollout` used to answer a failed push with one unnamed
+`break` (`if buffer.push(transition).is_err() { break; }`), collapsing the
+two meanings `RolloutBuffer::push` keeps apart. A schema-invalid transition
+therefore ended the rollout *as if the buffer were full*, and a short
+rollout carried no record of its cause. On a path that produces training
+data that is an evidence defect, not a tidiness one: a PPO update computed
+over a rollout truncated for an unreported reason is a measurement whose
+conditions are not recorded.
+
+`collect_rollout` now returns a `RolloutReport { requested, collected,
+stop, capacity }`, and the three outcomes are named by `RolloutStop`:
+
+- `StepsCompleted` — every requested step was collected.
+- `CapacityExhausted { capacity }` — the fixed batch filled up. This is the
+  loop's *normal* terminating condition (PPO collects a fixed batch and the
+  caller consumes it before collecting again), and the push the buffer
+  refused is counted in `capacity.refused`.
+- `SchemaRejected { episode_id, timestep, error }` — the environment
+  produced a record the schema refuses. That is a defect in what was
+  generated, so it is reported by name, with the record it happened on.
+  Collection stops there: the transition is neither stored nor silently
+  dropped-and-skipped, because continuing would leave the rest of the
+  rollout's provenance unexplained. Nothing panics.
+
+`RolloutStop::is_expected()` separates the first two from the third;
+`RolloutReport::schema_rejection()` returns the `TransitionError` by
+reference; `RolloutReport::lost()` forwards to the buffer's
+`CapacityAccounting::lost()`. The report keeps **no tally of its own** —
+`collected` is the difference of `RolloutBuffer::accepted()` across the
+call, and `capacity` is `TransitionStore::capacity_accounting()` read in
+O(1) at the end of it. Those counters are lifetime counters that survive
+`clear()`, so `capacity` describes the buffer, while `requested`,
+`collected` and `stop` describe the one call.
+
+A report rather than a `Result<_, _>`: the two expected endings and the one
+defect belong to one vocabulary a caller reads per rollout, and an error
+return would have moved "how many records were lost" onto the branch that
+no longer carries the counters. Nothing about PPO's semantics changed —
+`update` still reads `as_slice` in collection order, and `compute_gae`
+still takes explicit `next_values`, both for the recorded reasons below.
+Existing callers that ignore the report still compile and behave
+identically; `rollout.rs`'s module doc still describes the collector as
+discarding the error, which is now stale text in a file this change did not
+own.
+
+**The recorded pendulum numbers are unaffected, and that is now asserted
+rather than argued.** Both measuring tests size the buffer to exactly the
+steps they request, so collection ended with `StepsCompleted` and never
+reached the old `break` at all; `training_pipeline_runs_without_diverging`
+and `ppo_stabilizes_the_pendulum_on_two_seeds` now assert
+`RolloutStop::StepsCompleted` and the full step count on every iteration,
+so the returns below are evidence about whole rollouts by construction. No
+caveat is needed on the 90.8 / 96.2 / 97.1 figures.
+
 **PPO deliberately does not use a sampler.** `PpoAgent::update` still reads
 `RolloutBuffer::as_slice` in collection order, and that is not an omission:
 generalized advantage estimation is a *sequential derived view* over a
@@ -68,8 +171,12 @@ built for, and it needs no new transition format to use it.
 **Not implemented, and not claimed.** Item 2's other MAYs — sequence/window
 sampling and HER-style goal relabeling — are further implementors of the
 same trait and do not exist. No persistence path exists for a ring (§7.6
-item 5 chunks cover the on-policy buffer only), and no derived cache records
-a computation version yet (item 3's second sentence).
+item 5 chunks cover the on-policy buffer only), capacity accounting is not
+persisted into a checkpoint, and no derived cache records a computation
+version yet (item 3's second sentence). Neither store declares an
+*admission rule* (item 7), and neither has been measured against an SoA
+layout (item 1's "or an equivalently measured layout"): both hold
+`Vec<Transition>`.
 
 ## A real bug `gae.rs`'s signature now prevents
 
@@ -164,4 +271,20 @@ checked again on save, and re-validated on load.
 
 ## Testing
 
-`cargo test -p robot-learn`: 62 tests (one of them, `child_process_reads_checkpoint`, is a helper that only does work when spawned by `checkpoint_is_loaded_by_a_separate_process`). They cover: every gradient (backprop through `Mlp`, the Gaussian policy's log-probability with respect to both mean and log-std) checked against central finite differences; Adam checked against a convex quadratic; GAE checked against a hand-computed trajectory, the truncation/termination distinction, and the cross-episode bootstrap case above; the rollout buffer's capacity-exhaustion and schema-rejection paths; the checkpoint round trip, the resumed-training bit-equivalence test, the separate-process load, and the rejection tests for schema version, missing chunk, swapped digest, corrupt chunk, truncated manifest and topology mismatch; parameter-group round trip and out-of-bounds rejection on load; a PPO update in which a frozen policy group stays bit-identical while unfrozen parameters change; invalid group tables leaving the agent unchanged; and the two PPO-level tests described above. `GaussianPolicy`'s deterministic trait action and allocation-free sampled action are checked against their existing reference paths. `robot-nn` adds mask tests for `Mlp::frozen_mask`.
+`cargo test -p robot-learn`: 92 library tests plus the
+`humanoid_training_path` integration test (one of the 92, `child_process_reads_checkpoint`, is a helper that only does work when spawned by `checkpoint_is_loaded_by_a_separate_process`). They cover: every gradient (backprop through `Mlp`, the Gaussian policy's log-probability with respect to both mean and log-std) checked against central finite differences; Adam checked against a convex quadratic; GAE checked against a hand-computed trajectory, the truncation/termination distinction, and the cross-episode bootstrap case above; the rollout buffer's capacity-exhaustion and schema-rejection paths; the
+capacity accounting above (`every_refused_push_is_counted_so_a_truncated_rollout_is_visible`,
+`capacity_counters_survive_a_clear_and_exclude_schema_rejections`,
+`a_fresh_buffer_reports_no_capacity_loss`,
+`the_ring_reports_what_its_bound_cost_without_a_scan`,
+`a_zero_capacity_ring_counts_its_refusals_as_capacity_loss`,
+`clearing_the_ring_does_not_reset_its_capacity_counters`,
+`a_schema_rejection_is_not_counted_as_capacity_loss`); the collector's three
+stop reasons (`a_schema_invalid_transition_is_reported_by_name_not_as_capacity_exhaustion`,
+which drives an environment whose observation width changes mid-rollout and
+asserts the exact `RolloutStop::SchemaRejected` variant rather than merely
+that something went wrong, `a_rollout_that_fits_its_buffer_reports_every_requested_step`,
+and `collect_rollout_stops_cleanly_at_buffer_capacity`, which now also
+asserts `RolloutStop::CapacityExhausted { capacity: 10 }` and the one
+counted refusal); the ring, sampler and
+sum-tree tests described above; the checkpoint round trip, the resumed-training bit-equivalence test, the separate-process load, and the rejection tests for schema version, missing chunk, swapped digest, corrupt chunk, truncated manifest and topology mismatch; parameter-group round trip and out-of-bounds rejection on load; a PPO update in which a frozen policy group stays bit-identical while unfrozen parameters change; invalid group tables leaving the agent unchanged; and the two PPO-level tests described above. `GaussianPolicy`'s deterministic trait action and allocation-free sampled action are checked against their existing reference paths. `robot-nn` adds mask tests for `Mlp::frozen_mask`.

@@ -16,7 +16,8 @@ use crate::backprop::backward;
 use crate::gae::compute_gae;
 use crate::gaussian_policy::GaussianPolicy;
 use crate::optimizer::{AdamConfig, AdamState};
-use crate::rollout::RolloutBuffer;
+use crate::replay::{CapacityAccounting, TransitionStore};
+use crate::rollout::{RolloutBuffer, RolloutError};
 use robot_nn::mlp::{Mlp, ParamGroup, ParamGroupError};
 use robot_sim::env::Environment;
 use robot_types::ids::EnvId;
@@ -45,6 +46,117 @@ pub struct RolloutContext<'a> {
     /// Base seed; episode `k` within this collection resets from
     /// `SeedStream::new(episode_seed_base, k)`.
     pub episode_seed_base: u64,
+}
+
+/// Why [`PpoAgent::collect_rollout`] stopped collecting.
+///
+/// SPECS.md Section 7.6 item 1 requires on-policy storage to "report
+/// capacity exhaustion rather than silently overwrite samples before the
+/// learner consumes them", and [`crate::rollout::RolloutBuffer::push`] does.
+/// The collector used to discard that report, collapsing a full buffer and a
+/// schema-rejected transition into one unnamed `break`, so a rollout cut
+/// short by a malformed record was indistinguishable from one that simply
+/// filled its batch. A PPO update is a measurement, and the conditions of a
+/// measurement have to be recorded: these three outcomes are named
+/// separately because they mean different things.
+#[derive(Clone, PartialEq, Debug)]
+pub enum RolloutStop {
+    /// All `steps` requested transitions were collected.
+    StepsCompleted,
+    /// The buffer reached its capacity. This is the *expected* end of a
+    /// collection that asked for more steps than the batch holds: PPO
+    /// collects a fixed batch and the caller consumes it before collecting
+    /// again. The transition that did not fit is counted by the buffer
+    /// ([`CapacityAccounting::refused`]).
+    CapacityExhausted {
+        /// The buffer's configured capacity.
+        capacity: usize,
+    },
+    /// The environment produced a transition the buffer's schema refuses.
+    /// That is a defect in what was generated, not a property of the batch
+    /// size, so it is named — with the record it happened on — rather than
+    /// quietly truncating the rollout. The offending transition is not
+    /// stored and collection does not continue past it: continuing would
+    /// make the rest of the rollout's provenance unexplained.
+    SchemaRejected {
+        /// The episode the refused transition belonged to.
+        episode_id: String,
+        /// The refused transition's step within that episode.
+        timestep: u32,
+        /// What the schema objected to, by name.
+        error: robot_types::transition::TransitionError,
+    },
+}
+
+impl RolloutStop {
+    /// Whether collection ended for a reason that is not a defect: the
+    /// requested steps were collected, or the fixed batch filled up.
+    #[must_use]
+    pub const fn is_expected(&self) -> bool {
+        matches!(self, Self::StepsCompleted | Self::CapacityExhausted { .. })
+    }
+}
+
+impl core::fmt::Display for RolloutStop {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::StepsCompleted => f.write_str("collected every requested step"),
+            Self::CapacityExhausted { capacity } => {
+                write!(f, "rollout buffer reached capacity ({capacity})")
+            }
+            Self::SchemaRejected {
+                episode_id,
+                timestep,
+                error,
+            } => write!(
+                f,
+                "environment produced a schema-invalid transition at {episode_id} step \
+                 {timestep}: {error}"
+            ),
+        }
+    }
+}
+
+/// What one [`PpoAgent::collect_rollout`] call did: how many steps it was
+/// asked for, how many records it added, why it stopped, and what the
+/// buffer's bound has cost over its life.
+///
+/// SPECS.md Section 9.2 asks for "explicit handling of termination versus
+/// time-limit truncation" in the data; this is the same discipline applied
+/// one level up, to the truncation of the *rollout* rather than of an
+/// episode. `capacity` is the buffer's own lifetime accounting
+/// (§7.6 item 1), read in O(1) and not a second tally kept here: `collected`
+/// is the difference of [`RolloutBuffer::accepted`] across the call.
+#[derive(Clone, PartialEq, Debug)]
+pub struct RolloutReport {
+    /// Steps the caller asked for.
+    pub requested: usize,
+    /// Transitions this call added to the buffer.
+    pub collected: usize,
+    /// Why collection stopped.
+    pub stop: RolloutStop,
+    /// The buffer's capacity accounting after the call. These counters are
+    /// lifetime counters that survive `clear()`, by the decision recorded in
+    /// `replay.rs`, so they describe the buffer and not only this call.
+    pub capacity: CapacityAccounting,
+}
+
+impl RolloutReport {
+    /// The schema refusal that ended collection, if one did.
+    #[must_use]
+    pub const fn schema_rejection(&self) -> Option<&robot_types::transition::TransitionError> {
+        match &self.stop {
+            RolloutStop::SchemaRejected { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
+    /// Transitions the buffer's bound has cost over its life (evicted plus
+    /// refused). Never a scan.
+    #[must_use]
+    pub const fn lost(&self) -> u64 {
+        self.capacity.lost()
+    }
 }
 
 /// PPO hyperparameters.
@@ -170,6 +282,15 @@ impl PpoAgent {
 
     /// Collects one rollout of `steps` environment transitions, resetting
     /// the environment whenever it terminates or truncates.
+    ///
+    /// Returns a [`RolloutReport`] saying why collection stopped and what
+    /// the buffer's bound has cost, so a caller never has to infer a short
+    /// rollout's cause from its length. The two reasons a push can fail are
+    /// kept apart (SPECS.md Section 7.6 item 1): reaching capacity is this
+    /// loop's normal terminating condition, while a schema-rejected
+    /// transition is a defect in what the environment produced and is
+    /// reported by name in [`RolloutStop::SchemaRejected`] — never dropped
+    /// silently, never panicked on.
     pub fn collect_rollout<E: Environment>(
         &mut self,
         env: &mut E,
@@ -178,7 +299,16 @@ impl PpoAgent {
         steps: usize,
         ctx: RolloutContext<'_>,
         rng: &mut Rng,
-    ) {
+    ) -> RolloutReport {
+        let accepted_before = buffer.accepted();
+        let report = |stop: RolloutStop, buffer: &RolloutBuffer| RolloutReport {
+            requested: steps,
+            // Derived from the buffer's own lifetime counter rather than a
+            // second tally kept in this loop.
+            collected: buffer.accepted().saturating_sub(accepted_before) as usize,
+            stop,
+            capacity: buffer.capacity_accounting(),
+        };
         let RolloutContext {
             env_id,
             robot_profile,
@@ -242,8 +372,28 @@ impl PpoAgent {
                 seeds: SeedStream::new(episode_seed_base, episode_index),
                 behavior_log_prob: Some(sample.log_prob),
             };
-            if buffer.push(transition).is_err() {
-                break; // Capacity reached; the caller consumes before collecting more.
+            match buffer.push(transition) {
+                Ok(()) => {}
+                // A fixed batch that fills up is the loop's terminating
+                // condition, not a fault: the caller consumes the buffer
+                // before collecting more.
+                Err(RolloutError::CapacityExhausted { capacity }) => {
+                    return report(RolloutStop::CapacityExhausted { capacity }, buffer);
+                }
+                // A record the schema refuses is a defect in what the
+                // environment produced. It is named, with the record it
+                // happened on, instead of ending the rollout as if the
+                // buffer were full.
+                Err(RolloutError::SchemaRejected(error)) => {
+                    return report(
+                        RolloutStop::SchemaRejected {
+                            episode_id,
+                            timestep: step_in_episode,
+                            error,
+                        },
+                        buffer,
+                    );
+                }
             }
 
             observation = outcome.observation;
@@ -258,6 +408,7 @@ impl PpoAgent {
             }
             let _ = t;
         }
+        report(RolloutStop::StepsCompleted, buffer)
     }
 
     /// Runs `config.epochs` full-batch optimization passes over everything
@@ -1019,7 +1170,7 @@ mod tests {
 
         for i in 0..20 {
             buffer.clear();
-            agent.collect_rollout(
+            let report = agent.collect_rollout(
                 &mut env,
                 &task_fn,
                 &mut buffer,
@@ -1032,6 +1183,13 @@ mod tests {
                 &mut rng,
             );
             assert!(buffer.len() <= buffer.capacity());
+            // Every iteration collected its full 400 steps with nothing
+            // refused and nothing refused by the schema: this is the
+            // evidence that the numbers this test reports were measured
+            // over whole rollouts, not over ones the old unnamed `break`
+            // had truncated.
+            assert_eq!(report.stop, RolloutStop::StepsCompleted);
+            assert_eq!(report.collected, 400);
             agent.update(&buffer);
             assert_eq!(agent.generation(), Generation(i + 1));
 
@@ -1079,7 +1237,7 @@ mod tests {
         let mut rng = Rng::new(SeedStream::new(1, 2));
         let schema = agent.transition_schema("pendulum-fixture/1.0");
         let mut buffer = RolloutBuffer::new(schema, 10);
-        agent.collect_rollout(
+        let report = agent.collect_rollout(
             &mut env,
             &task_fn,
             &mut buffer,
@@ -1092,6 +1250,164 @@ mod tests {
             &mut rng,
         );
         assert_eq!(buffer.len(), 10);
+        // Reaching the batch size is the loop's normal end, and it is said so
+        // by name — with the one refused push counted (§7.6 item 1).
+        assert_eq!(report.stop, RolloutStop::CapacityExhausted { capacity: 10 });
+        assert!(report.stop.is_expected());
+        assert_eq!(report.collected, 10);
+        assert_eq!(report.capacity.refused, 1);
+        assert_eq!(report.lost(), 1);
+        assert_eq!(report.schema_rejection(), None);
+    }
+
+    /// An environment whose observation width changes under the collector:
+    /// the first `good_steps` steps match the schema, every later one
+    /// reports a two-wide observation the one-wide schema must refuse.
+    struct DriftingWidthEnv {
+        good_steps: u32,
+        calls: u32,
+    }
+
+    impl Environment for DriftingWidthEnv {
+        fn observation_width(&self) -> usize {
+            1
+        }
+        fn action_width(&self) -> usize {
+            1
+        }
+        fn reset(&mut self, _seed: SeedStream, observation: &mut [f64]) {
+            observation[0] = 0.0;
+        }
+        fn step(&mut self, _action: &[f64], _dt: robot_types::time::Duration) -> PhysicsStep {
+            self.calls += 1;
+            let observation = if self.calls > self.good_steps {
+                vec![0.0, 0.0]
+            } else {
+                vec![0.0]
+            };
+            PhysicsStep {
+                observation,
+                physics_failure: false,
+            }
+        }
+    }
+
+    /// The regression test for the defect this report type exists for:
+    /// `collect_rollout` used to answer a schema rejection with the same
+    /// unnamed `break` it used for a full buffer, so a malformed record
+    /// ended the rollout as if the batch had filled. SPECS.md Section 7.6
+    /// item 1's refusal is only useful if the collector keeps the two apart.
+    #[test]
+    fn a_schema_invalid_transition_is_reported_by_name_not_as_capacity_exhaustion() {
+        let mut agent = {
+            let mut rng = Rng::new(SeedStream::new(11, 1));
+            let policy_net = initialize(&[1, 1], vec![Activation::Identity], &mut rng).unwrap();
+            let value_net = initialize(&[1, 1], vec![Activation::Identity], &mut rng).unwrap();
+            PpoAgent::new(
+                GaussianPolicy::new(policy_net, -0.3),
+                value_net,
+                PpoConfig::default(),
+                1,
+            )
+        };
+        let mut env = DriftingWidthEnv {
+            good_steps: 3,
+            calls: 0,
+        };
+        let task_fn = |_obs: &[f64], _action: &[f64], _next: &[f64], _step: u32, _fail: bool| {
+            (RewardTerms::new(), Termination::Continuing)
+        };
+        let schema = agent.transition_schema("drift-fixture/1.0");
+        let mut buffer = RolloutBuffer::new(schema, 64);
+        let mut rng = Rng::new(SeedStream::new(11, 2));
+
+        let report = agent.collect_rollout(
+            &mut env,
+            &task_fn,
+            &mut buffer,
+            64,
+            RolloutContext {
+                env_id: EnvId::new(0),
+                robot_profile: "drift-fixture/1.0",
+                episode_seed_base: 1,
+            },
+            &mut rng,
+        );
+
+        assert_eq!(
+            report.stop,
+            RolloutStop::SchemaRejected {
+                episode_id: "ep-0".to_owned(),
+                timestep: 4,
+                error: robot_types::transition::TransitionError::WidthMismatch {
+                    field: "next_observation",
+                    expected: 1,
+                    found: 2,
+                },
+            }
+        );
+        assert!(!report.stop.is_expected());
+        // The buffer is nowhere near full, so the old `break` reported a
+        // short rollout with no reason at all; nothing may describe this as
+        // capacity loss either (§7.6 item 1: a schema refusal is about the
+        // transition, not about room).
+        assert_ne!(report.stop, RolloutStop::CapacityExhausted { capacity: 64 });
+        assert_eq!(report.collected, 3);
+        assert_eq!(buffer.len(), 3);
+        assert_eq!(report.lost(), 0);
+        assert!(report.capacity.is_lossless());
+        assert_eq!(
+            report.schema_rejection(),
+            Some(&robot_types::transition::TransitionError::WidthMismatch {
+                field: "next_observation",
+                expected: 1,
+                found: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn a_rollout_that_fits_its_buffer_reports_every_requested_step() {
+        let mut agent = {
+            let mut rng = Rng::new(SeedStream::new(12, 1));
+            let policy_net = initialize(&[1, 1], vec![Activation::Identity], &mut rng).unwrap();
+            let value_net = initialize(&[1, 1], vec![Activation::Identity], &mut rng).unwrap();
+            PpoAgent::new(
+                GaussianPolicy::new(policy_net, -0.3),
+                value_net,
+                PpoConfig::default(),
+                1,
+            )
+        };
+        let mut env = DriftingWidthEnv {
+            good_steps: u32::MAX,
+            calls: 0,
+        };
+        let task_fn = |_obs: &[f64], _action: &[f64], _next: &[f64], _step: u32, _fail: bool| {
+            (RewardTerms::new(), Termination::Continuing)
+        };
+        let schema = agent.transition_schema("drift-fixture/1.0");
+        let mut buffer = RolloutBuffer::new(schema, 64);
+        let mut rng = Rng::new(SeedStream::new(12, 2));
+
+        let report = agent.collect_rollout(
+            &mut env,
+            &task_fn,
+            &mut buffer,
+            8,
+            RolloutContext {
+                env_id: EnvId::new(0),
+                robot_profile: "drift-fixture/1.0",
+                episode_seed_base: 1,
+            },
+            &mut rng,
+        );
+
+        assert_eq!(report.stop, RolloutStop::StepsCompleted);
+        assert_eq!(report.requested, 8);
+        assert_eq!(report.collected, 8);
+        assert_eq!(report.capacity.accepted, 8);
+        assert!(report.capacity.is_lossless());
     }
 
     /// The deterministic (mean-action) return of `agent` over `episodes`
@@ -1188,7 +1504,7 @@ mod tests {
                 RolloutBuffer::new(agent.transition_schema("pendulum-fixture/1.0"), 2000);
             for i in 0..150u64 {
                 buffer.clear();
-                agent.collect_rollout(
+                let report = agent.collect_rollout(
                     &mut env,
                     &task_fn,
                     &mut buffer,
@@ -1200,6 +1516,10 @@ mod tests {
                     },
                     &mut rollout_rng,
                 );
+                // The returns asserted below are only evidence if each
+                // update saw the whole 2000-step rollout it asked for.
+                assert_eq!(report.stop, RolloutStop::StepsCompleted);
+                assert_eq!(report.collected, 2000);
                 agent.update(&buffer);
             }
             let learned = deterministic_return(&agent, 20, 1000);

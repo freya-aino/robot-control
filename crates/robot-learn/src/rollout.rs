@@ -6,7 +6,13 @@
 //! exhaustion rather than silently overwrite samples before the learner
 //! consumes them." This buffer is sized once at construction and
 //! [`RolloutBuffer::push`] refuses a transition past that capacity rather
-//! than wrapping.
+//! than wrapping. The refusal is also *counted*
+//! ([`RolloutBuffer::refused`], [`TransitionStore::capacity_accounting`]),
+//! so that a truncated rollout leaves a record after the fact and not only
+//! at the moment it was truncated.
+//! [`crate::ppo::PpoAgent::collect_rollout`] reports the stop itself, in a
+//! [`crate::ppo::RolloutReport`] that distinguishes a full buffer from a
+//! schema rejection; the count is what survives once that report is gone.
 //!
 //! It stores `robot_types::transition::Transition` directly — the same type
 //! an eventual off-policy store would use — rather than a PPO-specific
@@ -18,7 +24,7 @@ use core::fmt;
 use robot_types::tier::Generation;
 use robot_types::transition::{RetentionPolicy, Transition, TransitionError, TransitionSchema};
 
-use crate::replay::{SlotRef, TransitionStore};
+use crate::replay::{CapacityAccounting, SlotRef, TransitionStore};
 
 /// Why a transition could not be stored.
 #[derive(Clone, PartialEq, Debug)]
@@ -58,6 +64,14 @@ pub struct RolloutBuffer {
     // on-policy buffer never overwrites a live slot (`push` refuses at
     // capacity), so this is the only way one of its references goes stale.
     generation: Generation,
+    // Capacity accounting (§7.6 item 1). `accepted` and `refused` are
+    // lifetime counters, not per-phase ones, and `clear` does not reset
+    // them: a collector that lost samples to a full buffer in phase three
+    // must still be able to say so in phase four. There is no `evicted`
+    // field because this buffer never evicts — that is the whole point of
+    // the refusal.
+    accepted: u64,
+    refused: u64,
 }
 
 impl RolloutBuffer {
@@ -69,6 +83,8 @@ impl RolloutBuffer {
             capacity,
             transitions: Vec::with_capacity(capacity),
             generation: Generation(1),
+            accepted: 0,
+            refused: 0,
         }
     }
 
@@ -91,8 +107,20 @@ impl RolloutBuffer {
     }
 
     /// Appends one transition, checking it against the schema.
+    ///
+    /// A refused push is also counted, so a caller that discarded the error
+    /// can still learn how many samples capacity cost it — see
+    /// [`Self::refused`].
+    ///
+    /// # Errors
+    ///
+    /// [`RolloutError::CapacityExhausted`] when the buffer is already full
+    /// (§7.6 item 1: "MUST report capacity exhaustion rather than silently
+    /// overwrite samples"), and [`RolloutError::SchemaRejected`] when the
+    /// schema refuses the transition.
     pub fn push(&mut self, transition: Transition) -> Result<(), RolloutError> {
         if self.transitions.len() >= self.capacity {
+            self.refused = self.refused.saturating_add(1);
             return Err(RolloutError::CapacityExhausted {
                 capacity: self.capacity,
             });
@@ -101,7 +129,25 @@ impl RolloutBuffer {
             .accepts(&transition)
             .map_err(RolloutError::SchemaRejected)?;
         self.transitions.push(transition);
+        self.accepted = self.accepted.saturating_add(1);
         Ok(())
+    }
+
+    /// Pushes accepted over the buffer's life, across clears.
+    #[must_use]
+    pub const fn accepted(&self) -> u64 {
+        self.accepted
+    }
+
+    /// Pushes refused because the buffer was full, over its life.
+    ///
+    /// The same number as [`CapacityAccounting::refused`], for a caller
+    /// holding a `RolloutBuffer` concretely rather than as a
+    /// [`TransitionStore`]. A schema rejection is not counted here: it is a
+    /// refusal about the transition, not about capacity.
+    #[must_use]
+    pub const fn refused(&self) -> u64 {
+        self.refused
     }
 
     /// The stored transitions, in collection order.
@@ -112,6 +158,12 @@ impl RolloutBuffer {
 
     /// Empties the buffer for reuse, without releasing its reserved
     /// capacity — the next collection phase allocates nothing new.
+    ///
+    /// Neither the generation nor the capacity counters are reset: the
+    /// generation must keep invalidating references taken before the clear,
+    /// and the counters record what the buffer's bound cost over its whole
+    /// life, which a per-phase reset would hide from the run that wants to
+    /// know whether its rollouts were ever truncated.
     pub fn clear(&mut self) {
         self.transitions.clear();
         self.generation = Generation(self.generation.0 + 1);
@@ -162,6 +214,17 @@ impl TransitionStore for RolloutBuffer {
     fn retention_policy(&self) -> RetentionPolicy {
         RetentionPolicy::OnPolicyBatch {
             capacity: self.capacity,
+        }
+    }
+
+    fn capacity_accounting(&self) -> CapacityAccounting {
+        CapacityAccounting {
+            accepted: self.accepted,
+            // An on-policy batch refuses instead of overwriting, so it can
+            // never evict; a non-zero value here would be a bug in this
+            // buffer, not a tuning choice.
+            evicted: 0,
+            refused: self.refused,
         }
     }
 }
@@ -289,6 +352,75 @@ mod tests {
             .samples()
             .iter()
             .all(|s| s.source_generation == Some(Generation(0))));
+    }
+
+    #[test]
+    fn a_fresh_buffer_reports_no_capacity_loss() {
+        let buf = RolloutBuffer::new(schema(), 2);
+        assert_eq!(buf.capacity_accounting(), CapacityAccounting::default());
+        assert!(buf.capacity_accounting().is_lossless());
+        assert_eq!(buf.refused(), 0);
+        assert_eq!(buf.accepted(), 0);
+    }
+
+    #[test]
+    fn every_refused_push_is_counted_so_a_truncated_rollout_is_visible() {
+        let mut buf = RolloutBuffer::new(schema(), 2);
+        buf.push(transition()).unwrap();
+        buf.push(transition()).unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                buf.push(transition()),
+                Err(RolloutError::CapacityExhausted { capacity: 2 })
+            );
+        }
+        assert_eq!(
+            buf.capacity_accounting(),
+            CapacityAccounting {
+                accepted: 2,
+                evicted: 0,
+                refused: 3,
+            },
+            "on-policy storage never evicts, so the loss is all refusals"
+        );
+        assert_eq!(buf.capacity_accounting().lost(), 3);
+        assert!(!buf.capacity_accounting().is_lossless());
+        assert_eq!(buf.refused(), 3);
+        assert_eq!(buf.len(), 2, "no refused push was stored");
+    }
+
+    #[test]
+    fn capacity_counters_survive_a_clear_and_exclude_schema_rejections() {
+        let mut buf = RolloutBuffer::new(schema(), 1);
+        buf.push(transition()).unwrap();
+        assert_eq!(
+            buf.push(transition()),
+            Err(RolloutError::CapacityExhausted { capacity: 1 })
+        );
+
+        // A clear starts a new collection phase but must not erase the
+        // record that the previous one lost a sample.
+        buf.clear();
+        assert!(buf.is_empty());
+        assert_eq!(
+            buf.capacity_accounting(),
+            CapacityAccounting {
+                accepted: 1,
+                evicted: 0,
+                refused: 1,
+            }
+        );
+
+        // A schema rejection is a refusal about the transition, not about
+        // capacity, and must not inflate the capacity counters.
+        let mut bad = transition();
+        bad.action.push(99.0);
+        assert!(matches!(
+            buf.push(bad),
+            Err(RolloutError::SchemaRejected(_))
+        ));
+        assert_eq!(buf.refused(), 1, "the schema rejection was not counted");
+        assert_eq!(buf.accepted(), 1);
     }
 
     #[test]
