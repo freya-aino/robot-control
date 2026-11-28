@@ -55,9 +55,40 @@
   # The feature-on *tests* do need a device and a window, so they are not
   # run here; they are run by hand on a machine that has them, and the run
   # is recorded in docs/ledger/evidence-ledger.md.
+  #
+  # The mirror-image hole is a *default-on* optional feature: the default gate
+  # compiles it, so what goes stale is the build with it off. Two crates are
+  # in that shape, and both carry a written removability claim that the gate
+  # must now hold up instead of a hand-run checked once:
+  #   - robot-model `multi-entity` (SPECS.md Section 9.8.6 item 3, row A-30:
+  #     the whole of Section 9.8 must be removable, leaving the single-entity
+  #     crate unchanged; ADR 0029 records the hand-run 143-vs-153 test counts
+  #     and says in as many words that the claim will rot like the cubecl one).
+  #   - robot-adapt `training` (off in a deployable build; its README claims
+  #     the deployable parts build without robot-learn).
+  # Unlike the feature-*on* lints these need no device and no window, so the
+  # suites are run too, from enterTest — a crate whose feature-off build only
+  # compiles is not what either claim says.
+  #
+  # The list is explicit rather than enumerated from the Cargo manifests. The
+  # invocations are not uniform in the feature's name or direction, and a
+  # Nix-side scan of crates/*/Cargo.toml would be parsing, which Section 2.2
+  # item 6 keeps out of this file. A crate added to either list below is one
+  # line; a reader can see the whole gate without evaluating anything.
+  #
+  # `set -euo pipefail` is not optional here. devenv wraps a `scripts.*.exec`
+  # body in a bash script *without* it (enterTest, by contrast, gets it from
+  # devenv itself), so without this line the alias exits with only its last
+  # command's status and a failure in any earlier one is swallowed — the same
+  # inability-to-fail that the 2026-11-28 commit had to repair in
+  # `scripts.robot-exclusion-gate`. It is also why the first failing
+  # invocation, not the last, is the one a developer sees.
   scripts.robot-clippy-features.exec = ''
+    set -euo pipefail
     cargo clippy -p robot-sim-gpu --features cubecl --all-targets -- -D warnings
     cargo clippy -p robot-viewer-app --features bevy --all-targets -- -D warnings
+    cargo clippy -p robot-model --no-default-features --all-targets -- -D warnings
+    cargo clippy -p robot-adapt --no-default-features --all-targets -- -D warnings
   '';
   # Section 2.1 item 4, row A-25, and the Section 2.4 services gate (row
   # A-51). The checks (no excluded runtime in the lockfile, a path-only
@@ -87,8 +118,20 @@
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy -p robot-sim-gpu --features cubecl --all-targets -- -D warnings
     cargo clippy -p robot-viewer-app --features bevy --all-targets -- -D warnings
+    cargo clippy -p robot-model --no-default-features --all-targets -- -D warnings
+    cargo clippy -p robot-adapt --no-default-features --all-targets -- -D warnings
     cargo run -q -p robot-devtools --bin exclusion-gate --offline
     cargo test --workspace
+    # The feature-off suites, after the default one so the failure a developer
+    # sees first is still the default build's. These are what actually hold the
+    # removability claims up: `-p <crate> --no-default-features` compiles and
+    # runs the crate as a Section 9.8-deleted / deployable build would. The
+    # *counts* those claims also quote (robot-model 143 feature-off against
+    # 153 with `multi-entity`) are not asserted here — comparing numbers is
+    # logic, which Section 2.2 item 6 keeps out of this file; it belongs in a
+    # crate test or ADR 0029 if it is to be enforced at all.
+    cargo test -p robot-model --no-default-features
+    cargo test -p robot-adapt --no-default-features
   '';
 
   # Development-only services (item 5). The offline replay viewer now
