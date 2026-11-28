@@ -5712,6 +5712,7 @@ dependencies = [
 name = "robot-control"
 version = "0.1.0"
 dependencies = [
+ "robot-artifacts",
  "robot-hardware",
  "robot-model",
  "robot-nn",

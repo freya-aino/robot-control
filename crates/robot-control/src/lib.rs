@@ -25,5 +25,6 @@
 pub mod control_loop;
 pub mod incident;
 pub mod operation;
+pub mod qualification;
 pub mod tactical;
 pub mod timing;

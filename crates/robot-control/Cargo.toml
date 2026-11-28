@@ -9,6 +9,7 @@ description = "The deterministic control runtime: policy and tactical tiers, sen
 
 [dependencies]
 robot-types = { path = "../robot-types" }
+robot-artifacts = { path = "../robot-artifacts" }
 robot-model = { path = "../robot-model" }
 robot-nn = { path = "../robot-nn" }
 robot-hardware = { path = "../robot-hardware" }

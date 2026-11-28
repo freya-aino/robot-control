@@ -1,0 +1,84 @@
+# Control-loop timing, first recorded run. SPECS.md Section 5 and spec
+# checklist item 5.13; acceptance row A-15.
+#
+# Produced by `robot_control::qualification`, run as:
+#   HOSTNAME=$(hostname) cargo test -p robot-control a_host_clock_run -- --nocapture
+#
+# WHAT THIS SHOWS
+#   The runtime's own cost per tick, measured on a real monotonic clock
+#   (`robot_types::time::HostClock`), with the three quantities of Section 5
+#   kept separate. Before this run every timing number in the workspace was
+#   exactly zero, because the loop's tests drive a `SteppedClock` the test
+#   never advances.
+#
+# WHAT THIS DOES NOT SHOW
+#   1. Not representative load. The device is a `LoopbackDevice` in the same
+#      process and nothing competes for the core. Section 5's objective is
+#      "p99.9 under 8 ms on representative load"; this run is an unloaded
+#      floor, so it does not discharge that objective. A-15's "under load"
+#      and "on designated hardware" are both unmet.
+#   2. Not a hard-real-time guarantee. Section 5: scheduling measurements
+#      alone are not called one.
+#   3. The sensor-to-command age below is a fixture artifact, not a sensing
+#      measurement. The loopback device queues both the test's injected
+#      command and the loop's own transmitted command, so the polled
+#      feedback is older than the tick that polls it. It is recorded because
+#      omitting a measured quantity is worse than recording it with its
+#      caveat, not because it says anything about a sensing path.
+#   4. No decision age. No upper tier ran, and the report carries no
+#      `decision_age` table rather than a zero, which would be a claim about
+#      a tier that did not exist.
+#   5. Run-to-run variance is large in the tail and is not averaged away
+#      here. See `cold_run` below: the same code in the same shell, run as
+#      part of the full 64-binary suite rather than alone, had a p99.9 of
+#      2040.962 us and a max of 3046.386 us — a 37x worse tail, from
+#      scheduling contention with the rest of the suite. Both runs are
+#      recorded. The tail belongs to the measurement conditions, and until a
+#      run exists on a quiet, designated host neither number is the
+#      runtime's tail.
+
+schema = "runtime-timing/1"
+host = "no0"
+cpu = "13th Gen Intel(R) Core(TM) i5-1334U, 12 threads"
+kernel = "6.18.56"
+toolchain = "cargo 1.99.1 (5f94df478 2026-08-27), dev profile"
+date = "2026-11-28"
+clock = "HostMonotonic"
+mode = "hw-supported"
+adapter = "loopback"
+budget_us = 8000.0
+ticks = 2000.0
+errors = 0.0
+dropped_samples = 0.0
+missed_deadlines = 0.0
+worst_deadline_margin_us = 7905.868
+
+[compute_duration]
+samples = 2000.0
+min_us = 2.31
+p50_us = 10.864
+p99_us = 21.454
+p999_us = 55.641
+max_us = 94.132
+p99_resolved = true
+p999_resolved = true
+
+[sensor_to_command_age]
+samples = 2000.0
+min_us = 7.257
+p50_us = 4417.839
+p99_us = 16822.128
+p999_us = 17064.301
+max_us = 17091.61
+p99_resolved = true
+p999_resolved = true
+
+# The same run executed inside the full workspace suite, kept so the tail's
+# dependence on contention is visible rather than selected away.
+[cold_run.compute_duration]
+samples = 2000.0
+min_us = 5.753
+p50_us = 19.209
+p99_us = 36.822
+p999_us = 2040.962
+max_us = 3046.386
