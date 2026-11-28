@@ -8,6 +8,25 @@
 //! [`PromotionLedger`] is that mechanism: it records which artifact is current,
 //! keeps the previous one reachable, and can roll back without consulting
 //! anything external.
+//!
+//! Section 13 also requires that "every run records source revision … A run
+//! whose environment cannot be named is not reproducible, whatever else it
+//! recorded." [`SourceRevision`] is how this module keeps that answerable after
+//! the fact: the revision is a state, so a record that does not know its
+//! revision says so instead of writing the placeholder `"unknown"`, which read
+//! identically whether the revision was undeterminable or the caller never
+//! supplied one.
+//!
+//! **Migration.** Both of this crate's refusal conventions apply, each where it
+//! fits. The schema convention carries the format change —
+//! [`MANIFEST_SCHEMA_VERSION`] is `1.1`, since the new `source_revision`
+//! absence states are an additive key that a `1.0` reader must refuse rather
+//! than guess at — and a `1.1` reader still reads every `1.0` manifest. The
+//! named-refusal convention carries the one value it cannot read: a `1.0`
+//! manifest whose `source_revision` is the placeholder `"unknown"` is refused
+//! by [`ManifestError::PlaceholderSourceRevision`], because reading it as a
+//! determined revision would launder exactly the ambiguity this change
+//! removes, and picking an absence state for it would invent provenance.
 
 use crate::hash::ContentId;
 use crate::toml::{self, Table, TomlError, Value};
@@ -16,7 +35,12 @@ use robot_types::evidence::EvidenceState;
 use robot_types::schema::SchemaVersion;
 
 /// The schema version this crate writes for artifact manifests.
-pub const MANIFEST_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
+///
+/// `1.1` added the recorded-absence states of [`SourceRevision`], which a `1.0`
+/// reader would see as a missing `source_revision` key. A `1.1` reader still
+/// reads every `1.0` manifest (`SchemaVersion::can_read`), with the one
+/// exception named by [`ManifestError::PlaceholderSourceRevision`].
+pub const MANIFEST_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 1);
 
 /// What kind of artifact a manifest describes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,6 +108,125 @@ impl ArtifactKind {
     }
 }
 
+/// What a run record knows about the source revision it was built from.
+///
+/// SPECS.md Section 13 requires every run to record its source revision, and
+/// Section 3's evidence discipline requires a record to say what it knows
+/// rather than to read plausibly. A single string field cannot do both: a
+/// revision that could not be determined, a producer that chose not to record
+/// one, and a caller that supplied nothing all collapse into the same text —
+/// which is how the placeholder `"unknown"` came to stand for all three. The
+/// three are therefore states of this type, not values of a string.
+///
+/// This type does not determine a revision. Section 2's dependency closure
+/// admits no process launch for it, so nothing here shells out to `git` or
+/// reads the environment: a revision arrives from the caller or it is absent,
+/// and absence is recorded as absence.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SourceRevision {
+    /// The revision was determined and is this text, for example `git:d67a672`.
+    ///
+    /// Build it through [`SourceRevision::determined`], which refuses blank
+    /// text and the legacy `"unknown"` placeholder; [`ArtifactManifest::from_toml`]
+    /// applies the same refusal to a manifest read from disk.
+    Determined(String),
+    /// The producer could not determine a revision and says so, with its
+    /// reason — a build from an exported tarball rather than a checkout, say.
+    ///
+    /// This is a deliberate record of absence, not a failure to record: the
+    /// reason is required, and [`SourceRevision::not_recorded`] refuses a blank
+    /// one.
+    NotRecorded {
+        /// Why no revision could be determined.
+        reason: String,
+    },
+    /// Nothing was supplied, and no reason was given either.
+    ///
+    /// The weakest of the three states, and the one a reader must be able to
+    /// tell from the other two: it says the record was never populated, which
+    /// is a defect in the producing caller rather than a fact about the build.
+    Absent,
+}
+
+impl SourceRevision {
+    /// The placeholder this crate and `robot-learn` historically wrote in place
+    /// of a revision, refused by name rather than read as one.
+    pub const PLACEHOLDER: &'static str = "unknown";
+
+    /// A determined revision.
+    ///
+    /// Refuses blank text, and refuses [`SourceRevision::PLACEHOLDER`] in any
+    /// letter case, because neither names a revision.
+    pub fn determined(text: impl Into<String>) -> Result<Self, ManifestError> {
+        let text = text.into();
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(Self::PLACEHOLDER) {
+            return Err(ManifestError::PlaceholderSourceRevision { text });
+        }
+        Ok(Self::Determined(text))
+    }
+
+    /// A deliberately unrecorded revision, with the reason it is unrecorded.
+    ///
+    /// Refuses a blank reason: "not recorded" without a reason is
+    /// [`SourceRevision::Absent`], and the two must stay distinguishable.
+    pub fn not_recorded(reason: impl Into<String>) -> Result<Self, ManifestError> {
+        let reason = reason.into();
+        if reason.trim().is_empty() {
+            return Err(ManifestError::UnexplainedSourceRevision);
+        }
+        Ok(Self::NotRecorded { reason })
+    }
+
+    /// The revision text, when one was determined.
+    #[must_use]
+    pub fn revision(&self) -> Option<&str> {
+        match self {
+            Self::Determined(text) => Some(text),
+            Self::NotRecorded { .. } | Self::Absent => None,
+        }
+    }
+
+    /// The stated reason, when the producer deliberately recorded no revision.
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::NotRecorded { reason } => Some(reason),
+            Self::Determined(_) | Self::Absent => None,
+        }
+    }
+
+    /// Whether a revision was determined.
+    ///
+    /// This is the reproducibility question of SPECS.md Section 13, and it is
+    /// false for both absence states: an honest record of absence is still a
+    /// record of a run that cannot be reproduced from its revision.
+    #[must_use]
+    pub const fn is_determined(&self) -> bool {
+        matches!(self, Self::Determined(_))
+    }
+
+    /// A stable identifier for the state, for reports and messages.
+    #[must_use]
+    pub const fn state(&self) -> &'static str {
+        match self {
+            Self::Determined(_) => "determined",
+            Self::NotRecorded { .. } => "not-recorded",
+            Self::Absent => "absent",
+        }
+    }
+}
+
+impl fmt::Display for SourceRevision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Determined(text) => write!(f, "determined: {text}"),
+            Self::NotRecorded { reason } => write!(f, "deliberately not recorded: {reason}"),
+            Self::Absent => write!(f, "absent: the producing caller supplied nothing"),
+        }
+    }
+}
+
 /// Where a run executed, recorded so a result can be reproduced.
 ///
 /// SPECS.md Section 13: "Every run records source revision, compiler/toolchain,
@@ -92,8 +235,8 @@ impl ArtifactKind {
 /// reproducible, whatever else it recorded."
 #[derive(Clone, PartialEq, Debug)]
 pub struct Environment {
-    /// Source revision of this repository.
-    pub source_revision: String,
+    /// Source revision of this repository, or the recorded absence of one.
+    pub source_revision: SourceRevision,
     /// `devenv.lock` revision, per SPECS.md Section 2.2 item 1.
     pub environment_lock: String,
     /// Rust toolchain identity.
@@ -105,21 +248,46 @@ pub struct Environment {
 }
 
 impl Environment {
+    /// The first field that does not name what it is supposed to name, if any.
+    ///
+    /// A run whose environment cannot be named is not reproducible, so the
+    /// refusal names the field rather than reporting that something, somewhere,
+    /// was missing. A `source_revision` in either absence state of
+    /// [`SourceRevision`] counts as unnamed here: the record is honest, and the
+    /// run is still not reproducible from it.
+    #[must_use]
+    pub fn unnamed_field(&self) -> Option<&'static str> {
+        if !self.source_revision.is_determined() {
+            return Some("source_revision");
+        }
+        self.blank_text_field()
+    }
+
+    /// The first of the free-text environment fields written blank.
+    ///
+    /// Separate from [`Environment::unnamed_field`] because a blank string is a
+    /// malformed record, which parsing refuses, while an absent revision is a
+    /// well-formed record of an irreproducible run, which parsing accepts and
+    /// promotion refuses.
+    fn blank_text_field(&self) -> Option<&'static str> {
+        [
+            ("environment_lock", &self.environment_lock),
+            ("toolchain", &self.toolchain),
+            ("host", &self.host),
+            ("dependency_lock", &self.dependency_lock),
+        ]
+        .into_iter()
+        .find(|(_, value)| value.trim().is_empty())
+        .map(|(field, _)| field)
+    }
+
     /// Whether every field is populated.
     ///
     /// A run whose environment cannot be named is not reproducible, so this is
     /// checked rather than assumed.
     #[must_use]
     pub fn is_named(&self) -> bool {
-        ![
-            &self.source_revision,
-            &self.environment_lock,
-            &self.toolchain,
-            &self.host,
-            &self.dependency_lock,
-        ]
-        .iter()
-        .any(|f| f.trim().is_empty())
+        self.unnamed_field().is_none()
     }
 }
 
@@ -208,8 +376,26 @@ pub enum ManifestError {
         /// The identifier found.
         found: String,
     },
-    /// The environment was not fully named.
-    UnnamedEnvironment,
+    /// The environment was not fully named, and this is the field.
+    UnnamedEnvironment {
+        /// The field that names nothing.
+        field: &'static str,
+    },
+    /// `source_revision` held a placeholder rather than a revision.
+    ///
+    /// This is how a pre-1.1 manifest carrying `source_revision = "unknown"`
+    /// is refused: the placeholder is indistinguishable from a revision that
+    /// could not be determined and from a caller that supplied nothing, so it
+    /// is refused by name instead of being read as any of the three. Rewriting
+    /// such a manifest means choosing a [`SourceRevision`] state.
+    PlaceholderSourceRevision {
+        /// The text found.
+        text: String,
+    },
+    /// `source_revision_not_recorded` was present with a blank reason.
+    UnexplainedSourceRevision,
+    /// Both `source_revision` and `source_revision_not_recorded` were present.
+    ConflictingSourceRevision,
     /// A manifest version this build cannot read.
     IncompatibleSchema {
         /// Version this build reads.
@@ -233,9 +419,23 @@ impl fmt::Display for ManifestError {
             }
             Self::UnknownKind { found } => write!(f, "unknown artifact kind {found:?}"),
             Self::UnknownEvidence { found } => write!(f, "unknown evidence state {found:?}"),
-            Self::UnnamedEnvironment => write!(
+            Self::UnnamedEnvironment { field } => write!(
                 f,
-                "environment is not fully named; such a run is not reproducible"
+                "environment field {field:?} is not named; such a run is not reproducible"
+            ),
+            Self::PlaceholderSourceRevision { text } => write!(
+                f,
+                "source_revision {text:?} is a placeholder, not a revision; record a revision \
+                 or state why none was recorded"
+            ),
+            Self::UnexplainedSourceRevision => write!(
+                f,
+                "source_revision_not_recorded needs a reason; without one the state is absent"
+            ),
+            Self::ConflictingSourceRevision => write!(
+                f,
+                "source_revision and source_revision_not_recorded are both present; \
+                 a revision is either determined or not"
             ),
             Self::IncompatibleSchema { reader, found } => {
                 write!(f, "manifest version {found}, this build reads {reader}")
@@ -264,6 +464,30 @@ const KNOWN_FIELDS: &[&str] = &[
     "environment",
     "annotations",
 ];
+
+/// Reads the source-revision state out of an `[environment]` table.
+///
+/// The three states of [`SourceRevision`] are distinguished by which key is
+/// present, and every refusal names the key it refused. `"unknown"` under
+/// `source_revision` is the pre-1.1 placeholder and is refused by name
+/// ([`ManifestError::PlaceholderSourceRevision`]) rather than read as a
+/// revision; every other pre-1.1 manifest still reads unchanged.
+fn read_source_revision(env: &Table) -> Result<SourceRevision, ManifestError> {
+    let determined = match env.get("source_revision") {
+        Some(_) => Some(env.require_str("source_revision")?),
+        None => None,
+    };
+    let not_recorded = match env.get("source_revision_not_recorded") {
+        Some(_) => Some(env.require_str("source_revision_not_recorded")?),
+        None => None,
+    };
+    match (determined, not_recorded) {
+        (Some(_), Some(_)) => Err(ManifestError::ConflictingSourceRevision),
+        (Some(text), None) => SourceRevision::determined(text),
+        (None, Some(reason)) => SourceRevision::not_recorded(reason),
+        (None, None) => Ok(SourceRevision::Absent),
+    }
+}
 
 impl ArtifactManifest {
     /// Serializes to the manifest TOML subset.
@@ -311,10 +535,23 @@ impl ArtifactManifest {
         root.insert("lineage", Value::Table(lineage));
 
         let mut env = Table::new();
-        env.insert(
-            "source_revision",
-            Value::String(self.environment.source_revision.clone()),
-        );
+        // One key per state: a determined revision is written where a pre-1.1
+        // manifest wrote it, a recorded absence is written under its own key
+        // with its reason, and `Absent` writes nothing — so no key ever holds a
+        // placeholder, and the state is which key is present rather than what
+        // some string happens to say.
+        match &self.environment.source_revision {
+            SourceRevision::Determined(revision) => {
+                env.insert("source_revision", Value::String(revision.clone()));
+            }
+            SourceRevision::NotRecorded { reason } => {
+                env.insert(
+                    "source_revision_not_recorded",
+                    Value::String(reason.clone()),
+                );
+            }
+            SourceRevision::Absent => {}
+        }
         env.insert(
             "environment_lock",
             Value::String(self.environment.environment_lock.clone()),
@@ -449,14 +686,20 @@ impl ArtifactManifest {
 
         let env_table = root.require_table("environment")?;
         let environment = Environment {
-            source_revision: env_table.require_str("source_revision")?.to_owned(),
+            source_revision: read_source_revision(env_table)?,
             environment_lock: env_table.require_str("environment_lock")?.to_owned(),
             toolchain: env_table.require_str("toolchain")?.to_owned(),
             host: env_table.require_str("host")?.to_owned(),
             dependency_lock: env_table.require_str("dependency_lock")?.to_owned(),
         };
-        if !environment.is_named() {
-            return Err(ManifestError::UnnamedEnvironment);
+        // A blank environment string is a malformed record and is refused here.
+        // An absent `source_revision` is a well-formed record of a run that
+        // cannot be reproduced from its revision, so it is readable — the
+        // refusal moves to `PromotionLedger::promote`, which is where SPECS.md
+        // Section 13's consequence bites. Refusing it here would make the
+        // absence states unwritable and send callers back to a placeholder.
+        if let Some(field) = environment.blank_text_field() {
+            return Err(ManifestError::UnnamedEnvironment { field });
         }
 
         let annotations = root
@@ -514,7 +757,13 @@ pub enum PromotionError {
     /// There is no previous artifact to roll back to.
     NothingToRollBackTo,
     /// The environment of the producing run was not fully named.
-    UnnamedEnvironment,
+    UnnamedEnvironment {
+        /// The field that names nothing.
+        field: &'static str,
+        /// What the record says about that field, so an absent source revision
+        /// reports which absence it is (SPECS.md Section 13).
+        state: String,
+    },
 }
 
 impl fmt::Display for PromotionError {
@@ -533,8 +782,12 @@ impl fmt::Display for PromotionError {
                 )
             }
             Self::NothingToRollBackTo => write!(f, "no previous artifact to roll back to"),
-            Self::UnnamedEnvironment => {
-                write!(f, "producing run has an unnamed environment")
+            Self::UnnamedEnvironment { field, state } => {
+                write!(
+                    f,
+                    "producing run does not name {field:?} ({state}); such a run is not \
+                     reproducible"
+                )
             }
         }
     }
@@ -613,8 +866,22 @@ impl PromotionLedger {
         required_evidence: EvidenceState,
         note: impl Into<String>,
     ) -> Result<(), PromotionError> {
-        if !manifest.environment.is_named() {
-            return Err(PromotionError::UnnamedEnvironment);
+        // Both absence states of `SourceRevision` refuse promotion, and the
+        // refusal says which one it was: "deliberately not recorded" is a
+        // different conversation with the operator than "the caller supplied
+        // nothing" (SPECS.md Section 13).
+        let env = &manifest.environment;
+        if !env.source_revision.is_determined() {
+            return Err(PromotionError::UnnamedEnvironment {
+                field: "source_revision",
+                state: env.source_revision.to_string(),
+            });
+        }
+        if let Some(field) = env.blank_text_field() {
+            return Err(PromotionError::UnnamedEnvironment {
+                field,
+                state: "blank".to_owned(),
+            });
         }
         if !compatibility_validated {
             return Err(PromotionError::CompatibilityNotValidated);
@@ -659,7 +926,7 @@ mod tests {
 
     fn environment() -> Environment {
         Environment {
-            source_revision: "git:d67a672".to_owned(),
+            source_revision: SourceRevision::determined("git:d67a672").unwrap(),
             environment_lock: "devenv.lock@abc123".to_owned(),
             toolchain: "rustc 1.85.0".to_owned(),
             host: "x86_64-unknown-linux-gnu".to_owned(),
@@ -714,10 +981,226 @@ mod tests {
         let mut m = manifest(ArtifactKind::Episode, EvidenceState::Unverified);
         m.environment.environment_lock = String::new();
         assert!(!m.environment.is_named());
-        assert!(matches!(
+        assert_eq!(
+            m.environment.unnamed_field(),
+            Some("environment_lock"),
+            "the refusal must name the field"
+        );
+        assert_eq!(
             ArtifactManifest::from_toml(&m.to_toml()),
-            Err(ManifestError::UnnamedEnvironment)
-        ));
+            Err(ManifestError::UnnamedEnvironment {
+                field: "environment_lock"
+            })
+        );
+    }
+
+    #[test]
+    fn a_determined_revision_round_trips_under_the_key_it_always_used() {
+        let m = manifest(ArtifactKind::Checkpoint, EvidenceState::Unverified);
+        let text = m.to_toml();
+        assert!(
+            text.contains("source_revision = \"git:d67a672\""),
+            "a determined revision keeps the pre-1.1 on-disk key:\n{text}"
+        );
+        assert!(!text.contains("source_revision_not_recorded"));
+        let back = ArtifactManifest::from_toml(&text).unwrap();
+        assert_eq!(
+            back.environment.source_revision,
+            m.environment.source_revision
+        );
+        assert_eq!(
+            back.environment.source_revision.revision(),
+            Some("git:d67a672")
+        );
+        assert!(back.environment.is_named());
+    }
+
+    #[test]
+    fn a_deliberately_unrecorded_revision_round_trips_with_its_reason() {
+        let mut m = manifest(ArtifactKind::Checkpoint, EvidenceState::Unverified);
+        m.environment.source_revision =
+            SourceRevision::not_recorded("built from an exported tarball, not a checkout").unwrap();
+        let text = m.to_toml();
+        assert!(
+            text.contains(
+                "source_revision_not_recorded = \"built from an exported tarball, not a checkout\""
+            ),
+            "the reason is on disk:\n{text}"
+        );
+        assert!(
+            !text.contains("source_revision ="),
+            "no key holds a placeholder revision:\n{text}"
+        );
+        let back = ArtifactManifest::from_toml(&text).unwrap();
+        assert_eq!(back, m, "round trip changed the manifest:\n{text}");
+        assert_eq!(
+            back.environment.source_revision.reason(),
+            Some("built from an exported tarball, not a checkout")
+        );
+        assert_eq!(back.environment.source_revision.state(), "not-recorded");
+    }
+
+    #[test]
+    fn a_revision_the_caller_never_supplied_round_trips_as_absent() {
+        let mut m = manifest(ArtifactKind::Checkpoint, EvidenceState::Unverified);
+        m.environment.source_revision = SourceRevision::Absent;
+        let text = m.to_toml();
+        assert!(
+            !text.contains("source_revision"),
+            "absence is the missing key, not a magic value:\n{text}"
+        );
+        let back = ArtifactManifest::from_toml(&text).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(back.environment.source_revision, SourceRevision::Absent);
+    }
+
+    #[test]
+    fn the_three_revision_states_are_distinguishable_after_the_fact() {
+        let determined = SourceRevision::determined("git:abc1234").unwrap();
+        let not_recorded = SourceRevision::not_recorded("not a git checkout").unwrap();
+        let absent = SourceRevision::Absent;
+
+        assert_eq!(determined.to_string(), "determined: git:abc1234");
+        assert_eq!(
+            not_recorded.to_string(),
+            "deliberately not recorded: not a git checkout"
+        );
+        assert_eq!(
+            absent.to_string(),
+            "absent: the producing caller supplied nothing"
+        );
+        assert_ne!(determined, not_recorded);
+        assert_ne!(not_recorded, absent);
+        assert!(determined.is_determined());
+        assert!(!not_recorded.is_determined());
+        assert!(!absent.is_determined());
+        assert_eq!(not_recorded.revision(), None);
+        assert_eq!(absent.reason(), None);
+        assert_eq!(
+            [determined.state(), not_recorded.state(), absent.state()],
+            ["determined", "not-recorded", "absent"]
+        );
+    }
+
+    #[test]
+    fn a_pre_1_1_manifest_with_an_unknown_placeholder_is_refused_by_name() {
+        // The migration case: `source_revision = "unknown"` is what this crate
+        // and `robot-learn` wrote before 1.1, and it is unreadable because it
+        // could mean any of the three states.
+        let text = manifest(ArtifactKind::Checkpoint, EvidenceState::Unverified)
+            .to_toml()
+            .replace("\"git:d67a672\"", "\"unknown\"")
+            .replace("schema_version = \"1.1\"", "schema_version = \"1.0\"");
+        assert_eq!(
+            ArtifactManifest::from_toml(&text),
+            Err(ManifestError::PlaceholderSourceRevision {
+                text: "unknown".to_owned()
+            })
+        );
+        // Letter case does not launder it, and neither does blank text.
+        assert_eq!(
+            SourceRevision::determined("UNKNOWN"),
+            Err(ManifestError::PlaceholderSourceRevision {
+                text: "UNKNOWN".to_owned()
+            })
+        );
+        assert_eq!(
+            SourceRevision::determined("   "),
+            Err(ManifestError::PlaceholderSourceRevision {
+                text: "   ".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn a_pre_1_1_manifest_with_a_real_revision_still_reads() {
+        let text = manifest(ArtifactKind::Episode, EvidenceState::Unverified)
+            .to_toml()
+            .replace("schema_version = \"1.1\"", "schema_version = \"1.0\"");
+        let back = ArtifactManifest::from_toml(&text).unwrap();
+        assert_eq!(back.schema_version, SchemaVersion::new(1, 0));
+        assert_eq!(
+            back.environment.source_revision.revision(),
+            Some("git:d67a672")
+        );
+    }
+
+    #[test]
+    fn an_unexplained_or_conflicting_revision_state_is_refused() {
+        assert_eq!(
+            SourceRevision::not_recorded("  "),
+            Err(ManifestError::UnexplainedSourceRevision)
+        );
+        let text = manifest(ArtifactKind::Episode, EvidenceState::Unverified)
+            .to_toml()
+            .replace(
+                "source_revision = \"git:d67a672\"",
+                "source_revision = \"git:d67a672\"\nsource_revision_not_recorded = \"no checkout\"",
+            );
+        assert_eq!(
+            ArtifactManifest::from_toml(&text),
+            Err(ManifestError::ConflictingSourceRevision)
+        );
+    }
+
+    #[test]
+    fn a_revision_key_of_the_wrong_type_is_refused_by_key() {
+        let text = manifest(ArtifactKind::Episode, EvidenceState::Unverified)
+            .to_toml()
+            .replace("source_revision = \"git:d67a672\"", "source_revision = 7");
+        assert_eq!(
+            ArtifactManifest::from_toml(&text),
+            Err(ManifestError::Toml(TomlError::WrongType {
+                key: "source_revision".to_owned(),
+                expected: "string",
+                found: "integer",
+            }))
+        );
+    }
+
+    #[test]
+    fn promotion_refuses_both_absence_states_and_says_which() {
+        let mut ledger = PromotionLedger::new();
+        let mut m = manifest(ArtifactKind::PolicyBundle, EvidenceState::ReproducedInSim);
+        let promote = |ledger: &mut PromotionLedger, m: &ArtifactManifest| {
+            ledger.promote(
+                m,
+                m.manifest_id(),
+                Some(ContentId::of(b"report")),
+                true,
+                EvidenceState::ReproducedInSim,
+                "attempt",
+            )
+        };
+
+        m.environment.source_revision = SourceRevision::Absent;
+        assert_eq!(
+            promote(&mut ledger, &m),
+            Err(PromotionError::UnnamedEnvironment {
+                field: "source_revision",
+                state: "absent: the producing caller supplied nothing".to_owned(),
+            })
+        );
+
+        m.environment.source_revision = SourceRevision::not_recorded("no checkout").unwrap();
+        assert_eq!(
+            promote(&mut ledger, &m),
+            Err(PromotionError::UnnamedEnvironment {
+                field: "source_revision",
+                state: "deliberately not recorded: no checkout".to_owned(),
+            })
+        );
+
+        m.environment.source_revision = SourceRevision::determined("git:d67a672").unwrap();
+        m.environment.toolchain = String::new();
+        assert_eq!(
+            promote(&mut ledger, &m),
+            Err(PromotionError::UnnamedEnvironment {
+                field: "toolchain",
+                state: "blank".to_owned(),
+            })
+        );
+        assert!(ledger.history().is_empty());
     }
 
     #[test]
@@ -757,7 +1240,7 @@ mod tests {
     fn a_future_manifest_version_is_refused() {
         let text = manifest(ArtifactKind::Episode, EvidenceState::Unverified)
             .to_toml()
-            .replace("schema_version = \"1.0\"", "schema_version = \"1.9\"");
+            .replace("schema_version = \"1.1\"", "schema_version = \"1.9\"");
         assert!(matches!(
             ArtifactManifest::from_toml(&text),
             Err(ManifestError::IncompatibleSchema { .. })
