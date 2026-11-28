@@ -46,7 +46,7 @@ pub const MAX_FRAME_STEPS: u64 = 999_999;
 pub const MAX_TIMESTAMP_NS: i64 = 1 << 53;
 /// Longest header line a frame file may hold. The writer checks the encoded
 /// header against this limit before creating the output directory.
-const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Most joint angles one frame may carry. Covers the G1 with room to spare.
 pub const MAX_JOINTS: usize = 256;
 /// Fixed room for row keys, integers, seven pose scalars, separators and JSON
@@ -55,6 +55,14 @@ const FRAME_LINE_BASE_BYTES: usize = 4096;
 /// Room for a joint scalar and its separator. A finite `f64` Display value is
 /// shorter than 330 bytes, including its sign; 340 leaves formatting margin.
 const FRAME_LINE_BYTES_PER_JOINT: usize = 340;
+/// Most entities one multi-entity frame may declare. A frame line carries every
+/// entity, so the entity count multiplies the line length; this cap and
+/// [`MAX_JOINTS`] together bound it (ADR 0009 Section 5).
+pub const MAX_ENTITIES: usize = 16;
+/// Room for one entity's name, its seven root-pose scalars, its JSON keys and
+/// the punctuation around them, on the same `f64` Display bound as
+/// [`FRAME_LINE_BYTES_PER_JOINT`].
+const FRAME_LINE_BYTES_PER_ENTITY: usize = 4096;
 
 /// One simulated step: the pelvis pose and every single-DOF joint angle.
 #[derive(Clone, PartialEq, Debug)]
@@ -130,6 +138,188 @@ impl PoseLog {
         }
         Ok(timeline)
     }
+}
+
+/// The joint names one entity of a multi-entity dump declares, in the order
+/// that entity's `joint_angles` use.
+#[derive(Clone, PartialEq, Debug)]
+pub struct EntityJoints {
+    /// The entity name of the scene declaration, which is also its key in the
+    /// frame lines. Two entities of one dump may not share it.
+    pub name: String,
+    /// One name per single-DOF joint of this entity.
+    pub joints: Vec<String>,
+}
+
+/// One entity's state inside a [`MultiPoseFrame`].
+///
+/// The single-entity [`PoseFrame`] calls these `pelvis_*` because its one
+/// entity is the G1; an entity's root body is whatever its own profile's free
+/// joint carries, so the names here are `root_*` (`SPECS.md` Section 9.8.1
+/// item 5, and `robot-sim/specs/13-multi-entity-worlds.md` Section 13.1
+/// item 4: the `Free`-joint convention applies per entity, unchanged).
+#[derive(Clone, PartialEq, Debug)]
+pub struct EntityPose {
+    /// The entity name, which must be the one the dump declares at this position.
+    pub name: String,
+    /// Root-body position, metres, world frame, Z up (ADR 0022).
+    pub root_position: [f64; 3],
+    /// Root-body orientation as `[w, x, y, z]`.
+    pub root_quaternion: [f64; 4],
+    /// One angle per single-DOF joint, in the order this entity declares.
+    pub joint_angles: Vec<f64>,
+}
+
+/// One simulated step of a multi-entity run: every entity's root pose and
+/// joint angles, in the scene's declaration order.
+///
+/// This is schema version 2 of `robot-viewer.pose-frames`. Version 1, the
+/// single-entity [`PoseFrame`], is unchanged and still read by [`crate::csv`]
+/// and [`crate::jsonl`]; the two versions are not converted into each other,
+/// because a version 1 file records no entity name anywhere and promoting it
+/// would mean inventing one.
+#[derive(Clone, PartialEq, Debug)]
+pub struct MultiPoseFrame {
+    /// 1-based index of the step that produced this state.
+    pub step: u64,
+    /// Simulation time of this state, `step * dt`, on [`ClockId::Simulation`].
+    pub timestamp: Timestamp,
+    /// One entry per entity, in the dump's declaration order.
+    pub entities: Vec<EntityPose>,
+}
+
+impl Timed for MultiPoseFrame {
+    fn timestamp(&self) -> Timestamp {
+        self.timestamp
+    }
+}
+
+impl MultiPoseFrame {
+    /// Checks that every value is finite, the timestamp is within bounds and
+    /// matches the clock, and that the frame holds exactly the declared
+    /// entities, in order, each with one angle per declared joint.
+    pub fn validate(&self, entities: &[EntityJoints]) -> Result<(), PoseError> {
+        if self.entities.len() != entities.len() {
+            return Err(PoseError::EntityCount {
+                step: self.step,
+                expected: entities.len(),
+                found: self.entities.len(),
+            });
+        }
+        if self.timestamp.clock() != ClockId::Simulation {
+            return Err(PoseError::InvalidClock {
+                step: self.step,
+                expected: ClockId::Simulation,
+                found: self.timestamp.clock(),
+            });
+        }
+        if self.timestamp.nanos() < 0 || self.timestamp.nanos() > MAX_TIMESTAMP_NS {
+            return Err(PoseError::TimestampOutOfBounds {
+                step: self.step,
+                found: self.timestamp.nanos(),
+                limit: MAX_TIMESTAMP_NS,
+            });
+        }
+        for (position, (pose, declared)) in self.entities.iter().zip(entities).enumerate() {
+            if pose.name != declared.name {
+                return Err(PoseError::EntityName {
+                    step: self.step,
+                    position,
+                    expected: declared.name.clone(),
+                    found: pose.name.clone(),
+                });
+            }
+            if pose.joint_angles.len() != declared.joints.len() {
+                return Err(PoseError::EntityJointCount {
+                    step: self.step,
+                    entity: declared.name.clone(),
+                    expected: declared.joints.len(),
+                    found: pose.joint_angles.len(),
+                });
+            }
+            let finite = pose.root_position.iter().all(|v| v.is_finite())
+                && pose.root_quaternion.iter().all(|v| v.is_finite())
+                && pose.joint_angles.iter().all(|v| v.is_finite());
+            if !finite {
+                return Err(PoseError::NotFinite { step: self.step });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A multi-entity frame file read back and validated, before it is placed on a
+/// timeline. The entity dimension of `SPECS.md` Section 9.8.1 item 7.
+#[derive(Clone, PartialEq, Debug)]
+pub struct MultiPoseLog {
+    /// The entities and their joint names, in the scene's declaration order.
+    pub entities: Vec<EntityJoints>,
+    /// Frames in step order, with steps 1, 2, 3, ... and strictly rising times.
+    pub frames: Vec<MultiPoseFrame>,
+}
+
+impl MultiPoseLog {
+    /// Places the frames on a simulation-clock [`Timeline`].
+    pub fn into_timeline(self) -> Result<Timeline<MultiPoseFrame>, PoseError> {
+        let mut timeline = Timeline::with_clock(ClockId::Simulation);
+        for frame in self.frames {
+            timeline.push(frame).map_err(PoseError::Timeline)?;
+        }
+        Ok(timeline)
+    }
+}
+
+/// Checks the entity declaration of a multi-entity dump: at least one entity,
+/// no more than [`MAX_ENTITIES`], no duplicate entity name, names and joint
+/// names that survive the JSON Lines format unescaped, and no more than
+/// [`MAX_JOINTS`] joints for any one entity (ADR 0009 Section 5, with the
+/// entity dimension added).
+pub fn check_entities(entities: &[EntityJoints]) -> Result<(), PoseError> {
+    if entities.is_empty() {
+        return Err(PoseError::NoEntities);
+    }
+    if entities.len() > MAX_ENTITIES {
+        return Err(PoseError::TooManyEntities {
+            found: entities.len(),
+            limit: MAX_ENTITIES,
+        });
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for entity in entities {
+        if !is_valid_entity_name(&entity.name) {
+            return Err(PoseError::InvalidEntityName {
+                name: entity.name.clone(),
+            });
+        }
+        if seen.contains(&entity.name.as_str()) {
+            return Err(PoseError::DuplicateEntity {
+                name: entity.name.clone(),
+            });
+        }
+        seen.push(&entity.name);
+        if let Some(bad) = entity.joints.iter().find(|n| !is_valid_joint_name(n)) {
+            return Err(PoseError::InvalidJointName { name: bad.clone() });
+        }
+        if entity.joints.len() > MAX_JOINTS {
+            return Err(PoseError::TooManyJoints {
+                found: entity.joints.len(),
+                limit: MAX_JOINTS,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The longest frame line a multi-entity dump of `entities` may hold. The
+/// entity count multiplies the per-frame line length, so the bound of
+/// ADR 0009 Section 5 gains a term per entity and a joint term per entity's
+/// own joints, instead of one joint term.
+pub(crate) fn multi_frame_line_limit(entities: &[EntityJoints]) -> usize {
+    FRAME_LINE_BASE_BYTES
+        + entities
+            .iter()
+            .map(|e| FRAME_LINE_BYTES_PER_ENTITY + FRAME_LINE_BYTES_PER_JOINT * e.joints.len())
+            .sum::<usize>()
 }
 
 /// Why pose frames could not be written, read or rendered.
@@ -233,6 +423,60 @@ pub enum PoseError {
         /// The limit applied.
         limit: i64,
     },
+    /// A multi-entity frame held a different number of entities than the dump
+    /// declares.
+    EntityCount {
+        /// The step that held the frame.
+        step: u64,
+        /// Entities declared by the dump.
+        expected: usize,
+        /// Entities supplied.
+        found: usize,
+    },
+    /// A multi-entity frame named a different entity than the dump declares at
+    /// that position. The declaration order is the entity order, so a frame may
+    /// not reorder it.
+    EntityName {
+        /// The step that held the frame.
+        step: u64,
+        /// 0-based position in the declaration order.
+        position: usize,
+        /// The entity the dump declares there.
+        expected: String,
+        /// The entity the frame named.
+        found: String,
+    },
+    /// One entity of a multi-entity frame had the wrong number of joint angles.
+    EntityJointCount {
+        /// The step that held the frame.
+        step: u64,
+        /// The entity whose angles were counted.
+        entity: String,
+        /// Joints the dump declares for it.
+        expected: usize,
+        /// Angles supplied.
+        found: usize,
+    },
+    /// An entity name would not survive the JSON Lines format unescaped.
+    InvalidEntityName {
+        /// The rejected name.
+        name: String,
+    },
+    /// Two entities of one dump carry the same name, so neither frame nor
+    /// reader could tell them apart.
+    DuplicateEntity {
+        /// The name both entities carry.
+        name: String,
+    },
+    /// The dump would declare more entities than a frame line allows.
+    TooManyEntities {
+        /// Entities requested.
+        found: usize,
+        /// The most a multi-entity dump may declare.
+        limit: usize,
+    },
+    /// A multi-entity dump declared no entities, so there is nothing to record.
+    NoEntities,
     /// A frame arrived with a timestamp that is not strictly increasing.
     TimeNotIncreasing {
         /// The step that violated monotonicity.
@@ -307,6 +551,41 @@ impl fmt::Display for PoseError {
                 f,
                 "step {step} timestamp {found} ns is not strictly after {previous} ns"
             ),
+            Self::EntityCount {
+                step,
+                expected,
+                found,
+            } => write!(
+                f,
+                "step {step} holds {found} entities, the dump declares {expected}"
+            ),
+            Self::EntityName {
+                step,
+                position,
+                expected,
+                found,
+            } => write!(
+                f,
+                "step {step} names entity {found:?} at position {position}, the dump declares {expected:?}"
+            ),
+            Self::EntityJointCount {
+                step,
+                entity,
+                expected,
+                found,
+            } => write!(
+                f,
+                "step {step} gives entity {entity} {found} joint angles, the dump declares {expected}"
+            ),
+            Self::InvalidEntityName { name } => write!(f, "entity name {name:?} is not allowed"),
+            Self::DuplicateEntity { name } => {
+                write!(f, "two entities of the dump are both named {name}")
+            }
+            Self::TooManyEntities { found, limit } => write!(
+                f,
+                "{found} entities requested, a frame file allows at most {limit}"
+            ),
+            Self::NoEntities => write!(f, "the dump declares no entities"),
         }
     }
 }
@@ -328,6 +607,13 @@ pub fn is_valid_joint_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+/// Whether an entity name can appear unescaped in the JSON Lines output. The
+/// rule is [`is_valid_joint_name`]'s: non-empty ASCII letters, digits, `_`,
+/// `-` or `.`.
+pub fn is_valid_entity_name(name: &str) -> bool {
+    is_valid_joint_name(name)
 }
 
 #[derive(Default)]
@@ -429,7 +715,7 @@ pub(crate) struct LineReader<R> {
 }
 
 impl<R: BufRead> LineReader<R> {
-    fn new(input: R, path: Option<PathBuf>) -> Self {
+    pub(crate) fn new(input: R, path: Option<PathBuf>) -> Self {
         Self {
             input,
             path,
@@ -1704,5 +1990,158 @@ mod tests {
         assert_eq!(dump.finish().unwrap(), 1);
         assert_eq!(load_committed(&dir).unwrap().frames, vec![frame]);
         let _ = fs::remove_dir_all(&dir);
+    }
+    fn entity(name: &str, joints: usize) -> EntityJoints {
+        EntityJoints {
+            name: name.to_owned(),
+            joints: (0..joints).map(|i| format!("j{i}")).collect(),
+        }
+    }
+
+    fn entity_pose(name: &str, joints: usize) -> EntityPose {
+        EntityPose {
+            name: name.to_owned(),
+            root_position: [0.0, 0.0, 0.8],
+            root_quaternion: [1.0, 0.0, 0.0, 0.0],
+            joint_angles: vec![0.1; joints],
+        }
+    }
+
+    fn multi_frame(step: u64) -> MultiPoseFrame {
+        MultiPoseFrame {
+            step,
+            timestamp: Timestamp::sampling(step as i64 * 1_000, ClockId::Simulation),
+            entities: vec![entity_pose("red", 2), entity_pose("blue", 1)],
+        }
+    }
+
+    #[test]
+    fn multi_validate_accepts_the_declared_entities_in_their_declared_order() {
+        assert!(multi_frame(1)
+            .validate(&[entity("red", 2), entity("blue", 1)])
+            .is_ok());
+    }
+
+    #[test]
+    fn multi_validate_rejects_a_wrong_entity_count() {
+        assert!(matches!(
+            multi_frame(1).validate(&[entity("red", 2)]),
+            Err(PoseError::EntityCount {
+                step: 1,
+                expected: 1,
+                found: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn multi_validate_rejects_a_reordered_entity_by_name() {
+        assert!(matches!(
+            multi_frame(7).validate(&[entity("blue", 2), entity("red", 1)]),
+            Err(PoseError::EntityName {
+                step: 7,
+                position: 0,
+                expected,
+                found
+            }) if expected == "blue" && found == "red"
+        ));
+    }
+
+    #[test]
+    fn multi_validate_rejects_a_wrong_joint_count_naming_the_entity() {
+        assert!(matches!(
+            multi_frame(2).validate(&[entity("red", 2), entity("blue", 3)]),
+            Err(PoseError::EntityJointCount {
+                step: 2,
+                entity,
+                expected: 3,
+                found: 1
+            }) if entity == "blue"
+        ));
+    }
+
+    #[test]
+    fn multi_validate_rejects_a_non_finite_root_pose() {
+        let mut frame = multi_frame(4);
+        frame.entities[1].root_quaternion[2] = f64::INFINITY;
+        assert!(matches!(
+            frame.validate(&[entity("red", 2), entity("blue", 1)]),
+            Err(PoseError::NotFinite { step: 4 })
+        ));
+    }
+
+    #[test]
+    fn check_entities_rejects_an_empty_declaration_and_a_duplicate_name() {
+        assert!(matches!(check_entities(&[]), Err(PoseError::NoEntities)));
+        assert!(matches!(
+            check_entities(&[entity("red", 1), entity("red", 1)]),
+            Err(PoseError::DuplicateEntity { name }) if name == "red"
+        ));
+    }
+
+    #[test]
+    fn check_entities_rejects_names_the_json_lines_format_cannot_hold() {
+        assert!(matches!(
+            check_entities(&[EntityJoints {
+                name: "red team".to_owned(),
+                joints: Vec::new()
+            }]),
+            Err(PoseError::InvalidEntityName { .. })
+        ));
+        assert!(matches!(
+            check_entities(&[EntityJoints {
+                name: "red".to_owned(),
+                joints: vec!["a,b".to_owned()]
+            }]),
+            Err(PoseError::InvalidJointName { .. })
+        ));
+    }
+
+    #[test]
+    fn check_entities_keeps_the_per_entity_joint_cap_of_adr_0009() {
+        assert!(matches!(
+            check_entities(&[entity("red", MAX_JOINTS + 1)]),
+            Err(PoseError::TooManyJoints {
+                limit: MAX_JOINTS,
+                ..
+            })
+        ));
+        assert!(check_entities(&[entity("red", MAX_JOINTS)]).is_ok());
+    }
+
+    #[test]
+    fn the_frame_line_bound_gains_one_term_per_entity() {
+        // ADR 0009 Section 5 bounds a step line at 4096 + 340 * joints. A
+        // multi-entity line carries every entity, so the bound gains a term per
+        // entity and a joint term per that entity's own joints.
+        let one = multi_frame_line_limit(&[entity("red", 29)]);
+        let two = multi_frame_line_limit(&[entity("red", 29), entity("blue", 29)]);
+        assert_eq!(
+            one,
+            FRAME_LINE_BASE_BYTES + FRAME_LINE_BYTES_PER_ENTITY + FRAME_LINE_BYTES_PER_JOINT * 29
+        );
+        assert_eq!(
+            two - one,
+            FRAME_LINE_BYTES_PER_ENTITY + FRAME_LINE_BYTES_PER_JOINT * 29
+        );
+        // The declaration caps bound it: 16 entities of 256 joints each.
+        let widest: Vec<EntityJoints> = (0..MAX_ENTITIES)
+            .map(|i| entity(&format!("e{i}"), MAX_JOINTS))
+            .collect();
+        assert_eq!(
+            multi_frame_line_limit(&widest),
+            FRAME_LINE_BASE_BYTES
+                + MAX_ENTITIES
+                    * (FRAME_LINE_BYTES_PER_ENTITY + FRAME_LINE_BYTES_PER_JOINT * MAX_JOINTS)
+        );
+    }
+
+    #[test]
+    fn the_six_digit_svg_cap_is_unchanged_by_the_entity_dimension() {
+        // The entity dimension widens a line, not the run: the SVG name cap of
+        // ADR 0009 Section 5 is still 999 999 steps, and the multi-entity log
+        // holds its frames to the same cap even though it writes no SVGs.
+        assert_eq!(MAX_FRAME_STEPS, 999_999);
+        assert_eq!(svg_file_name(MAX_FRAME_STEPS), "frame_999999.svg");
     }
 }

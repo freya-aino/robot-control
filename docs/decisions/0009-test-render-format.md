@@ -1,6 +1,15 @@
 # 0009. Test-purpose frame dump and SVG render format
 
-- Status: accepted (decided before the writers were implemented).
+- Status: accepted (decided before the writers were implemented). **Format
+  scope extended 2026-11-28 by
+  `docs/decisions/0031-the-entity-dimension-is-a-frame-format-version.md`**,
+  which adds a JSON Lines `schema_version` 2 beside this record's version 1 for
+  entity-dimensioned frames, re-derives Section 5's per-frame line bound per
+  entity, and specifies that each version's reader refuses the other by name.
+  Everything below is unchanged and remains current for version 1 — its
+  records, bytes, bounds, commit protocol, staging lock and verifier — and none
+  of its reasoning is revised; Section 3 should be read as naming version 1
+  rather than the only version.
 - Date: 2026-10-28.
 - Scope: `robot sim multibody --floating --out <dir>` frame files and per-frame
   SVG renders. Not a viewer, not a qualification claim, not a balance result.
