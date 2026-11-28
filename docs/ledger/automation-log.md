@@ -1892,3 +1892,177 @@ Specs at 0.1.9-draft. Gate: 1085 tests, fmt and clippy clean.
   The escape hatch leaves no trace in the commit, so "it was checked" rests
   on this record rather than on the hook. Recorded as a low finding in
   `code-review-2026-11-28.md`.
+
+## Entry 2026-11-29 — the multi-entity, withdrawal and contact-point run (about twenty-two units, 2026-11-28 to 2026-11-29)
+
+- **Nothing in this entry is committed.** The whole run is uncommitted
+  working-tree state on top of `152a8b1`: 53 entries in `git status
+  --short` at the gate, `HEAD` `152a8b1` before and after. A revision
+  therefore does not identify what was measured, and the figures below can
+  be reproduced only from this tree as it stands, which a later checkout,
+  stash or `git clean` can destroy. Yesterday's entry recorded that its
+  commits were made with the hooks unable to run; this is the stronger form
+  of the same gap, because here there is no commit at all. A commit, when the
+  owner asks for one, should say so and should not be read as the point at
+  which these measurements were taken.
+- **Tool / model:** Claude Code (CLI) with Anthropic Claude Opus 5, model id
+  `claude-opus-5`. One orchestrating session delegated to subagent roles
+  from `.claude/agents/` — `crate-implementer`, `sim-physicist`,
+  `spec-author`, `record-keeper`, `gate-runner`, `code-reviewer` — under the
+  proposer/examiner separation of `docs/multi-agent-integration.md`. No unit
+  measured its own work, the gate was run by an agent that implemented none
+  of it, and the specification records for the physics were written by an
+  agent that did not change the physics. Three peer sessions were live at the
+  start and exited early; path claims were exchanged with them before any
+  edit. The orchestrating session's account of this run is the source for the
+  process findings below; the gate figures are the examiner's.
+- **What landed, capabilities.** Multi-entity composition above the profile
+  (`TODO(ME-05)`, part of ME-07): `robot_model::scene` behind a default-on
+  `multi-entity` feature; `CompositeModel::from_profiles` as a fold over the
+  unchanged `from_profile`; `World::from_profiles` with per-entity
+  accessors, `rest_state_at` (seven named placement refusals), three-class
+  contact parameters as named fields with no map on the stepping path,
+  per-class dropped-contact counts, `SensorSuite::new_for_entity`; a
+  `ContactIdentity` per contact row (spec 13.2 item 4) that nothing consumes,
+  C-34 fencing attribution and scoring; and an entity dimension in replay,
+  viewer frame format version 2 beside version 1 refusing by name. The
+  records: ADRs 0029 (C-31 answered), 0030 (§5.1 item 8, withdrawal at a
+  tier boundary), 0031 (frame format v2; ADR 0009's status line extended),
+  0032 (a binding clause needs an acceptance row; A-63 appended with its
+  `ROWS` entry), 0033 (tenure is not a credential; §10.2 retention clauses),
+  0034 (a row is artifact-granular; ME-26, ME-25, ME-21 and ME-15 routed
+  into A-54, A-56, A-59 and A-61). SPECS.md went 0.10.0-draft to
+  0.10.5-draft across five revision rows. C-31 and S-12's first half are
+  closed; C-35 (typed commitment token), C-36 (unrowed ME clauses) and C-37
+  (per-tick continuation condition) are opened. Checklists re-audited: §8
+  went 1/13/9 to 5/17/1 and §10's twelve stale items were rewritten.
+- **Defects fixed, each demonstrated to fail before the fix.**
+  - *Contact point (Appendix D M-29).* The ground branch applied its row
+    `depth/2` inside the shape, so the contact point sat at a shape's
+    surface instead of the midpoint of the two witnesses. This was a defect
+    in every single-entity run the crate had measured, not only in
+    multi-entity ones. See the superseded numbers below.
+  - *Protective decision.* It now takes effect on the tick it is made
+    rather than after the proposal TTL. Measured: the displaced expert kept
+    driving for up to eight ticks on the crate's fixture.
+  - *Displaced skill.* It now re-qualifies through every gate rather than
+    returning by the `Keep` shortcut. Measured: zero rejections counted on a
+    tick where every guard should have failed.
+  - *PPO collector.* Capacity exhaustion and a schema rejection are now
+    distinguished instead of collapsing into one unnamed `break`.
+  - *`robot-cli`.* An X-up guess is refused instead of applied as the
+    identity; `--training` records an operator assertion instead of an
+    unbacked permission; nine refusals were reclassified to exit 64 per the
+    crate's documented discipline; four numeric and eleven string flags now
+    refuse a valueless or unparsable value. Measured before the fix:
+    `train --iterations foo` ran all 20 iterations and exited 0, and `replay
+    --svg` with no value skipped the playback and exited 0. `adapt identify`
+    counts CSV fields before parsing them.
+  - *`robot-artifacts`.* `source_revision` is a three-state
+    `SourceRevision` and the `"unknown"` placeholder is refused by name;
+    manifest schema 1.1. `robot-learn`: `CapacityAccounting` on both stores.
+  - ***The gate was swallowing a failure.*** `devenv.nix`
+    `scripts.*.exec` bodies are not run under `set -e`, so the pre-existing
+    `cubecl` lint's failure was being swallowed. `set -euo pipefail` was
+    added, and the four new feature and feature-off invocations were each
+    demonstrated able to fail. Until this run the gate's feature-on step could
+    not be relied on to fail.
+- **Superseded, not only added.** This run moved numbers that were already
+  published; the full before/after table is in the evidence ledger's
+  "Superseded measurements (2026-11-29)" section. In summary: the entity-order
+  permutation's depth-proportional term is gone, not reduced (Newton 8.546e-4
+  to 3.469e-17 at 5 mm and one step; 4.298e-3 to 1.110e-16 at 100 steps; PGS
+  8.547e-4 to 1.407e-6, the surviving term depth-independent and
+  non-accumulating). Stance, re-measured: pelvis minimum over 2 s at `dt` =
+  1e-4 0.788191 to 0.788209 m, still PASS; lowest contact minimum -0.004583
+  to -0.004542 m; clamped-PD hold penetration -0.009431 to -0.008808 m; peak
+  kinetic energy after 0.5 s 0.311604 to 0.258357 J; zero-torque collapse
+  final pelvis height 0.118771 to 0.108325 m, a change in character, not an
+  improvement. The golden 40-step run's row inventory went from 37 rows and 5
+  active joint limits to 34 and 2, with `normal_force` 7.878e3 to 3.201e3 N,
+  so "this only affects contact" is unsafe in this crate. **Superseded and
+  not re-measured:** the identity record's cost figure (13.19 to 13.60 ms per
+  0.100 s at `dt` = 500 us, +3 %, about 2 us per record); Appendix D section
+  1.7.5's -0.0044 m cell, which also already disagreed with that configuration
+  at HEAD (-0.004566 m before the change; cause unexplained) and whose 0.7854
+  m pelvis cell needs a CLI re-measure; the `implicitfast` and RK4 cells of
+  `specs/09`.
+- **Negative and limiting results.**
+  - The schema-v8 fidelity battery is bitwise identical in all 20 cells,
+    including three contact rows, because no battery row reaches
+    `World::build_rows` (two call `solver::contact_rows` on a hand-written
+    scenario, one is geometry-only). It abstained; it neither vindicated nor
+    condemned the change. M-20 is sharper, not closed.
+  - The mechanism offered for the penetration shrinking (no spurious torque
+    about the contacting link's centre of mass) is a reading consistent with
+    six numbers that moved as predicted. It is not measured and no test
+    isolates it.
+  - `specs/13` "Done when" item 4 holds in its first form for Newton only, on
+    a two-sphere fixture, one host, one run per cell, no seed or binding
+    varied; `TODO(ME-18)` stays.
+  - Retention of an in-control skill across the OOD gate comes from statement
+    order in `Selector::decide`. A test pins it, and all 47 pre-existing
+    tests passed under a deliberate inversion, so it is a tripwire, not a
+    guarantee. C-37 is the open question.
+  - ME-15's routing into A-61 is partly covered only: the episode record
+    discharges the recording half, not the interface half, which awaits
+    ME-14's row. Sixteen of 35 ME markers had no acceptance row; one now does
+    (A-63), four more are routed (C-36 holds the remainder); ME-34 has no §14
+    closure path at all, because a prohibition closes by an absence.
+  - Fifteen of the project's open clauses remain blocked on things no agent
+    may supply: no hardware (C-02), no benchmark host (C-08), no named
+    signature on a hazard register, no trained humanoid, and the adaptation
+    ladder correctly refusing methods without prior insufficiency evidence.
+- **Verification (examiner, after all work landed).** Host x86_64 Linux, 12
+  cores, cargo 1.99.1 pinned rust-stable, `CARGO_TARGET_DIR` outside the
+  repository, tree dirty. `cargo fmt --all -- --check` exit 0, no output.
+  `cargo clippy --workspace --all-targets -- -D warnings` exit 0. Exclusion
+  gate, verbatim: `exclusion gate: ok (108 default-closure entries, all
+  workspace paths; 712 lockfile packages, none an excluded runtime; 25
+  manifests, none reach robot-devtools and no control-path crate reaches an
+  offline crate; 2 service record(s), all valid robot-service/1; 4 data source
+  record(s), all valid data-source/1)`. `cargo test --workspace` exit 0: 64
+  `test result` lines, 39 `Running`, 24 `Doc-tests`, no FAILED, no "never
+  executed"; summed 1725, **distinct 1724**, because `robot-learn`'s
+  `checkpoint_is_loaded_by_a_separate_process` re-spawns its binary and the
+  child prints a second summary (`1 passed` beside the real `92 passed`).
+  Feature-on lints `cubecl` and `bevy` exit 0; `cargo clippy/test -p
+  robot-model --no-default-features` 143 passed and `-p robot-adapt
+  --no-default-features` 23 passed, both new in `devenv.nix` as of yesterday.
+  `devenv test` exit 0, reaching the end; **it prints no `test result`
+  lines, so its exit 0 is the only evidence from that path** and the counts
+  come from direct runs. `robot_eval::matrix::tests::the_rows_match_the_specification`
+  ok with `grep -c '^| A-' SPECS.md` = 63; the `robot_devtools::extension_points`
+  drift check ok. One run each, no seeds, no recorded comparison budget.
+- **Per-crate, measured; no disagreement with any unit's self-reported
+  figure.** robot-sim 355+9+2; robot-cli 92; robot-skills 48; robot-learn
+  92+1; robot-viewer 105+37; robot-usd 37+9+9; robot-model 153 (143
+  feature-off); robot-artifacts 79; robot-control 66; robot-eval 20;
+  robot-adapt 27 (23 feature-off); robot-types 177; robot-devtools 50;
+  motion-io 40; motion-process 47; motion-retarget 39; motion-validate 32;
+  robot-hardware 25; robot-nn 28; robot-perception 27; robot-persona 17;
+  robot-supervisor 43; robot-tasks 34; robot-viewer-app 2. Deltas for crates
+  that gained tests (before this run, after): robot-sim 322 to 355 lib,
+  robot-cli 53 to 92, robot-skills 45 to 48, robot-learn 83 to 92 lib,
+  robot-model 143 to 153, robot-artifacts 70 to 79, robot-control 64 to 66,
+  robot-usd 28 to 37 lib, robot-viewer 80 to 105 lib. "Before" counts are
+  from the orchestrating session's brief; the 2026-11-28 entries above
+  corroborate robot-skills 45, robot-learn 83 and robot-control 64.
+- **Process findings.** Four of the orchestrating session's own briefs to
+  subagents were wrong and were corrected by the units that received them: a
+  stale checklist residue it quoted; an assertion that existing tests encoded
+  the old exit codes; a "candidate remedy" that was in fact the reference
+  formulation's own convention and therefore the defect; and a one-clause
+  framing of what turned out to be a sixteen-clause gap. Nine of roughly
+  twenty-two units were generated by findings that subagents returned from code
+  they had been asked to work near, not from the original task list,
+  including the two most consequential: the swallowed gate failures and
+  M-29's single-entity reach.
+- **Deliberately not done.** No acceptance row is closed and the evidence
+  ledger's "Acceptance rows" table still has no data rows; A-63 was added on
+  2026-11-28, which raises the open count. No evidence state is promoted:
+  every figure is a development-host measurement, one run, no seeds, nothing
+  `reproduced_in_sim`. Nothing is committed or staged. M-29's remedy 1 (a
+  canonical row order) is not taken. The identity record's cost, Appendix D
+  1.7.5 and `specs/09`'s `implicitfast`/RK4 cells were not re-measured.
+  `TODO(ME-05)`, `ME-07` and `ME-18` stay. C-35, C-36 and C-37 are open.

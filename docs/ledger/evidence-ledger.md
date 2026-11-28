@@ -93,10 +93,70 @@ for the per-candidate inventory entries as they are opened.
 | `robot-skills` out-of-distribution gate bound to the committed candidate (defect, found 2026-11-28) | The R2 selector's out-of-distribution gate examined only `buffer[0]`, the nearest candidate, and then committed whichever candidate first passed the remaining checks. Whenever the nearer candidates were rejected for other reasons — infeasible guards, a missing signal, no transition contract — a candidate arbitrarily far outside the calibrated range could be selected, so the gate reported a bound it did not enforce. Demonstrated in the crate's own fixture: with every guarded skill infeasible, the unguarded recovery skill at squared distance 2401 was committed under an `ood_distance` of 4. The gate is now applied to each candidate inside the selection loop, with the nearest-candidate check retained as an early exit, which is sound because the buffer is distance-sorted. Found by a test written for a different clause (the §10.1 missing-signal work), not by the 2026-11-28 review, which missed it; it is the same shape as that review's M2 and M6, where a check returned a verdict over a subset of its input | `code_inspected` (the fixture reproduces the defect and the fix; both directions asserted — refused under the fixture's limit, admitted once the limit is raised past the candidate's distance, so the test cannot pass for the wrong reason) | `crates/robot-skills/src/selection.rs`, test `a_far_candidate_is_not_committed_because_nearer_ones_were_rejected`; `cargo test -p robot-skills`: 45 passed, 0 failed | 2026-11-28 |
 | R0 containment on the control path (SPECS.md §10.6 R0 row, §7.6 item 6) | No control-path crate (`robot-control`, `robot-supervisor`, `robot-hardware`) may take a shipping dependency on an offline or training crate (`robot-learn`, `robot-eval`, `robot-adapt`, the four `motion-*` crates); `[dev-dependencies]` are exempt. Enforced by `exclusion_gate::offline_in_control_path`, inside the `exclusion-gate` binary, so it runs in `devenv test` and the git hook rather than being a layering preference. Recorded scope: R0 itself does not exist, so the clause's requirements about R0's own behaviour are vacuous today; this check enforces the containment that keeps them vacuous, so that no future corpus retrieval can reach the control path by inheriting a dependency. The “never present in a deployed bundle” half is *not* enforced at the bundle level — no bundle field can express a corpus yet | `code_inspected` (six unit tests including the failing case, the table-header form, the dev-dependency exemption, a near-miss crate name, and the committed manifests read from disk) | `crates/robot-devtools/src/exclusion_gate.rs`, `src/bin/exclusion_gate.rs`; `cargo test -p robot-devtools`: 45 passed, 0 failed; `cargo run -p robot-devtools --bin exclusion-gate` reports “no control-path crate reaches an offline crate” | 2026-11-28 |
 | `bevy` 0.20.1 B.6 qualification for the offline replay viewer (ADR 0024) | Bevy sits behind `robot-viewer-app`'s off-by-default `bevy` feature, as `cubecl` sits behind `robot-sim-gpu`'s; the crate's library (run loading, per-frame posing through `forward_kinematics_floating`, shape preparation including hull triangulation) is std-only and is compiled and tested by the default gate, while the 424-line binary is not. Measured on this host, dev profile: clean build of the enabled closure 117 s, incremental app rebuild and link 9 s; enabled external closure 336 crates (the lockfile grew from 473 to 712 packages, the default-closure gate still counts only workspace paths, and the exclusion gate passes with no excluded runtime among them); a license sweep over all 336 vendored manifests found every license permissive (MIT/Apache-2.0 dual 223, MIT 38, Unicode-3.0 22, Apache-2.0 7, Zlib 5, Unlicense-or-MIT 4, then ISC, BSD-2/3-clause, MIT-0, CC0, 0BSD) with no copyleft, no unknown and no license-file-only crate; a 400-frame rollout-tier floating-G1 run loads through `robot-viewer-app --dump` with 400 frames, 33 shapes (the simulator's own collider set, hulls included) and link positions matching the recording. **No windowed run is claimed**: that needs a display and a Vulkan loader, and the first interactive run is the project owner's. API drift risk is accepted explicitly for a dev tool (0.20 renamed `EventReader` to `MessageReader`, moved `AmbientLight` per-camera, renamed shadow flags); the `=0.20.1` pin makes a bump a choice rather than a silent break. Live-simulation hooks are not licensed by this qualification. The feature-on code, including the binary, is outside `devenv test`, which is the rot class the 2026-11-15 cubecl row above records happening once already | `code_inspected` (headless dump and closure/license measurement on this host; no windowed or interactive run) | `docs/decisions/0024-bevy-b6-qualification.md`; `crates/robot-viewer-app/` (`publish = false`); `robot sim multibody --floating --tier rollout --steps 400 --out …` then `robot-viewer-app --dump`; the 336-manifest license sweep recorded in ADR 0024 | 2026-11-15 |
+| Gate state of an uncommitted working tree, `152a8b1` plus 53 `git status --short` entries (2026-11-28 to 2026-11-29 run) | On a dirty tree, `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` exit 0; the exclusion gate prints `ok (108 default-closure entries, all workspace paths; 712 lockfile packages, none an excluded runtime; 25 manifests, none reach robot-devtools and no control-path crate reaches an offline crate; 2 service record(s), all valid robot-service/1; 4 data source record(s), all valid data-source/1)`; `cargo test --workspace` exits 0 with 64 `test result` lines (39 `Running`, 24 `Doc-tests`), no FAILED, no "never executed", summing 1725 and **1724 distinct** (`robot-learn`'s `checkpoint_is_loaded_by_a_separate_process` re-spawns its binary and the child prints a second summary); feature-on lints `cubecl` and `bevy` exit 0; `cargo clippy/test -p robot-model --no-default-features` 143 passed and `-p robot-adapt --no-default-features` 23 passed; `devenv test` exit 0. One host (x86_64 Linux, 12 cores, cargo 1.99.1), one run each, no seeds | `code_inspected` (unit tests and lints; a development-host measurement, not a simulation or hardware claim). **The revision does not identify what was measured:** `HEAD` was `152a8b1` before and after, and every change in this run is an uncommitted working-tree edit | Examiner run after all units landed, `CARGO_TARGET_DIR` outside the repository, by an agent that implemented none of it. `devenv test` prints no `test result` lines, so its exit 0 is the only evidence from that path and the counts come from direct runs. `robot_eval::matrix::tests::the_rows_match_the_specification` ok with `grep -c '^| A-' SPECS.md` = 63; `robot_devtools::extension_points` drift check ok | 2026-11-29 |
+| `robot-model` `scene` and `robot-sim` multi-entity composition (SPECS.md §9.8.1; ADR 0029) | `SceneComposition`/`EntityDecl`/`RootPlacement` with four named refusals (default-on `multi-entity` feature); `CompositeModel::from_profiles` as a fold over the unchanged `from_profile`; `World::from_profiles`, `rest_state_at` with seven named placement refusals, three-class `PairClass`/`PairContact` parameters, per-class dropped-contact counts, `SensorSuite::new_for_entity`, and a per-contact `ContactIdentity` (entity/link/shape both sides, applied impulse in N s, normal, relative velocity) that nothing consumes. Replay carries an entity dimension: viewer frame format version 2 beside version 1, refusing each other by name (ADR 0031). `specs/13` "Done when" item 4 holds in its first form **for Newton only**, on a two-sphere fixture | `code_inspected` (unit tests; one host, one run per cell, no seed or binding varied; not a simulation-fidelity claim) | `cargo test -p robot-sim` 355+9+2 (322 lib tests before this run; the 327 figure quoted mid-run already included the five S-12 probe tests this run added), `-p robot-model` 153 (143 before; 143 with `--no-default-features`), `-p robot-viewer` 105+37 (80 lib before), `-p robot-usd` 37+9+9 (28 lib before). `TODO(ME-05)`, `TODO(ME-07)` and `TODO(ME-18)` stay; A-63 is open | 2026-11-29 |
 
 None of the rows above is a `validated_on_hardware` claim, and none involves
 a robot. No row in this table licenses a statement about any other host,
 embodiment, firmware or acceptance profile (SPECS.md §3).
+
+## Superseded measurements (2026-11-29)
+
+This ledger records what was replaced as well as what was added. No
+evidence state changed in this run and nothing was promoted: every figure
+below is a development-host measurement, one run each, no seeds and no
+recorded comparison budget, and stays at `code_inspected`. No acceptance row
+is closed; the "Acceptance rows" table still has no data rows, and A-63
+(added 2026-11-28, `0.10.3-draft`) increases the open count.
+
+**Appendix D M-29 was a defect in every single-entity run the crate had
+measured**, not only in multi-entity runs: the ground branch applied its
+row `depth/2` inside the shape, so the contact point sat at one shape's
+surface rather than the midpoint of the two witnesses. The fix moved
+numbers that were already published.
+
+| Figure | Before | After | Standing of the old figure |
+| --- | --- | --- | --- |
+| Entity-order permutation, Newton, 5 mm, one step | 8.546e-4 | 3.469e-17 | superseded; the depth-proportional term is gone, not reduced |
+| Same, 100 steps | 4.298e-3 | 1.110e-16 | superseded |
+| Entity-order permutation, PGS, 5 mm, one step | 8.547e-4 | 1.407e-6 | superseded; the surviving term is independent of depth and does not accumulate (1.407e-6 at one step, 2.990e-7 at 100) |
+| Stance pelvis minimum over 2 s at `dt` = 1e-4 | 0.788191 m | 0.788209 m | superseded, still PASS |
+| Stance lowest contact minimum | -0.004583 m | -0.004542 m | superseded |
+| Clamped-PD hold penetration | -0.009431 m | -0.008808 m | superseded |
+| Clamped-PD peak kinetic energy after 0.5 s | 0.311604 J | 0.258357 J | superseded |
+| Zero-torque collapse final pelvis height | 0.118771 m | 0.108325 m | superseded; a **change in character, not an improvement** (the robot folds onto limb hulls through unmodelled pelvis/torso geometry) |
+| Golden 40-step run row inventory | 37 rows, 5 active joint limits | 34 rows, 2 | superseded; "this only affects contact" is unsafe in this crate |
+| Golden 40-step run `normal_force` | 7.878e3 N | 3.201e3 N | superseded |
+
+**Superseded and not re-measured:** the identity record's cost figure
+(13.19 to 13.60 ms per 0.100 s at `dt` = 500 us, +3 %, about 2 us per
+record), because the row inventory moved beneath it; Appendix D section
+1.7.5's -0.0044 m cell, which is superseded **and had already disagreed**
+with that configuration at HEAD (-0.004566 m measured before the change),
+cause unexplained, with its 0.7854 m pelvis cell needing a re-measure through
+the CLI; and the `implicitfast` and RK4 cells of `specs/09`, which were not
+re-measured. A figure in this paragraph is not to be cited as current.
+
+**Negative and limiting results.**
+
+- The schema-v8 fidelity battery is bitwise identical in all 20 cells,
+  including its three contact rows. Two of those call `solver::contact_rows`
+  directly on a hand-written scenario and the third is geometry-only, so no
+  battery row reaches `World::build_rows`. The battery abstained: it neither
+  vindicated nor condemned the change. M-20 is sharper, not closed.
+- The reason penetration shrank (no spurious torque about the contacting
+  link's centre of mass) is a reading consistent with six numbers that all
+  moved as predicted. It is **not measured**, and no test isolates it.
+- Retention of an in-control skill across the out-of-distribution gate is
+  produced by statement order in `Selector::decide`. A test now pins it, and
+  all 47 pre-existing tests passed under a deliberate inversion, so the test
+  is a tripwire and not a guarantee (C-37 stays open).
+- ME-15's routing into A-61 is partly covered only: the episode record
+  discharges the recording half, not the interface half, which awaits
+  ME-14's row.
+
+The state of these figures is not a claim about any other host, fixture,
+model or bundle (SPECS.md §3).
 
 ## Demotion log
 
