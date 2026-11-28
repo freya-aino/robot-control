@@ -40,3 +40,4 @@ pub mod profile;
 pub mod sensor;
 pub mod urdf;
 pub mod usd;
+pub mod volume;

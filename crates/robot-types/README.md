@@ -23,7 +23,8 @@ and everything else in the workspace depends on it, directly or transitively.
 | `obs` | §9.2, §6 | `ObservationSpec` with the privileged-input audit, `ActionSpec`/`ActionSemantics`, the shared `Normalizer` |
 | `motion` | §7.2 | The canonical motion record, kept distinct by kind (`HumanSkeleton` / `RobotReference` / `BodyModelParameters`) |
 | `episode` | §7.3 | The robot episode record: raw vs. applied commands, torque provenance, supervisor interventions |
-| `transition` | §7.6 | The shared on-policy/off-policy transition schema, latent-vs-joint-space rejection, `Termination` |
+| `transition` | §7.6, §9.8.2 | The shared on-policy/off-policy transition schema, latent-vs-joint-space rejection, `Termination`; and the multi-entity identity of §9.8.2 — the producing agent, the entity it acted through, and each opposing side's origin with its snapshot identity, which `TransitionSchema::accepts` refuses when it is unnamed, self-opposing or repeated |
+| `agent` | §9.8.2 | `AgentBinding` and `BindingSet`: which agent drives which actuators of which entity, at which rate, in which action space. Several agents may share an entity when their actuator sets are disjoint; two agents writing one actuator with no declared resolution are refused at binding time rather than reconciled per step |
 | `bundle` | §7.4 | The policy bundle manifest and `check_activatable`, which is the "wrong artifact deployed" hazard control of §12.2 |
 
 ## Why no dependencies

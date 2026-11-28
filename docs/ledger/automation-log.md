@@ -1419,3 +1419,78 @@ Specs at 0.1.9-draft. Gate: 1085 tests, fmt and clippy clean.
   mid-phase BVH, the elliptic friction cone and constraint islands —
   each queued as its own gate-green unit; the specs mark all three "a
   cost rather than a wrong answer" at today's 33-shape scale.
+
+## Entry 2026-11-28 — multi-entity environments (SPECS.md §9.8)
+
+- **Tool:** Claude Code (Anthropic CLI agent), in the main checkout, with
+  shell, file-edit and build-tool access. Four sessions worked the repository
+  concurrently; this entry is one of them (`robot-control-b8`) and covers only
+  its own files. File ownership was negotiated session to session before
+  editing, which is why this entry and the one above touch disjoint paths.
+- **Model identity/version:** `claude-opus-5`, as reported by the harness.
+- **Prompt in the owner's words:** "we want to have two G1 29dof robots in an
+  environment training to fight each other" — first an assessment of whether
+  the datamodel carries what that needs, then the owner's four corrections
+  (USD can describe two robots; agent identity must allow several agents inside
+  one robot with the environment supplying only the starting root location;
+  multi-agent environments against the GPU backend; runtime signal shapes
+  derived from the collision primitives), then "write all additional
+  constraints into spec file with explicit todo markers", then the ADR and the
+  simulator-spec mirror, then implement whatever no other session held.
+- **Specification produced:** SPECS.md 0.10.0-draft adds Section 9.8 in six
+  subsections, 35 clauses, each tagged `TODO(ME-nn)`; three extension points in
+  §9.3; acceptance rows A-53 to A-62; open questions C-31 to C-34; and the
+  `TODO(ME-nn)` marker convention under "How to read this document". Decision
+  record `docs/decisions/0026-multi-entity-environments.md`. The simulator specs
+  go to 0.2.0-draft with a new step 13 and multi-entity notes on steps 01, 07,
+  08, 11 and 12, plus S-12 to S-14.
+- **Code produced:** `robot-types` — `EntityId` and `AgentId`, the new `agent`
+  module (`AgentBinding`, `BindingSet`, refusing a contested actuator at
+  binding time), `Transition`'s `agent`/`entity`/`opposing` fields with
+  `OpposingSide` and four new refusals in `TransitionSchema::accepts`,
+  `TransitionOrigin::is_identified`, and `BoutOutcome` with
+  `CompletionReason::BoutDecided`. `robot-model` — the new `volume` module
+  (interaction volumes over the §7.1 collision primitives, signal-only),
+  `usd::import_fixed_base_at` and `usd::articulation_roots`. `robot-usd` —
+  composition-arc syntax in the USDA text front end. `robot-eval` — rows A-53
+  to A-62 in `matrix::ROWS`. Asset:
+  `assets/scenes/examples/two_g1_bout.usda`.
+- **Measured, not asserted:** the two-entity scene composes two G1 entities
+  from the unmodified vendored layer by USD reference; both import to 30 links,
+  29 joints and 29 actuated degrees of freedom with identical masses, joint
+  origins, limits, actuators and hull vertices, the only difference being the
+  prim path each hull records as its source. The blue entity is yawed in the
+  scene and the red one is not, and their profiles still agree, which is the
+  evidence that a profile does not carry its placement (§9.8.1 item 3).
+- **A defect found by trying to use it:** `robot-usd`'s USDA *text* front end
+  had no composition-arc syntax at all. `references = @layer@</Prim>` was a
+  parse error, and `references = @layer@` parsed as a plain asset path which
+  the composition engine then ignored, so a prim referencing a robot composed
+  as an empty prim and nothing said why. The engine in `stage` already
+  supported the arcs — only the text reader could not express them, which is
+  why the binary `.usd` path's reference tests passed throughout. Fixed with
+  the list-edit keywords (`prepend`/`append`/`add`/`delete`/`reorder`) and an
+  arc outside a `references`/`payload` field now refused by name. Without this
+  the owner's premise — two robots described in one USD file — was not
+  expressible in a hand-authored scene.
+- **What is deliberately not implemented:** everything that needs an
+  entity-indexed world state, which is open question C-31 and a specification
+  decision rather than a coding task: one `World` still holds one
+  `RobotProfile`, cross-entity contact does not exist, volume evaluation
+  against the state does not exist, and the environment interface is still
+  single-agent. 48 of the 50 `TODO(ME-nn)` markers in SPECS.md are untouched by
+  this entry. No acceptance row is closed, and the Acceptance rows table of
+  `evidence-ledger.md` is deliberately still empty.
+- **Verification:** `cargo fmt --all -- --check` clean, `cargo clippy
+  --workspace --all-targets -- -D warnings` clean, `cargo test --workspace`
+  green with another session's concurrent work in the tree. Twenty-nine tests
+  are this entry's, each measured as a per-crate delta: fifteen in
+  `robot-types` (seven in the new `agent` module, six in `transition`, two in
+  `episode`; 162 lib tests before, 177 after), twelve in `robot-model` (seven
+  in the new `volume` module, five in `usd` — of which the two-entity scene
+  test is the load-bearing one; 131 before, 143 after) and two in `robot-usd`'s
+  USDA reader (26 before, 28 after). One regression from this session's own
+  earlier commit was found by another session and fixed here:
+  `robot-eval`'s `matrix::tests::the_rows_match_the_specification` went red on
+  `b913cae`, which added ten `A-` rows to SPECS.md without extending
+  `matrix::ROWS`.

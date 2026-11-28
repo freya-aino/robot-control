@@ -2,7 +2,19 @@
 
 [Index](README.md) · [Appendix A](appendix-a-citations.md) · [Appendix B](appendix-b-open-questions.md) · [Appendix D](appendix-d-mathematical-challenges.md)
 
-**Status**: **Specification only; nothing here exists.** `World::from_profile`
+**Status**: **Specification only for the simulator; the description layer has
+landed.** Implemented 2026-11-28, outside this crate: `robot_model::usd`
+imports by prim path (`import_fixed_base_at`) and discovers a stage's
+articulation roots (`articulation_roots`), `robot_model::volume` declares
+interaction volumes over the Section 7.1 collision primitives, and
+`assets/scenes/examples/two_g1_bout.usda` composes two G1 entities from the
+unmodified vendored layer by USD reference — both importing to the same 30
+links, 29 joints and 29 actuated degrees of freedom, differing only in the prim
+path each hull records. Making that possible also fixed `robot-usd`'s USDA text
+front end, which had no composition-arc syntax at all: a targeted reference was
+a parse error and a bare one parsed as an asset path that composition silently
+ignored. **Nothing in this crate has changed**: one `World` still holds one
+robot. `World::from_profile`
 takes exactly one `RobotProfile`, a profile declares one `root_link` and its
 validation rejects any link not reachable from it, and `import_fixed_base`
 imports the stage's `defaultPrim`, so a second kinematic tree cannot currently

@@ -219,6 +219,14 @@ impl PpoAgent {
                 episode_id: episode_id.clone(),
                 timestep: step_in_episode,
                 env_id,
+                // This learner is single-agent: one policy, one environment,
+                // one acting side. SPECS.md Section 9.8.3 item 1's
+                // multi-acting-agent interface is unimplemented
+                // (`TODO(ME-14)`), so the record states the one-agent case
+                // rather than leaving the identity to be inferred.
+                agent: Transition::SOLE_AGENT,
+                entity: Transition::SOLE_ENTITY,
+                opposing: Vec::new(),
                 robot_profile: robot_profile.to_owned(),
                 observation: observation.clone(),
                 action: sample.action.clone(),

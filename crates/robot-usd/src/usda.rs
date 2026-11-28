@@ -29,7 +29,7 @@
 use crate::error::{Result, UsdError};
 use crate::layer::{Layer, Spec, SpecKind};
 use crate::stage::{Prim, Property, PropertyKind, Stage, MAX_PRIM_DEPTH};
-use crate::value::{ListOp, Specifier, Value, Variability};
+use crate::value::{Arc, ListOp, Specifier, Value, Variability};
 use std::fmt::Write as _;
 
 // ---------------------------------------------------------------- writer
@@ -461,6 +461,13 @@ fn lex(text: &str) -> Result<Vec<Lexed>> {
 /// A parsed value before its declared type is applied.
 #[derive(Debug, Clone, PartialEq)]
 enum Node {
+    /// A composition arc as written in text: `@asset@`, `</Prim>`, or
+    /// `@asset@</Prim>`, with the `(offset = .., scale = ..)` suffix folded in.
+    Arc {
+        asset: String,
+        prim: String,
+        offset: (f64, f64),
+    },
     Num(String),
     Bool(bool),
     Str(String),
@@ -536,6 +543,69 @@ impl Parser {
     }
 
     /// A value: numbers, strings, tuples, arrays, dictionaries and samples.
+    /// Reads a metadata value, recognising the one syntax a plain value
+    /// reader cannot express: a composition arc, which is an asset path and a
+    /// target prim path written next to each other (`@layer.usd@</Robot>`),
+    /// optionally with a layer offset. Lists of arcs are read item by item
+    /// through the same path, so `references = [ @a@</X>, </Y> ]` works.
+    fn arc_aware_value(&mut self) -> Result<Node> {
+        if self.is_punct('[') {
+            self.pos += 1;
+            let mut items = Vec::new();
+            while !self.is_punct(']') {
+                items.push(self.arc_aware_value()?);
+                if self.is_punct(',') {
+                    self.pos += 1;
+                }
+            }
+            self.pos += 1;
+            return Ok(Node::Array(items));
+        }
+        let first = self.value()?;
+        let (asset, mut prim) = match &first {
+            Node::Asset(a) => (a.clone(), String::new()),
+            Node::Path(p) => (String::new(), p.clone()),
+            _ => return Ok(first),
+        };
+        if asset.is_empty() {
+            // A bare `</Prim>` is an arc only where the field says so; the
+            // caller decides, and `Node::Path` already carries it.
+            return Ok(first);
+        }
+        if let Some(Tok::Path(p)) = self.peek() {
+            prim = p.clone();
+            self.pos += 1;
+        }
+        let mut offset = (0.0, 1.0);
+        if self.is_punct('(') && prim.is_empty() {
+            // `@layer@ (offset = 2; scale = 0.5)` — a layer offset on an arc.
+            // Only read it where an arc is unambiguous, which is after an
+            // asset path.
+            if let Node::Dict(entries) = self.value()? {
+                for (_, k, v) in &entries {
+                    if let Node::Num(n) = v {
+                        let x: f64 = n.parse().unwrap_or(0.0);
+                        match k.as_str() {
+                            "offset" => offset.0 = x,
+                            "scale" => offset.1 = x,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if prim.is_empty() && offset == (0.0, 1.0) {
+            // Nothing beyond the asset path: keep it an asset path, so
+            // `subLayers` and every other asset-valued field are unchanged.
+            return Ok(first);
+        }
+        Ok(Node::Arc {
+            asset,
+            prim,
+            offset,
+        })
+    }
+
     fn value(&mut self) -> Result<Node> {
         match self.next()? {
             Tok::Num(n) => Ok(Node::Num(n)),
@@ -616,7 +686,7 @@ impl Parser {
                 (first.clone(), first)
             };
             self.expect('=')?;
-            let node = self.value()?;
+            let node = self.arc_aware_value()?;
             out.push((key, kw, node));
         }
         self.pos += 1;
@@ -692,7 +762,13 @@ impl Parser {
         let mut prim_specs = Vec::new();
         if self.is_punct('(') {
             for (k, kw, n) in self.metadata()? {
-                if k == "apiSchemas" {
+                if k == "references" || k == "payload" {
+                    // Composition arcs. The engine in `crate::stage` already
+                    // resolves them; before this they were parsed as plain
+                    // asset paths and then silently ignored, so a referenced
+                    // robot composed as an empty prim.
+                    fields.push((k.clone(), arc_list_op(&kw, &k, &n)?));
+                } else if k == "apiSchemas" {
                     let items = meta_value(&kw, &k, &n)?;
                     let op = ListOp {
                         is_explicit: true,
@@ -992,6 +1068,60 @@ fn node_to_typed(n: &Node, ty: &str) -> Result<Value> {
 }
 
 /// A metadata value: typed by its keyword, or untyped when the key is its own keyword.
+/// Builds the list op of a `references` or `payload` field from its syntax.
+///
+/// `kw` is the list-edit keyword as written (`prepend`, `append`, `add`,
+/// `delete`, `reorder`, or the field name itself for an explicit list), and
+/// matches the `SdfListOp` semantics `crate::stage` composes.
+fn arc_list_op(kw: &str, key: &str, n: &Node) -> Result<Value> {
+    let items = match n {
+        Node::Array(items) => items.clone(),
+        single => vec![single.clone()],
+    };
+    let mut arcs = Vec::new();
+    for item in &items {
+        let (asset, prim, offset) = match item {
+            Node::Arc {
+                asset,
+                prim,
+                offset,
+            } => (asset.clone(), prim.clone(), *offset),
+            Node::Asset(a) => (a.clone(), String::new(), (0.0, 1.0)),
+            Node::Path(p) => (String::new(), p.clone(), (0.0, 1.0)),
+            Node::None => continue,
+            other => {
+                return Err(UsdError::Unsupported(format!(
+                "{key} holds {other:?} in USDA text; an arc is @asset@, </Prim> or @asset@</Prim>"
+            )))
+            }
+        };
+        let arc = Arc {
+            asset_path: asset,
+            prim_path: prim,
+            layer_offset: offset,
+            custom_data: Vec::new(),
+        };
+        arcs.push(if key == "payload" {
+            Value::Payload(Box::new(arc))
+        } else {
+            Value::Reference(Box::new(arc))
+        });
+    }
+    let mut op = ListOp::default();
+    match kw {
+        "prepend" => op.prepended = arcs,
+        "append" => op.appended = arcs,
+        "add" => op.added = arcs,
+        "delete" => op.deleted = arcs,
+        "reorder" => op.ordered = arcs,
+        _ => {
+            op.is_explicit = true;
+            op.explicit = arcs;
+        }
+    }
+    Ok(Value::ListOp(Box::new(op)))
+}
+
 fn meta_value(kw: &str, key: &str, n: &Node) -> Result<Value> {
     if kw == key {
         node_to_value(n)
@@ -1003,6 +1133,14 @@ fn meta_value(kw: &str, key: &str, n: &Node) -> Result<Value> {
 /// Reads an untyped value from its syntax alone.
 fn node_to_value(n: &Node) -> Result<Value> {
     Ok(match n {
+        // An arc outside a `references`/`payload` field: refused by name
+        // rather than flattened to its asset path, which would drop the
+        // target prim silently.
+        Node::Arc { asset, prim, .. } => {
+            return Err(UsdError::Unsupported(format!(
+                "composition arc @{asset}@{prim} outside a references or payload field"
+            )))
+        }
         Node::Bool(b) => Value::Bool(*b),
         Node::Str(s) => Value::String(s.clone()),
         Node::Asset(a) => Value::AssetPath(a.clone()),
@@ -1244,5 +1382,101 @@ def Xform "Robot" (
             Err(UsdError::Parse { line, .. }) => assert!(line >= 4, "line {line}"),
             other => panic!("expected parse error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_reference_in_usda_text_parses_as_a_composition_arc() {
+        // Before this existed, `references = @layer@</Prim>` was a parse
+        // error and the bare `references = @layer@` form parsed as a plain
+        // asset path that composition then ignored, so a referencing prim
+        // composed empty and nothing said why.
+        let layer = parse_layer(
+            r#"#usda 1.0
+
+def Xform "scene"
+{
+    def "a" (
+        references = @other.usda@</Body>
+    )
+    {
+    }
+
+    def "b" (
+        prepend references = @other.usda@
+    )
+    {
+    }
+
+    def "c" (
+        references = </scene/a>
+    )
+    {
+    }
+}
+"#,
+            "root",
+        )
+        .unwrap();
+        let arc_of = |path: &str| -> (bool, Arc) {
+            let spec = layer
+                .specs
+                .iter()
+                .find(|s| s.path == path)
+                .unwrap_or_else(|| panic!("{path}"));
+            let (_, value) = spec
+                .fields
+                .iter()
+                .find(|(k, _)| k == "references")
+                .unwrap_or_else(|| panic!("{path} has no references"));
+            let Value::ListOp(op) = value else {
+                panic!("{path}: references is {value:?}, not a list op")
+            };
+            let (explicit, items) = if op.is_explicit {
+                (true, &op.explicit)
+            } else {
+                (false, &op.prepended)
+            };
+            let [Value::Reference(arc)] = items.as_slice() else {
+                panic!("{path}: {items:?}")
+            };
+            (explicit, (**arc).clone())
+        };
+
+        let (explicit, a) = arc_of("/scene/a");
+        assert!(explicit);
+        assert_eq!(a.asset_path, "other.usda");
+        assert_eq!(a.prim_path, "/Body");
+
+        // `prepend` is a list edit, not a type name, and the asset alone
+        // targets the referenced layer's own default prim.
+        let (explicit, b) = arc_of("/scene/b");
+        assert!(!explicit);
+        assert_eq!(b.asset_path, "other.usda");
+        assert_eq!(b.prim_path, "");
+
+        // An internal reference: no asset, a path inside this layer.
+        let (_, c) = arc_of("/scene/c");
+        assert_eq!(c.asset_path, "");
+        assert_eq!(c.prim_path, "/scene/a");
+    }
+
+    #[test]
+    fn an_arc_outside_a_reference_field_is_refused_by_name() {
+        let err = parse_layer(
+            r#"#usda 1.0
+
+def Xform "scene" (
+    kind = @other.usda@</Body>
+)
+{
+}
+"#,
+            "root",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, UsdError::Unsupported(m) if m.contains("composition arc")),
+            "{err}"
+        );
     }
 }

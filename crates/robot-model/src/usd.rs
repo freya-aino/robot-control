@@ -529,21 +529,89 @@ pub fn import_fixed_base_with_warnings(
     ),
     UsdImportError,
 > {
+    import_at_with_warnings(root_layer, None)
+}
+
+/// Imports the robot at `prim_path` of `root_layer`, rather than the stage's
+/// `defaultPrim`.
+///
+/// This is what a scene holding several entities needs: SPECS.md Section 9.8.1
+/// item 2 requires the importer to be "addressable by prim path, not only by
+/// the stage's `defaultPrim`", because two entities instanced from one source
+/// layer are two prims of one stage and `defaultPrim` can name only one of
+/// them (`TODO(ME-02)`). Use [`articulation_roots`] to discover what a stage
+/// contains before naming a path.
+///
+/// `prim_path` may be given with or without its leading slash.
+///
+/// # Errors
+///
+/// As [`import_fixed_base`], plus [`UsdImportError::Missing`] naming
+/// `prim_path` when the stage has no such prim.
+pub fn import_fixed_base_at(
+    root_layer: &Path,
+    prim_path: &str,
+) -> Result<(RobotProfile, ImportReport), UsdImportError> {
+    let (profile, report, _warnings) = import_at_with_warnings(root_layer, Some(prim_path))?;
+    Ok((profile, report))
+}
+
+/// As [`import_fixed_base_at`], and also returns the non-fatal findings of the
+/// composed stage.
+///
+/// # Errors
+///
+/// As [`import_fixed_base_at`].
+pub fn import_fixed_base_at_with_warnings(
+    root_layer: &Path,
+    prim_path: &str,
+) -> Result<
+    (
+        RobotProfile,
+        ImportReport,
+        Vec<robot_usd::diagnostics::Warning>,
+    ),
+    UsdImportError,
+> {
+    import_at_with_warnings(root_layer, Some(prim_path))
+}
+
+/// The one import path. `None` means the stage's `defaultPrim`, which is the
+/// single-entity case every existing caller takes.
+fn import_at_with_warnings(
+    root_layer: &Path,
+    prim_path: Option<&str>,
+) -> Result<
+    (
+        RobotProfile,
+        ImportReport,
+        Vec<robot_usd::diagnostics::Warning>,
+    ),
+    UsdImportError,
+> {
     let stage = Stage::compose(root_layer)?;
     let warnings = robot_usd::diagnostics::shader_warnings(&stage);
-    let default = stage
-        .metadata
-        .get("defaultPrim")
-        .and_then(Value::as_str)
-        .ok_or(UsdImportError::Missing {
-            path: "/".to_owned(),
-            what: "defaultPrim",
-        })?
-        .to_owned();
-    let robot_path = format!("/{default}");
+    let (robot_path, what) = match prim_path {
+        Some(path) => (
+            format!("/{}", path.trim_start_matches('/')),
+            "the named prim",
+        ),
+        None => {
+            let default = stage
+                .metadata
+                .get("defaultPrim")
+                .and_then(Value::as_str)
+                .ok_or(UsdImportError::Missing {
+                    path: "/".to_owned(),
+                    what: "defaultPrim",
+                })?
+                .to_owned();
+            (format!("/{default}"), "the default prim")
+        }
+    };
     let robot = stage.prim(&robot_path).ok_or(UsdImportError::Missing {
         path: robot_path.clone(),
-        what: "the default prim",
+        what,
     })?;
 
     let mut report = ImportReport::default();
@@ -757,6 +825,83 @@ pub fn import_fixed_base_with_warnings(
     };
     profile.validate()?;
     Ok((profile, report, warnings))
+}
+
+/// One articulation root a stage declares: a prim that carries a robot.
+///
+/// SPECS.md Section 9.8.1 item 2 requires the importer to "report the
+/// articulation roots it found when asked to discover them", so that a scene
+/// with several entities can be read without guessing prim paths. Every field
+/// is what the stage says, not an inference: `declares_api` records whether
+/// the prim carries `PhysicsArticulationRootAPI`, and the counts are the
+/// children this importer would read as links and joints.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ArticulationRoot {
+    /// The prim path, for example `/G1`.
+    pub path: String,
+    /// Whether the prim declares `PhysicsArticulationRootAPI`.
+    pub declares_api: bool,
+    /// Children carrying `physics:mass`, which this importer reads as links.
+    pub links: usize,
+    /// Children of the prim's `joints` scope, if it has one.
+    pub joints: usize,
+    /// Whether the stage's `defaultPrim` names this prim.
+    pub is_default_prim: bool,
+}
+
+/// Reports every articulation root of `root_layer`, in composed order.
+///
+/// A prim is reported when it carries at least one child with `physics:mass`
+/// — the thing this importer reads as a link — and either declares
+/// `PhysicsArticulationRootAPI` or has a `joints` scope. That rule is
+/// deliberately the importer's own: it reports what
+/// [`import_fixed_base_at`] could actually read, so a discovered path can be
+/// handed straight to it. A prim with mass-bearing children and no joints at
+/// all is not reported, because it is a static assembly rather than an
+/// articulation.
+///
+/// Robots are recognised by their physics, never by a tag, which is the rule
+/// Section 9.1 already states for colliders.
+///
+/// # Errors
+///
+/// [`UsdImportError`] if the stage cannot be composed. Discovery itself does
+/// not fail: a stage with no articulation returns an empty list, which is a
+/// fact about the stage and not an error.
+pub fn articulation_roots(root_layer: &Path) -> Result<Vec<ArticulationRoot>, UsdImportError> {
+    let stage = Stage::compose(root_layer)?;
+    let default_path = stage
+        .metadata
+        .get("defaultPrim")
+        .and_then(Value::as_str)
+        .map(|d| format!("/{d}"));
+    let mut found = Vec::new();
+    stage.for_each_prim(|prim| {
+        let links = prim
+            .children
+            .iter()
+            .filter(|c| c.property("physics:mass").is_some())
+            .count();
+        if links == 0 {
+            return;
+        }
+        let joints = prim.child("joints").map_or(0, |s| s.children.len());
+        let declares_api = prim
+            .api_schemas
+            .iter()
+            .any(|s| s == "PhysicsArticulationRootAPI");
+        if !declares_api && joints == 0 {
+            return;
+        }
+        found.push(ArticulationRoot {
+            path: prim.path.clone(),
+            declares_api,
+            links,
+            joints,
+            is_default_prim: default_path.as_deref() == Some(prim.path.as_str()),
+        });
+    });
+    Ok(found)
 }
 
 /// A visual mesh of a link, with its geometry, for drawing only.
@@ -1418,5 +1563,112 @@ mod g1 {
     fn a_missing_layer_is_an_error_not_an_empty_robot() {
         let err = import_fixed_base(Path::new("/nonexistent/g1.usd")).unwrap_err();
         assert!(matches!(err, UsdImportError::Usd(_)));
+    }
+
+    fn two_g1_scene() -> &'static Path {
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/scenes/examples/two_g1_bout.usda"
+        ))
+    }
+
+    #[test]
+    fn the_g1_layer_reports_one_articulation_root_and_it_is_the_default_prim() {
+        let roots = articulation_roots(layer()).unwrap();
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        let r = &roots[0];
+        assert_eq!(r.path, "/g1_29dof_rev_1_0");
+        assert!(r.is_default_prim);
+        // The same counts the import reports, from the same stage.
+        assert_eq!((r.links, r.joints), (30, 29));
+    }
+
+    #[test]
+    fn importing_the_default_prim_by_path_is_the_same_import() {
+        let (by_default, _) = import_fixed_base(layer()).unwrap();
+        let (by_path, _) = import_fixed_base_at(layer(), "/g1_29dof_rev_1_0").unwrap();
+        assert_eq!(by_default, by_path);
+        // The leading slash is optional.
+        let (bare, _) = import_fixed_base_at(layer(), "g1_29dof_rev_1_0").unwrap();
+        assert_eq!(by_default, bare);
+    }
+
+    #[test]
+    fn an_unknown_prim_path_is_refused_by_name() {
+        let err = import_fixed_base_at(layer(), "/not_a_robot").unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                UsdImportError::Missing { path, what }
+                    if path == "/not_a_robot" && *what == "the named prim"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_scene_sublayering_the_robot_discovers_it_and_not_the_ground() {
+        let scene = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/scenes/g1_ground.usda"
+        ));
+        let roots = articulation_roots(scene).unwrap();
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert_eq!(roots[0].path, "/g1_29dof_rev_1_0");
+        // `/ground` carries no mass-bearing child, so it is not an
+        // articulation; robots are recognised by their physics, not by tags.
+    }
+
+    #[test]
+    fn a_two_entity_scene_discovers_both_and_imports_each_by_path() {
+        // SPECS.md Section 9.8.1 items 1 and 2: two entities referencing the
+        // unmodified vendored layer, each at its own prim path, must import to
+        // profiles identical up to identity and placement.
+        let roots = articulation_roots(two_g1_scene()).unwrap();
+        let paths: Vec<&str> = roots.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec!["/scene/red", "/scene/blue"], "{roots:?}");
+        assert!(roots.iter().all(|r| (r.links, r.joints) == (30, 29)));
+        assert!(roots.iter().all(|r| !r.is_default_prim));
+
+        let (red, red_report) = import_fixed_base_at(two_g1_scene(), "/scene/red").unwrap();
+        let (blue, blue_report) = import_fixed_base_at(two_g1_scene(), "/scene/blue").unwrap();
+        assert_eq!(red_report, blue_report);
+        assert_eq!((red.links.len(), red.joints.len(), red.dof()), (30, 29, 29));
+
+        // Identical bodies. The *only* difference between the two profiles is
+        // identity: a hull's `source` is its mesh prim's path, so red's hulls
+        // name `/scene/red/...` and blue's `/scene/blue/...`. Everything with
+        // physical meaning — masses, inertias, joint origins, axes, limits,
+        // actuators and every hull vertex — is equal, which is what Section
+        // 9.8.1 item 2 requires of two entities from one source layer.
+        let strip = |p: &RobotProfile, prefix: &str| {
+            let mut p = p.clone();
+            for link in &mut p.links {
+                for shape in &mut link.collision {
+                    if let CollisionGeometry::ConvexHull { source, .. } = &mut shape.geometry {
+                        *source = source.trim_start_matches(prefix).to_owned();
+                    }
+                }
+            }
+            p
+        };
+        assert_ne!(red, blue, "the hull sources carry each entity's own path");
+        assert_eq!(strip(&red, "/scene/red"), strip(&blue, "/scene/blue"));
+
+        // And the same body as the robot imported from its own layer: the
+        // reference composes the body, and the scene supplies only a
+        // placement, which the profile does not carry at all (step 13 section
+        // 13.1 item 3 applies a placement at state construction, not at
+        // import). Note blue is yawed in the scene and red is not, and their
+        // profiles still agree — a profile that depended on its placement
+        // would fail here.
+        let (alone, alone_report) = import_fixed_base(layer()).unwrap();
+        assert_eq!(alone_report, red_report);
+        assert_eq!(alone.joints, red.joints);
+        assert_eq!(alone.actuators, red.actuators);
+        assert_eq!(
+            strip(&alone, "/g1_29dof_rev_1_0").links,
+            strip(&red, "/scene/red").links
+        );
     }
 }
