@@ -16,6 +16,7 @@ use core::fmt;
 use crate::descriptor::SkillId;
 use crate::index::{ExactIndex, IndexError};
 use robot_types::tier::{CrossingRejection, Generation};
+use robot_types::time::{Duration, Timestamp};
 
 /// Why the router refused a routing operation.
 ///
@@ -44,6 +45,11 @@ pub enum RoutingRejection {
         /// The skill asked for.
         candidate: SkillId,
     },
+    /// The working set carries no publication time, so its decision age
+    /// cannot be measured. Refused rather than reported as zero: Section
+    /// 10.6 item 5 calls a decision whose age is unknown "a stale decision
+    /// with better latency, which is not an improvement".
+    NoPublicationTime,
 }
 
 impl RoutingRejection {
@@ -58,6 +64,7 @@ impl RoutingRejection {
             Self::NoWorkingSet => RejectionKind::NoWorkingSet,
             Self::EmptyIndex => RejectionKind::EmptyIndex,
             Self::NotResident { .. } => RejectionKind::NotResident,
+            Self::NoPublicationTime => RejectionKind::NoPublicationTime,
         }
     }
 }
@@ -71,6 +78,9 @@ impl fmt::Display for RoutingRejection {
             Self::NotResident { candidate } => {
                 write!(f, "skill {candidate:?} is not resident in the working set")
             }
+            Self::NoPublicationTime => f.write_str(
+                "the working set records no publication time, so its age is unmeasurable",
+            ),
         }
     }
 }
@@ -94,10 +104,12 @@ pub enum RejectionKind {
     EmptyIndex = 3,
     /// The candidate is not resident.
     NotResident = 4,
+    /// The working set's age is unmeasurable.
+    NoPublicationTime = 5,
 }
 
 /// How many counter slots [`RejectionKind`] has.
-pub const ROUTER_REJECTION_KINDS: usize = 5;
+pub const ROUTER_REJECTION_KINDS: usize = 6;
 
 /// A snapshot of the router's counters, cheap to copy into a report.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -173,6 +185,7 @@ pub struct WorkingSet {
     generation: Generation,
     index: ExactIndex,
     resident_skills: Vec<SkillId>,
+    published_at: Option<Timestamp>,
 }
 
 impl WorkingSet {
@@ -185,7 +198,30 @@ impl WorkingSet {
             generation,
             index,
             resident_skills,
+            published_at: None,
         }
+    }
+
+    /// Records when R1 produced this working set, which is what makes a
+    /// decision age measurable at R2.
+    ///
+    /// SPECS.md Section 10.6 item 2: R2 cost "MUST be measured as part of
+    /// the policy-path compute duration and reported in the tails of
+    /// Section 5, **separately from decision age**". Without a production
+    /// time there is no decision age to report, only a compute duration,
+    /// and item 5 refuses a cache that has the latter without the former.
+    /// Optional because a caller that never reports ages (every current
+    /// test) should not be forced to invent a clock.
+    #[must_use]
+    pub fn published_at(mut self, at: Timestamp) -> Self {
+        self.published_at = Some(at);
+        self
+    }
+
+    /// When R1 produced this working set, if it said.
+    #[must_use]
+    pub const fn produced_at(&self) -> Option<Timestamp> {
+        self.published_at
     }
 
     /// The generation this working set was published at.
@@ -210,6 +246,10 @@ pub struct Router {
     current_skill: Option<SkillId>,
     applied_generation: Generation,
     counters: Counters,
+    // The age of the working set at the moment it was installed, when the
+    // caller supplied a clock. Kept separately from the working set itself
+    // because it is a property of the crossing, not of the handle.
+    age_at_install: Option<Duration>,
 }
 
 impl Default for Router {
@@ -227,6 +267,7 @@ impl Router {
             current_skill: None,
             applied_generation: Generation::FIRST,
             counters: Counters::default(),
+            age_at_install: None,
         }
     }
 
@@ -280,6 +321,76 @@ impl Router {
         self.working_set = Some(working_set);
         Counters::bump(&self.counters.installs_accepted);
         Ok(())
+    }
+
+    /// Installs a working set and records its decision age, refusing one
+    /// that is already older than `limit`.
+    ///
+    /// This is the R1-to-R2 crossing of SPECS.md Section 5.1 item 4 with
+    /// the age measured rather than assumed: `now` is the control process's
+    /// clock, the working set carries R1's own
+    /// [`WorkingSet::published_at`], and the difference is the decision age
+    /// Section 10.6 item 2 requires to be reported separately from compute
+    /// duration. The age is returned as well as recorded, so a caller can
+    /// put it straight into a report.
+    ///
+    /// # Errors
+    ///
+    /// [`CrossingRejection::Expired`] when the working set is older than
+    /// `limit`, [`CrossingRejection::ClockMismatch`] when `now` and the
+    /// publication time are on different clocks,
+    /// [`CrossingRejection::StaleGeneration`] as [`Self::try_install`], and
+    /// [`RoutingRejection::NoPublicationTime`] when the working set never
+    /// recorded one -- an unmeasurable age is refused rather than reported
+    /// as zero.
+    pub fn try_install_at(
+        &mut self,
+        working_set: WorkingSet,
+        now: Timestamp,
+        limit: Duration,
+    ) -> Result<Duration, RoutingRejection> {
+        let Some(produced_at) = working_set.produced_at() else {
+            let reason = RoutingRejection::NoPublicationTime;
+            Counters::bump(&self.counters.installs_rejected);
+            self.counters.reject(reason);
+            return Err(reason);
+        };
+        let age = match now.since(produced_at) {
+            Ok((age, _)) => age,
+            Err(_) => {
+                let reason = RoutingRejection::Crossing(CrossingRejection::ClockMismatch);
+                Counters::bump(&self.counters.installs_rejected);
+                self.counters.reject(reason);
+                return Err(reason);
+            }
+        };
+        if age > limit {
+            let reason = RoutingRejection::Crossing(CrossingRejection::Expired { age, limit });
+            Counters::bump(&self.counters.installs_rejected);
+            self.counters.reject(reason);
+            return Err(reason);
+        }
+        self.try_install(working_set)?;
+        self.age_at_install = Some(age);
+        Ok(age)
+    }
+
+    /// The age the installed working set had when it was installed.
+    #[must_use]
+    pub const fn age_at_install(&self) -> Option<Duration> {
+        self.age_at_install
+    }
+
+    /// The decision age of the working set this router is routing within,
+    /// as of `now` -- the number Section 10.6 item 2 wants reported
+    /// alongside, and separately from, the R2 compute duration.
+    ///
+    /// `None` when nothing is installed or R1 recorded no publication time;
+    /// an unmeasurable age is absent rather than zero.
+    #[must_use]
+    pub fn decision_age(&self, now: Timestamp) -> Option<Duration> {
+        let produced_at = self.working_set.as_ref()?.produced_at()?;
+        now.since(produced_at).ok().map(|(age, _)| age)
     }
 
     /// The currently active skill, if any.
@@ -373,6 +484,106 @@ mod tests {
         let index =
             ExactIndex::build(1, vec![(SkillId(1), vec![0.0]), (SkillId(2), vec![10.0])]).unwrap();
         WorkingSet::new(generation, index, vec![SkillId(1), SkillId(2)])
+    }
+
+    fn at(ns: i64) -> Timestamp {
+        Timestamp::sampling(ns, robot_types::time::ClockId::Simulation)
+    }
+
+    #[test]
+    fn install_records_the_decision_age_and_r2_can_read_it_later() {
+        let mut router = Router::new();
+        assert_eq!(router.age_at_install(), None);
+        assert_eq!(router.decision_age(at(0)), None, "nothing installed");
+
+        let ws = working_set(Generation(2)).published_at(at(0));
+        let age = router
+            .try_install_at(ws, at(40_000_000), Duration::from_millis(100))
+            .unwrap();
+        assert_eq!(age, Duration::from_millis(40));
+        assert_eq!(router.age_at_install(), Some(Duration::from_millis(40)));
+
+        // The R2 reading is the age *now*, which keeps growing while the
+        // same working set stays installed -- the number Section 10.6
+        // item 2 wants reported separately from compute duration.
+        assert_eq!(
+            router.decision_age(at(90_000_000)),
+            Some(Duration::from_millis(90))
+        );
+        assert_eq!(
+            router.decision_age(at(500_000_000)),
+            Some(Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn a_working_set_older_than_the_limit_is_refused_as_expired() {
+        let mut router = Router::new();
+        let ws = working_set(Generation(2)).published_at(at(0));
+        assert_eq!(
+            router.try_install_at(ws, at(250_000_000), Duration::from_millis(100)),
+            Err(RoutingRejection::Crossing(CrossingRejection::Expired {
+                age: Duration::from_millis(250),
+                limit: Duration::from_millis(100),
+            }))
+        );
+        assert_eq!(router.counts().installs_rejected, 1);
+        assert_eq!(
+            router.counts().rejections[RejectionKind::OtherCrossing as usize],
+            1
+        );
+        assert_eq!(router.age_at_install(), None, "nothing was installed");
+        let mut out = [(SkillId(0), 0.0); 1];
+        assert_eq!(
+            router.query_into(&[0.0], &mut out).unwrap(),
+            0,
+            "and R2 has no working set to route within"
+        );
+    }
+
+    #[test]
+    fn an_unmeasurable_age_is_refused_rather_than_reported_as_zero() {
+        let mut router = Router::new();
+        // No publication time: the age is unknown, not zero.
+        assert_eq!(
+            router.try_install_at(
+                working_set(Generation(2)),
+                at(0),
+                Duration::from_millis(100)
+            ),
+            Err(RoutingRejection::NoPublicationTime)
+        );
+        assert_eq!(
+            router.counts().rejections[RejectionKind::NoPublicationTime as usize],
+            1
+        );
+        assert_eq!(
+            router.last_rejection(),
+            Some(RoutingRejection::NoPublicationTime)
+        );
+
+        // A publication time on a different clock is also refused, by name.
+        let foreign = working_set(Generation(2)).published_at(Timestamp::sampling(
+            0,
+            robot_types::time::ClockId::Source(3),
+        ));
+        assert_eq!(
+            router.try_install_at(foreign, at(10_000_000), Duration::from_millis(100)),
+            Err(RoutingRejection::Crossing(CrossingRejection::ClockMismatch))
+        );
+        assert_eq!(router.counts().installs_rejected, 2);
+        assert!(router.working_set.is_none());
+    }
+
+    #[test]
+    fn the_timestampless_install_still_works_and_reports_no_age() {
+        // `install`/`try_install` are unchanged for callers that do not
+        // report ages; they simply have no decision age to offer.
+        let mut router = Router::new();
+        assert!(router.install(working_set(Generation(3))));
+        assert_eq!(router.age_at_install(), None);
+        assert_eq!(router.decision_age(at(1_000_000)), None);
+        assert_eq!(router.counts().installs_accepted, 1);
     }
 
     #[test]

@@ -12,9 +12,9 @@ checksum-verified blob).
 | `descriptor` | `SkillDescriptor`: the typed, authoritative record of §10.2 |
 | `manifest` | The `skill-manifest/1` TOML format (ADR 0016): a skill library's typed descriptors on disk, round-tripping exactly; unknown keys, duplicates and invalid fields refused by name. `load_from_blob` reads one from a content-addressed `BlobStore` blob, checksum-verified by the store, with the failing layer named (`Store`, `NotText`, `Manifest`) |
 | `index` | `ExactIndex`: brute-force nearest-neighbor search, with a zero-allocation `nearest_into` for the R2 path |
-| `tiers` | `WorkingSet` (R1, generation-tagged, immutable) and `Router` (R2, resident, stale-generation-rejecting). `try_install`/`try_switch_to` name the refusal (`RoutingRejection`), and every install, query and switch is tallied by outcome and by reason in `RouterCounts` |
+| `tiers` | `WorkingSet` (R1, generation-tagged, immutable) and `Router` (R2, resident, stale-generation-rejecting). `try_install`/`try_switch_to` name the refusal (`RoutingRejection`), and every install, query and switch is tallied by outcome and by reason in `RouterCounts`. `try_install_at` records the R1-to-R2 decision age and refuses a working set already past its freshness limit; `decision_age` is the R2 reading |
 | `selection` | `Selector`, the R2 decision. Recovery or the protective response comes first when falling, preempting dwell. Then nearest resident candidates, an out-of-distribution distance, a confidence margin, and `GuardTable` feasibility over `FeasibilityState` (stance, joint speed, support, actuator health, opponent distance), where an unknown guard fails closed. Then transition contracts, minimum dwell and hysteresis. A switch carries a `RecurrentAction::Reset` contract. Accepted proposals expire. Rejections are counted by reason and switches by skill in fixed arrays |
-| `cache` | `ExpertCache`: activation checks (schema, checksum, normalizer, memory budget) in §10.3's order, admission and eviction. `Stager` validates off the control thread with non-blocking `poll` |
+| `cache` | `ExpertCache`: activation checks (schema, checksum, normalizer, memory budget) in §10.3's order, admission and eviction, and an optional explicit expiry — `with_expiry` makes every admission carry a timestamp, `expire` evicts the stale, `age_of` reports a resident expert's age. `Stager` validates off the control thread with non-blocking `poll` |
 | `catalog` | §10.1's optional Markdown catalog: TF-IDF lexical search with no model call. `compose` can only reorder numerical candidates, never add one. `disagreements` flags prose that contradicts the typed contact assumption |
 
 ## Why exact search, and why it's zero-allocation on R2
@@ -60,6 +60,38 @@ needs no mutable borrow, saturating rather than wrapping so a long run
 cannot make a taken path look untaken. `install` and `switch_to` are
 retained in `bool` form for existing callers and delegate to the checked
 forms, so neither skips the counters.
+
+**Decision age is measured, and an unmeasurable one is refused.** §10.6
+item 2 requires R2's compute duration to be reported "separately from
+decision age", and item 5 permits a cache "only with an explicit expiry and
+a recorded decision age", because "a cache without an expiry is a stale
+decision with better latency, which is not an improvement". Nothing here
+could measure an age at all, so: `WorkingSet::published_at` records when R1
+produced the set, `Router::try_install_at` performs the crossing and
+returns *and* records the age, refusing one already older than the caller's
+limit as `CrossingRejection::Expired`, and `Router::decision_age(now)` is
+the R2 reading, which keeps growing while the same working set stays
+installed. A working set with no publication time, or one whose clock
+disagrees with the control process's, is refused by name
+(`RoutingRejection::NoPublicationTime`, `CrossingRejection::ClockMismatch`)
+rather than reported as age zero — a zero that means "unknown" is the
+stale-decision hazard wearing a number.
+
+The same applies to `ExpertCache`, which is §10.3's artifact staging cache
+rather than a retrieval cache, but carries the identical hazard: a resident
+expert that has aged out is a stale decision with better latency.
+`with_expiry` declares one; a cache that declares an expiry then *refuses*
+the timestampless `admit` with `StageError::ExpiryRequired`, because an
+entry nobody can age is an entry nobody can expire. An entry whose clock
+disagrees with `now` counts as stale, since an age that cannot be computed
+is not evidence of freshness.
+
+**No retrieval-result cache exists, and none was invented.** Item 5 is
+permissive: it governs "caching a previous retrieval result", and neither
+R1 nor R2 caches one — every R2 query runs against the resident index. The
+clause is therefore satisfied by not caching, not by machinery. If a
+retrieval cache is ever added it must carry both an expiry and a recorded
+age, and the pieces above are what it would use.
 
 **Unknown guards fail closed.** A descriptor naming an initiation guard no
 code implements is not feasible. Prose or a name is not a check.
