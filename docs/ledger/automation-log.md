@@ -1419,3 +1419,55 @@ Specs at 0.1.9-draft. Gate: 1085 tests, fmt and clippy clean.
   mid-phase BVH, the elliptic friction cone and constraint islands —
   each queued as its own gate-green unit; the specs mark all three "a
   cost rather than a wrong answer" at today's 33-shape scale.
+
+## Entry 2026-11-28 (spec-checklist closure, the runtime and safety block)
+
+- **Tool / model:** Claude Code with Anthropic `claude-opus-5`, session
+  `robot-control-f2`, working in the harness-imposed worktree
+  `.claude/worktrees/f2-main` off `df80519`. Three other sessions worked
+  the same tree concurrently (`robot-control-b6`, `-b8`, `-f9`); file
+  scopes were agreed between them by message before editing.
+- **Why this pass exists:** the owner asked how far the implementation is
+  against `SPECS.md`. The answer is `docs/spec-checklists/`, whose last
+  real audit was 2026-10-30 and which is now four weeks and eleven
+  acceptance rows behind the code. Twenty open items were selected from
+  it and split two ways; this entry covers the ten taken by this session
+  and written up in `docs/spec-closure-plan-2026-11-28.md`.
+- **The finding that shaped the pass:** the machinery existed and nothing
+  drove it. `EnvelopeMonitor::measure` had no caller outside unit tests,
+  so four §12.2 checks could not fire on the real tick path; the
+  control-loop fixture attested its interlocks once at construction;
+  `incident.rs` was complete and unreferenced; `command_expiration` and
+  `allowed_modes` were profile fields nothing read;
+  `Interlock::ReducedEnvelope` could be attested with nothing loaded; and
+  `HazardRegister::ready_for` had no callers. Recorded in ADR 0028.
+- **Artifacts produced:** ADR 0027 (CI executes the devenv gate, and the
+  gate compiles the optional features), ADR 0028 (the loop drives the
+  safety machinery; attestation is per tick),
+  `.github/workflows/gate.yml`, `crates/robot-supervisor/src/activation.rs`,
+  `crates/robot-control/src/qualification.rs`,
+  `crates/robot-devtools/src/fault_record.rs`,
+  `docs/benchmarks/{README.md,runtime-timing-2026-11-28.toml}`, four
+  evidence-ledger rows, and edits across `robot-control`,
+  `robot-supervisor`, `robot-types` (`Interlock::ALL`/`COUNT`) and
+  `devenv.nix`.
+- **Deliberately not done:** no hazard register for the G1 was authored.
+  §12.2 requires each residual risk to be accepted by a named person, and
+  writing a plausible-looking signature would fabricate a safety sign-off.
+  `HazardRegister::initial` gives the unanalysed structure and
+  `activation::gate` refuses it until a human analyses it. The timing run
+  is unloaded and on no designated hardware, so A-15 stays open; the
+  `robot runtime qualify` CLI surface belongs to `robot-cli` and was left
+  to the session holding that file.
+- **Items M1 and L9** of `code-review-2026-11-28.md` were handed to this
+  session by `robot-control-f9` because they live in `devenv.nix`; both
+  are implemented here, with the two feature-on lints run clean before
+  being added to the gate.
+- **Verification:** the full gate green at this entry — `cargo fmt --all
+  -- --check` clean, `cargo clippy --workspace --all-targets -- -D
+  warnings` clean, both feature-on lints clean, exclusion gate ok (108
+  default-closure entries, 712 lockfile packages, 25 manifests, 2 service
+  and 4 data-source records), `cargo test --workspace` 1487 passed, 0
+  failed, 0 ignored. The three crates this pass touched went from 46 to
+  64 (`robot-control`), 30 to 43 (`robot-supervisor`) and 29 to 39
+  (`robot-devtools`) tests.
