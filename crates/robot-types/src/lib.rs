@@ -28,6 +28,7 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+pub mod agent;
 pub mod bundle;
 pub mod episode;
 pub mod evidence;
@@ -66,7 +67,9 @@ pub mod versions {
 pub mod prelude {
     pub use crate::evidence::{Claim, EvidenceState};
     pub use crate::frames::{FrameId, Point, Quat, Transform, Vec3};
-    pub use crate::ids::{ActuatorId, ContactSiteId, EnvId, JointId, LinkId, Name, SensorId};
+    pub use crate::ids::{
+        ActuatorId, AgentId, ContactSiteId, EntityId, EnvId, JointId, LinkId, Name, SensorId,
+    };
     pub use crate::math::Matrix;
     pub use crate::mode::{ControlSource, ModeContext, OperatingMode};
     pub use crate::rng::{Rng, SeedStream};

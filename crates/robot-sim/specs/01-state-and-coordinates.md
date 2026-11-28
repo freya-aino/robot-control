@@ -58,3 +58,17 @@ fall). `Ball` remains unimplemented and deferred. This status note does not rela
 3. A `Free` joint's velocity representation MUST follow the reference's own documented asymmetry — global-frame linear velocity, body-local-frame angular velocity — rather than inventing a different convention, since that asymmetry is described in the reference's own documentation as "correct use of the topology of quaternions," not an arbitrary choice [the reference simulator §1].
 4. Kinematic loops remain disallowed in the joint tree; a closed loop MUST be modeled as an equality constraint (Section 7), never as an extra tree edge — this matches both the reference's own design [the reference simulator §1] and this project's existing tree-only `RobotProfile::validate`.
 5. C-04 (canonical frames/gravity/quaternion ordering, `docs/decisions/0002`) remains open. Nothing in this section resolves it; `Free`/`Ball` joints carry their own local quaternion exactly as `Quat` already requires, independent of any project-wide frame convention.
+
+## Multi-entity note
+
+[Step 13](13-multi-entity-worlds.md) generalizes this step's state to more than
+one entity: one `q`/`qd` pair partitioned into contiguous per-entity spans with a
+stable recorded entity order, the placement of each entity's root entering as
+that root body's initial `q`. Nothing above changes. The `Free` convention of
+item 3 applies per entity at a different offset, and a second entity licenses no
+second convention — the `articulated`/`composite` layout split described above
+stays a single-entity boundary that `World::from_articulated_velocity` crosses
+deliberately. Where the second kinematic tree is *described* — a multi-root
+profile or a composition type above `RobotProfile`, which today rejects any link
+not reachable from its single `root_link` — is [Appendix B](appendix-b-open-questions.md)
+S-12. Platform requirement: `SPECS.md` Section 9.8.1, `TODO(ME-05)`.

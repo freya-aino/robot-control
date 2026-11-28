@@ -8,7 +8,11 @@
 //! optimizer, RNG and normalizer state"). [`gae`] computes advantages
 //! honoring the termination/truncation distinction. [`rollout`] is the
 //! bounded on-policy buffer of Section 7.6. [`gaussian_policy`] and [`ppo`]
-//! tie all of the above into a trainable agent.
+//! tie all of the above into a trainable agent. [`replay`] and [`sampler`]
+//! are Section 7.6 item 2's separated interfaces: a store offers
+//! generation-checked references, a sampler draws from any store uniformly or
+//! by priority through a sum-tree, and a stale reference is refused rather
+//! than read.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -20,4 +24,9 @@ pub mod gae;
 pub mod gaussian_policy;
 pub mod optimizer;
 pub mod ppo;
+pub mod replay;
 pub mod rollout;
+pub mod sampler;
+
+#[cfg(test)]
+mod test_support;

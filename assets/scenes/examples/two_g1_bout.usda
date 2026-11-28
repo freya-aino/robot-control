@@ -1,0 +1,48 @@
+#usda 1.0
+(
+    defaultPrim = "scene"
+    metersPerUnit = 1
+    upAxis = "Z"
+    doc = "Two Unitree G1 entities facing each other on a ground plane, each a reference to the unmodified vendored layer: the multi-entity scene composition of SPECS.md Section 9.8.1. The simulator cannot run this scene yet (one World holds one robot; see crates/robot-sim/specs/13-multi-entity-worlds.md and open question C-31). It exists so that import by prim path and articulation-root discovery are exercised against a real two-entity stage rather than a hand-built fixture."
+)
+
+def Xform "scene"
+{
+    def Plane "ground" (
+        apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        uniform token axis = "Z"
+        double width = 20
+        double length = 20
+        double3 xformOp:translate = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        float physics:dynamicFriction = 0.8
+        double sim:contactStiffness = 20000
+        double sim:contactDamping = 200
+        uniform token[] sim:tags = ["environment", "collider"]
+    }
+
+    # Entity "red": the vendored G1, placed. The reference carries the whole
+    # robot subtree; nothing of the vendored layer is edited, which is the rule
+    # Section 9.8.1 item 1 inherits from Section 9.1.
+    def "red" (
+        references = @../../robots/unitree_g1_usd/g1_29dof_rev_1_0.usd@</g1_29dof_rev_1_0>
+    )
+    {
+        double3 xformOp:translate = (-0.75, 0, 0.793)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    # Entity "blue": the same layer, the other placement, yawed to face red.
+    # The only difference between the two entities is identity and placement,
+    # which is what Section 9.8.1 item 2 requires of a symmetric bout.
+    def "blue" (
+        references = @../../robots/unitree_g1_usd/g1_29dof_rev_1_0.usd@</g1_29dof_rev_1_0>
+    )
+    {
+        double3 xformOp:translate = (0.75, 0, 0.793)
+        quatd xformOp:orient = (0, 0, 0, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
+    }
+}

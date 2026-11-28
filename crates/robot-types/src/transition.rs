@@ -18,7 +18,20 @@
 //! * SPECS.md Section 9.2 — termination and time-limit truncation are distinct,
 //!   hence [`Termination`], whose `bootstraps` method is what a return
 //!   calculation consults.
+//!
+//! A fourth, added with SPECS.md Section 9.8: a transition says *which agent*
+//! produced it, *which entity* that agent acted through, and what the other
+//! sides of the step were, hence [`Transition::agent`], [`Transition::entity`]
+//! and [`OpposingSide`]. Section 9.8.2 item 1 is blunt about why — "a store
+//! that cannot say which agent produced a transition cannot compute per-side
+//! advantages" — and item 6 adds that a self-play run which does not record
+//! the opposing side's origin and generation cannot state what it beat. A
+//! single-agent transition carries one agent, one entity and no opposing side;
+//! [`Transition::SOLE_AGENT`] and [`Transition::SOLE_ENTITY`] are the names
+//! single-agent code uses for them, so that a one-agent record is explicit
+//! about being one rather than defaulting to a bare zero.
 
+use crate::ids::{AgentId, EntityId};
 use crate::rng::SeedStream;
 use crate::schema::SchemaVersion;
 use crate::tier::Generation;
@@ -135,6 +148,36 @@ impl TransitionOrigin {
             Self::ExternalCorpus { embodiment, .. } => Some(embodiment),
             Self::RobotDeployment { robot_profile, .. } => Some(robot_profile),
             _ => None,
+        }
+    }
+
+    /// Whether this origin carries an identity a report can name it by.
+    ///
+    /// SPECS.md Section 9.8.2 item 6 needs this of an opposing side: a
+    /// historical snapshot without a snapshot ID, or a scripted opponent
+    /// without a controller ID, is an opponent nobody can name afterwards.
+    /// The current policy needs no ID (it is the run itself), and a corpus or
+    /// deployment origin is identified by its own required fields.
+    #[must_use]
+    pub fn is_identified(&self) -> bool {
+        match self {
+            Self::CurrentPolicy { .. } => true,
+            Self::HistoricalPolicy { snapshot_id, .. } => !snapshot_id.trim().is_empty(),
+            Self::ScriptedPolicy { controller_id } => !controller_id.trim().is_empty(),
+            Self::ExternalCorpus {
+                corpus,
+                source_episode,
+                embodiment,
+                ..
+            } => {
+                !corpus.trim().is_empty()
+                    && !source_episode.trim().is_empty()
+                    && !embodiment.trim().is_empty()
+            }
+            Self::RobotDeployment {
+                episode_id,
+                robot_profile,
+            } => !episode_id.trim().is_empty() && !robot_profile.trim().is_empty(),
         }
     }
 
@@ -399,6 +442,26 @@ impl TransitionSchema {
                 });
             }
         }
+        for (i, o) in t.opposing.iter().enumerate() {
+            if o.agent == t.agent || o.entity == t.entity {
+                return Err(TransitionError::SelfOpposition {
+                    agent: t.agent,
+                    entity: t.entity,
+                });
+            }
+            if t.opposing[..i].iter().any(|e| e.agent == o.agent) {
+                return Err(TransitionError::DuplicateOpposingAgent { agent: o.agent });
+            }
+            if t.opposing[..i].iter().any(|e| e.entity == o.entity) {
+                return Err(TransitionError::DuplicateOpposingEntity { entity: o.entity });
+            }
+            if !o.origin.is_identified() {
+                return Err(TransitionError::UnidentifiedOpposingOrigin {
+                    agent: o.agent,
+                    kind: o.origin.kind(),
+                });
+            }
+        }
         if let Some(index) = t
             .observation
             .iter()
@@ -412,6 +475,28 @@ impl TransitionSchema {
     }
 }
 
+/// Another side of the step this transition was collected in.
+///
+/// SPECS.md Section 9.8.2 item 6: a multi-entity transition records the
+/// opposing side's origin "with its snapshot identity and generation", so the
+/// held-out accounting of Section 9.4.2 item 6 can be audited after the fact
+/// rather than trusted. A bout against the latest snapshot and a bout against
+/// a scripted opponent are different experiments, and only the record tells
+/// them apart once the run is over.
+///
+/// "Opposing" here is structural, not adversarial: it is an agent acting
+/// through a different entity in the same step. Whether that agent is an
+/// opponent is the rule set's business (Section 9.8.5), not this record's.
+#[derive(Clone, PartialEq, Debug)]
+pub struct OpposingSide {
+    /// The other agent.
+    pub agent: AgentId,
+    /// The entity it acted through, which is not this transition's entity.
+    pub entity: EntityId,
+    /// What produced its actions, at which generation.
+    pub origin: TransitionOrigin,
+}
+
 /// One stored transition.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Transition {
@@ -423,6 +508,16 @@ pub struct Transition {
     pub timestep: u32,
     /// Environment that produced it.
     pub env_id: crate::ids::EnvId,
+    /// The agent that produced the action.
+    ///
+    /// SPECS.md Section 9.8.2 item 1. Distinct from `env_id`, from `entity`
+    /// and from `robot_profile`: two agents in one environment, on one
+    /// profile, must still be separable in a store.
+    pub agent: AgentId,
+    /// The entity the agent acted through.
+    pub entity: EntityId,
+    /// The other sides of the step, empty for a single-agent transition.
+    pub opposing: Vec<OpposingSide>,
     /// Robot profile identity and version.
     pub robot_profile: String,
     /// Observation before the action.
@@ -448,6 +543,43 @@ pub struct Transition {
     /// Log-probability of the action under the behaviour policy, where the
     /// algorithm needs it. Absent for corpus data, which has no such policy.
     pub behavior_log_prob: Option<f64>,
+}
+
+impl Transition {
+    /// The agent of a single-agent run.
+    ///
+    /// Single-agent code names this instead of writing `AgentId::new(0)`, so
+    /// that the one-agent case is a stated case and not an accident of index
+    /// zero. SPECS.md Section 9.8.2 item 2 keeps one agent per entity the
+    /// simple case; this is what "simple" costs.
+    pub const SOLE_AGENT: AgentId = AgentId::new(0);
+    /// The entity of a single-entity run.
+    pub const SOLE_ENTITY: EntityId = EntityId::new(0);
+
+    /// Whether this transition came from a step with more than one acting
+    /// side, which is what makes it a multi-entity record under SPECS.md
+    /// Section 9.8.
+    #[must_use]
+    pub fn is_multi_entity(&self) -> bool {
+        !self.opposing.is_empty()
+    }
+
+    /// The opposing side acting through `entity`, if it is one of them.
+    #[must_use]
+    pub fn opposing_on(&self, entity: EntityId) -> Option<&OpposingSide> {
+        self.opposing.iter().find(|o| o.entity == entity)
+    }
+
+    /// Whether every opposing side's origin is identified well enough to be
+    /// named in a report: a historical snapshot has a snapshot ID, a scripted
+    /// opponent has a controller ID.
+    ///
+    /// SPECS.md Section 9.8.2 item 6. An unnamed snapshot is the failure this
+    /// catches: "a self-play run cannot state what it beat".
+    #[must_use]
+    pub fn opposing_sides_are_identified(&self) -> bool {
+        self.opposing.iter().all(|o| o.origin.is_identified())
+    }
 }
 
 /// Why a transition was rejected by a store.
@@ -514,6 +646,39 @@ pub enum TransitionError {
         /// Generation present in storage.
         found: Generation,
     },
+    /// A transition named itself as its own opposing side.
+    ///
+    /// SPECS.md Section 9.8.2: an agent acts through one entity, and an
+    /// opposing side acts through a different one. A record that opposes
+    /// itself has lost track of which side it is.
+    SelfOpposition {
+        /// The agent and entity that appeared on both sides.
+        agent: AgentId,
+        /// The entity.
+        entity: EntityId,
+    },
+    /// One agent appeared twice among the opposing sides.
+    DuplicateOpposingAgent {
+        /// The repeated agent.
+        agent: AgentId,
+    },
+    /// Two opposing sides claimed the same entity.
+    DuplicateOpposingEntity {
+        /// The repeated entity.
+        entity: EntityId,
+    },
+    /// An opposing side's origin carries no identity to name it by.
+    ///
+    /// SPECS.md Section 9.8.2 item 6: a historical snapshot MUST carry its
+    /// snapshot identity and a scripted opponent its controller identity,
+    /// because an opposing side nobody can name cannot be audited against the
+    /// held-out pool of Section 9.4.2 item 6.
+    UnidentifiedOpposingOrigin {
+        /// The agent whose origin is unnamed.
+        agent: AgentId,
+        /// The origin's canonical kind.
+        kind: &'static str,
+    },
     /// An on-policy store filled before the learner consumed it.
     ///
     /// SPECS.md Section 7.6 item 1: on-policy storage "MUST report capacity
@@ -566,6 +731,19 @@ impl fmt::Display for TransitionError {
             Self::CapacityExhausted { capacity } => {
                 write!(f, "on-policy storage exhausted at capacity {capacity}")
             }
+            Self::SelfOpposition { agent, entity } => {
+                write!(f, "{agent} on {entity} is listed as its own opposing side")
+            }
+            Self::DuplicateOpposingAgent { agent } => {
+                write!(f, "{agent} appears twice among the opposing sides")
+            }
+            Self::DuplicateOpposingEntity { entity } => {
+                write!(f, "two opposing sides act through {entity}")
+            }
+            Self::UnidentifiedOpposingOrigin { agent, kind } => write!(
+                f,
+                "{agent}'s opposing origin is a {kind} with no identity to name it by"
+            ),
         }
     }
 }
@@ -650,6 +828,9 @@ mod tests {
             episode_id: "ep-1".to_owned(),
             timestep: 0,
             env_id: EnvId::new(0),
+            agent: Transition::SOLE_AGENT,
+            entity: Transition::SOLE_ENTITY,
+            opposing: Vec::new(),
             robot_profile: "fixture-arm/1.0".to_owned(),
             observation: vec![0.0, 1.0, 2.0],
             action: vec![0.1, -0.1],
@@ -863,5 +1044,169 @@ mod tests {
             Some(4)
         );
         assert_eq!(RetentionPolicy::AppendOnlyCorpus.capacity(), None);
+    }
+
+    fn opposing(agent: u32, entity: u32, origin: TransitionOrigin) -> OpposingSide {
+        OpposingSide {
+            agent: AgentId::new(agent),
+            entity: EntityId::new(entity),
+            origin,
+        }
+    }
+
+    #[test]
+    fn a_single_agent_transition_names_its_one_agent_and_has_no_opposing_side() {
+        let t = transition();
+        assert_eq!(t.agent, Transition::SOLE_AGENT);
+        assert_eq!(t.entity, Transition::SOLE_ENTITY);
+        assert!(!t.is_multi_entity());
+        assert!(t.opposing_sides_are_identified());
+        assert!(schema().accepts(&t).is_ok());
+    }
+
+    #[test]
+    fn a_two_sided_transition_is_admitted_and_names_the_other_side() {
+        let mut t = transition();
+        t.agent = AgentId::new(7);
+        t.entity = EntityId::new(1);
+        t.opposing = vec![opposing(
+            3,
+            0,
+            TransitionOrigin::HistoricalPolicy {
+                snapshot_id: "gen-12".to_owned(),
+                generation: Generation(12),
+            },
+        )];
+        assert!(schema().accepts(&t).is_ok());
+        assert!(t.is_multi_entity());
+        let other = t.opposing_on(EntityId::new(0)).expect("the other side");
+        assert_eq!(other.agent, AgentId::new(3));
+        assert!(!other.origin.is_on_policy());
+        assert!(other.origin.is_behavior_target());
+        assert!(t.opposing_on(EntityId::new(5)).is_none());
+    }
+
+    #[test]
+    fn a_transition_that_opposes_itself_is_refused() {
+        let mut t = transition();
+        // Same agent on the other side.
+        t.opposing = vec![opposing(
+            Transition::SOLE_AGENT.index(),
+            1,
+            TransitionOrigin::CurrentPolicy {
+                generation: Generation(4),
+            },
+        )];
+        assert_eq!(
+            schema().accepts(&t),
+            Err(TransitionError::SelfOpposition {
+                agent: Transition::SOLE_AGENT,
+                entity: Transition::SOLE_ENTITY,
+            })
+        );
+        // Same entity on the other side: two agents on one body are a shared
+        // binding, not opposition (`agent::BindingSet` owns that case).
+        t.opposing = vec![opposing(
+            9,
+            Transition::SOLE_ENTITY.index(),
+            TransitionOrigin::CurrentPolicy {
+                generation: Generation(4),
+            },
+        )];
+        assert!(matches!(
+            schema().accepts(&t),
+            Err(TransitionError::SelfOpposition { .. })
+        ));
+    }
+
+    #[test]
+    fn a_repeated_opposing_agent_or_entity_is_refused() {
+        let gen = || TransitionOrigin::CurrentPolicy {
+            generation: Generation(4),
+        };
+        let mut t = transition();
+        t.agent = AgentId::new(5);
+        t.entity = EntityId::new(5);
+        t.opposing = vec![opposing(1, 1, gen()), opposing(1, 2, gen())];
+        assert_eq!(
+            schema().accepts(&t),
+            Err(TransitionError::DuplicateOpposingAgent {
+                agent: AgentId::new(1)
+            })
+        );
+        t.opposing = vec![opposing(1, 1, gen()), opposing(2, 1, gen())];
+        assert_eq!(
+            schema().accepts(&t),
+            Err(TransitionError::DuplicateOpposingEntity {
+                entity: EntityId::new(1)
+            })
+        );
+    }
+
+    #[test]
+    fn an_unnamed_opposing_snapshot_is_refused_so_a_run_can_state_what_it_beat() {
+        let mut t = transition();
+        t.agent = AgentId::new(5);
+        t.entity = EntityId::new(5);
+        t.opposing = vec![opposing(
+            1,
+            1,
+            TransitionOrigin::HistoricalPolicy {
+                snapshot_id: "   ".to_owned(),
+                generation: Generation(3),
+            },
+        )];
+        assert_eq!(
+            schema().accepts(&t),
+            Err(TransitionError::UnidentifiedOpposingOrigin {
+                agent: AgentId::new(1),
+                kind: "historical-policy",
+            })
+        );
+        assert!(!t.opposing_sides_are_identified());
+        // A scripted opponent needs its controller ID for the same reason.
+        t.opposing = vec![opposing(
+            1,
+            1,
+            TransitionOrigin::ScriptedPolicy {
+                controller_id: String::new(),
+            },
+        )];
+        assert!(matches!(
+            schema().accepts(&t),
+            Err(TransitionError::UnidentifiedOpposingOrigin {
+                kind: "scripted-policy",
+                ..
+            })
+        ));
+        // Named, and it is admitted.
+        t.opposing = vec![opposing(
+            1,
+            1,
+            TransitionOrigin::ScriptedPolicy {
+                controller_id: "circler/1".to_owned(),
+            },
+        )];
+        assert!(schema().accepts(&t).is_ok());
+    }
+
+    #[test]
+    fn the_current_policy_needs_no_snapshot_id_but_a_corpus_needs_its_fields() {
+        assert!(TransitionOrigin::CurrentPolicy {
+            generation: Generation(0)
+        }
+        .is_identified());
+        assert!(!TransitionOrigin::ExternalCorpus {
+            corpus: "cmu/1".to_owned(),
+            source_episode: String::new(),
+            embodiment: "g1".to_owned(),
+            retrieval_generation: Generation(1),
+        }
+        .is_identified());
+        assert!(!TransitionOrigin::RobotDeployment {
+            episode_id: "ep".to_owned(),
+            robot_profile: " ".to_owned(),
+        }
+        .is_identified());
     }
 }

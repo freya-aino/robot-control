@@ -6,8 +6,9 @@ Status: proposed architecture for `robot-sim`'s physics layer. Not ratified; no 
 
 | Field | Value |
 | --- | --- |
-| Document version | 0.1.12-draft |
-| Last revised | 2026-11-01 |
+| Document version | 0.2.0-draft |
+| Last revised | 2026-11-28 |
+| Change in 0.2.0-draft | **Step 13 added: multi-entity worlds** ([13](13-multi-entity-worlds.md)), specializing the new `SPECS.md` Section 9.8 for the physics layer and specifying nothing else — it is specification only, and the decision record is `docs/decisions/0026-multi-entity-environments.md`. An entity-indexed state (one `q`/`qd` pair partitioned into contiguous per-entity spans, root placement entering as the root body's initial `q`), cross-entity collision as a third pair class with its own declared contact parameters, contact records naming both sides plus the applied impulse, multi-instance USD import by prim path with hulls shared between instances, and interaction volumes: `CollisionGeometry` plus `RigidPose`, signal-only, bitwise-inert by test. Steps [01](01-state-and-coordinates.md), [07](07-collision-pipeline.md), [08](08-model-compilation-and-sensors.md), [11](11-gpu-batched-backend.md) and [12](12-cpu-gpu-agreement.md) each gain a multi-entity note recording what it requires of them; no requirement in them changes. Opens [Appendix B](appendix-b-open-questions.md) S-12 (where the second kinematic tree is described, and whether `composite` really needs no change), S-13 (multi-entity batching, extending S-01) and S-14 (the pair-class model, and whether islands become necessary). Two G1 entities make every number in Appendix D M-22 worse, not better, so no multi-entity throughput claim may rest on the present GPU path |
 | Change in 0.1.12-draft | **Full `implicit` implemented** ([03](03-integrators.md) item 4's SHOULD): the analytic RNE velocity derivative (`derivative::rne_vel`, the example's dense variant of `mjd_rne_vel`, 11 section 2.4) folded into the solve against the unsymmetric `M + h(diag(kd) + ∂bias/∂qvel)` by dense partial-pivot LU (`qLU` in dense form). Held to central finite differences of the bias on the full floating G1 (worst relative error < 1e-6), zero at rest, and the documented free-body physics: Euler amplifies the anisotropic spin, `implicit` mildly damps it. `--integrator implicit` joins the knob. Remaining from the implicit family: only `mjd_freeMhat`'s standalone-free-body special case under `implicitfast` |
 | Change in 0.1.11-draft | **Named fidelity tiers; B/S-03 resolved by measurement** ([09](09-fidelity-tiers.md)): a 2 s G1 stance sweep over every integrator at `dt` 1e-4 to 1e-3 grounds `options::Tier` — `rollout` (`implicitfast` at 1 ms, the only integrator that passes the stance battery there, 4.1 s wall against the reference's 24.0 s), `reference` (identical to `SimOptions::default()` by construction) and `acceptance` (RK4 at 100 µs, 132.5 s). Semi-implicit Euler fails settled energy at 1 ms and RK4 goes singular at 0.58 s, so the tier names encode a measured stability boundary, not a preference. `--tier` seeds `robot sim multibody`, explicit knobs override. Also: `robot-tasks` gains `HumanoidEnv` (the world under its declared drives at a control rate, task-observed, as `Environment`) and `robot-learn` proves the humanoid training path end to end at smoke scale — plumbing, explicitly not a training result |
 | Change in 0.1.10-draft | **Hull surface topology, and the two contact gaps it closes** ([07](07-collision-pipeline.md)): `robot_model::hull::hull_faces` exposes the triangles the quickhull construction always built, and `collision::HullTopology` (plain index arrays, built once per hull at `World` construction) carries the vertex adjacency graph, coplanar-merged face polygons, vertex-polygon map and the 27-entry extreme-vertex seed grid. On it run `mjc_hillclimbSupport` (ten vertices and above; held to the exhaustive scan's support value over 500 random directions) and `mjc_PlaneConvex`'s up-to-four-point incident-polygon manifold through `hull4`, so a hull flat on the plane rests on a spanning manifold instead of one point and can resist tipping. Also **`contact_slots` is enforced** on the CPU path ([09](09-fidelity-tiers.md)): the budget is applied where contacts are born in `World::build_rows`, and `StepReport::dropped_contacts` counts every discarded point, so the drop is bounded *and* visible. Timed honestly: the stance wall clock is unchanged (5.3 s for 2 s at 0.5 ms before and after), because the stance's narrow phase was never hull-hull GJK; the walk pays where hull pairs genuinely collide |
@@ -42,7 +43,7 @@ Each step file links back to this index in its first line. Cross-references to o
 
 ## Current priorities
 
-Two Appendix D entries (M-22, M-28) and two further gaps are open. In the order the dependencies run:
+Two Appendix D entries (M-22, M-28), two further gaps and one unscheduled prerequisite are open. In the order the dependencies run:
 
 1. **Narrow-phase support cost** ([07](07-collision-pipeline.md)). M-27 is
    resolved and every one of the G1's 33 colliders is now simulated, but the
@@ -70,6 +71,13 @@ Two Appendix D entries (M-22, M-28) and two further gaps are open. In the order 
    remains is a sparse Hessian, the sparse tree factorization of example `12`
    section 7.2, and the `f32`/`MAX_DOF` questions against the G1's 35 degrees of
    freedom at `cond(M) ~ 1e5`.
+5. **A two-entity state** ([13](13-multi-entity-worlds.md), B/S-12). Unscheduled,
+   and listed here because it is the prerequisite for everything else in
+   `SPECS.md` Section 9.8 and because it is cheap to answer: build a two-entity
+   model by hand, step it through `composite`, and find out whether the per-tree
+   `rootid` already carries it before deciding where multi-entity description
+   lives. Nothing downstream of it — cross-entity contact, volumes, batching —
+   can be measured until a two-entity state exists.
 
 One methodological point earned the hard way and recorded in
 [Appendix D](appendix-d-mathematical-challenges.md) sections 1.7.4 and 1.7.6,
@@ -98,6 +106,7 @@ converge, not by reading it.
 | [10-cpu-reference-backend.md](10-cpu-reference-backend.md) | CPU reference backend and backend-agnostic interface | **One simulation path, two backends behind one interface**: `cpu-world` (corrected path) and `cpu-multibody` (legacy). Both names reported, because their observation layouts differ for a `Free` joint. `ArticulatedBody` retained deliberately as the independent oracle | 02, 03 |
 | [11-gpu-batched-backend.md](11-gpu-batched-backend.md) | GPU-batched execution architecture | Partial: CubeCL f32 kernel subset (ADR 0012). **The CPU prerequisite has landed** — the primal Newton solver the batched path needs now exists, for two independent reasons (Gauss-Seidel neither vectorises nor converges). Still needed: a sparse Hessian and the sparse tree factorization of example `12` §7.2. D/M-22 open: `MAX_DOF = 6` against 35, f32 against `cond(M) ~ 1e5` | 10 |
 | [12-cpu-gpu-agreement.md](12-cpu-gpu-agreement.md) | Validation, evidence and cross-backend agreement | Partial: feature-gated CubeCL f32 agreement subset (ADR 0012). **The CPU reference is no longer unoracled for contact** (D/M-20 closed) and the two CPU solvers cross-check to 1e-8, so a GPU backend now has something to agree with. D/M-22 sets the f32 tolerance; D/M-27 is resolved, so a contact agreement test now has geometry to use, but none is written because the GPU has no contact solver | 10, 11 |
+| [13-multi-entity-worlds.md](13-multi-entity-worlds.md) | Multi-entity worlds, cross-entity contact, interaction volumes | **Specification only; nothing exists.** `World` takes one profile and a profile declares one `root_link`, so a second kinematic tree cannot be described, compiled or stepped today. Specializes `SPECS.md` §9.8 (ADR 0026) for the physics layer: entity-indexed state, the cross-entity pair class, both-sided contact records with the applied impulse, multi-instance import by prim path, and inert interaction volumes over the §7.1 primitives. B/S-12, S-13, S-14 open | 01, 02, 07, 08, 10 |
 
 Dependencies are derived from the cross-references in the old spec; they are a starting point to be confirmed at each step's review.
 
@@ -106,7 +115,7 @@ Appendices:
 | File | Content |
 | --- | --- |
 | [appendix-a-citations.md](appendix-a-citations.md) | Appendix A — Citation ledger |
-| [appendix-b-open-questions.md](appendix-b-open-questions.md) | Appendix B — Open questions (S-01 to S-06, S-10 and S-11 open; S-07 to S-09 resolved) |
+| [appendix-b-open-questions.md](appendix-b-open-questions.md) | Appendix B — Open questions (S-01, S-02, S-04 to S-06, S-11 and the new S-12 to S-14 open; S-03, S-07 to S-10 resolved) |
 | [appendix-c-existing-code.md](appendix-c-existing-code.md) | Appendix C — Relationship to existing `robot-sim` code |
 | [appendix-d-mathematical-challenges.md](appendix-d-mathematical-challenges.md) | Appendix D — Mathematical and algorithmic challenges to the current implementation (M-01 to M-28; 26 closed, M-22 and M-28 open) |
 
@@ -140,6 +149,8 @@ Every top-level section and appendix of the old spec appears in exactly one prim
 Appendix D (`appendix-d-mathematical-challenges.md`) has no old-spec section either; it is the record of the 2026-10-31 implementation audit against the step files and against `docs/example-system-specs/`.
 
 Step 04 (`04-fidelity-loop.md`) has no old-spec section; it is new content owned by Step 2 of the plan.
+
+Step 13 (`13-multi-entity-worlds.md`) likewise has no old-spec section: it specializes `SPECS.md` Section 9.8, which was added in that document's 0.10.0-draft, long after the old single-file spec was split.
 
 ## Cross-references
 

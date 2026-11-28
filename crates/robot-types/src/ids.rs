@@ -92,6 +92,28 @@ typed_id!(
     EnvId,
     "env#"
 );
+typed_id!(
+    /// One actuated entity of a simulated scene: an instance of a robot
+    /// profile with a root placement, and nothing else.
+    ///
+    /// SPECS.md Section 9.8.1 item 3. Not interchangeable with [`EnvId`]: one
+    /// environment holds several entities, and the entity index addresses a
+    /// span of that environment's state, per Section 9.8.1 item 5
+    /// (`TODO(ME-05)`).
+    EntityId,
+    "entity#"
+);
+typed_id!(
+    /// One acting agent: the thing that produces actions and owns transitions.
+    ///
+    /// SPECS.md Section 9.8.2 item 1 requires an identity "distinct from the
+    /// environment ID, the entity index and the robot profile identity",
+    /// because a store that cannot say which agent produced a transition
+    /// cannot compute per-side advantages. Several agents MAY be bound to one
+    /// entity (Section 9.8.2 item 3); see [`crate::agent`].
+    AgentId,
+    "agent#"
+);
 
 /// A short, stable, human-meaningful name.
 ///
@@ -258,6 +280,11 @@ mod tests {
         assert_eq!(JointId::new(3).to_string(), "joint#3");
         assert_eq!(ActuatorId::new(3).to_string(), "actuator#3");
         assert_eq!(EnvId::new(0).as_usize(), 0);
+        // The multi-entity identities of SPECS.md Section 9.8.2, which are
+        // not interchangeable with each other or with the environment.
+        assert_eq!(EntityId::new(1).to_string(), "entity#1");
+        assert_eq!(AgentId::new(2).to_string(), "agent#2");
+        assert_eq!(format!("{:?}", AgentId::new(7)), "agent#7");
     }
 
     #[test]

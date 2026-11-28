@@ -15,7 +15,10 @@
 //! practice.
 
 use core::fmt;
-use robot_types::transition::{Transition, TransitionError, TransitionSchema};
+use robot_types::tier::Generation;
+use robot_types::transition::{RetentionPolicy, Transition, TransitionError, TransitionSchema};
+
+use crate::replay::{SlotRef, TransitionStore};
 
 /// Why a transition could not be stored.
 #[derive(Clone, PartialEq, Debug)]
@@ -50,6 +53,11 @@ pub struct RolloutBuffer {
     schema: TransitionSchema,
     capacity: usize,
     transitions: Vec<Transition>,
+    // Bumped by `clear`, so a `SlotRef` taken before a collection phase ends
+    // is refused afterwards instead of reading the next phase's data. An
+    // on-policy buffer never overwrites a live slot (`push` refuses at
+    // capacity), so this is the only way one of its references goes stale.
+    generation: Generation,
 }
 
 impl RolloutBuffer {
@@ -60,6 +68,7 @@ impl RolloutBuffer {
             schema,
             capacity,
             transitions: Vec::with_capacity(capacity),
+            generation: Generation(1),
         }
     }
 
@@ -105,6 +114,55 @@ impl RolloutBuffer {
     /// capacity — the next collection phase allocates nothing new.
     pub fn clear(&mut self) {
         self.transitions.clear();
+        self.generation = Generation(self.generation.0 + 1);
+    }
+}
+
+/// The on-policy buffer reads through the same interface as the replay ring
+/// (SPECS.md Section 7.6 item 2: "Storage and sampling MUST be separate
+/// interfaces"), so a sampler draws from either without knowing which.
+///
+/// What a sampler is *not* used for here: PPO's own update consumes
+/// [`RolloutBuffer::as_slice`] in collection order, because generalized
+/// advantage estimation is a sequential derived view over a trajectory
+/// (item 3) and not a sampling strategy — drawing its transitions out of
+/// order would compute the wrong advantages. See this crate's README.
+impl TransitionStore for RolloutBuffer {
+    fn len(&self) -> usize {
+        self.transitions.len()
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn slot(&self, index: usize) -> Option<SlotRef> {
+        (index < self.transitions.len()).then_some(SlotRef {
+            index,
+            generation: self.generation,
+        })
+    }
+
+    fn get(&self, slot: SlotRef) -> Result<&Transition, TransitionError> {
+        if slot.generation != self.generation {
+            return Err(TransitionError::StaleGeneration {
+                expected: slot.generation,
+                found: self.generation,
+            });
+        }
+        self.transitions
+            .get(slot.index)
+            .ok_or(TransitionError::WidthMismatch {
+                field: "slot index",
+                expected: self.transitions.len(),
+                found: slot.index,
+            })
+    }
+
+    fn retention_policy(&self) -> RetentionPolicy {
+        RetentionPolicy::OnPolicyBatch {
+            capacity: self.capacity,
+        }
     }
 }
 
@@ -134,6 +192,9 @@ mod tests {
             episode_id: "ep-0".to_owned(),
             timestep: 0,
             env_id: EnvId::new(0),
+            agent: Transition::SOLE_AGENT,
+            entity: Transition::SOLE_ENTITY,
+            opposing: Vec::new(),
             robot_profile: "pendulum-fixture/1.0".to_owned(),
             observation: vec![0.0, 0.0],
             action: vec![0.1],
@@ -174,6 +235,60 @@ mod tests {
             Err(RolloutError::SchemaRejected(_))
         ));
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn a_reference_held_across_a_clear_is_refused() {
+        // The on-policy buffer never overwrites a live slot, so a collection
+        // phase boundary is the only way one of its references goes stale —
+        // and a learner holding a batch across it must be told, not served
+        // the next phase's transitions.
+        let mut buf = RolloutBuffer::new(schema(), 4);
+        buf.push(transition()).unwrap();
+        let held = buf.slot(0).expect("slot 0 is occupied");
+        assert_eq!(buf.get(held).unwrap().timestep, 0);
+        assert_eq!(
+            buf.retention_policy(),
+            RetentionPolicy::OnPolicyBatch { capacity: 4 }
+        );
+        assert!(
+            !buf.retention_policy().may_overwrite(),
+            "on-policy storage reports exhaustion instead of overwriting"
+        );
+
+        buf.clear();
+        assert!(matches!(
+            buf.get(held),
+            Err(TransitionError::StaleGeneration { .. })
+        ));
+        buf.push(transition()).unwrap();
+        assert!(
+            matches!(buf.get(held), Err(TransitionError::StaleGeneration { .. })),
+            "refilling the slot must not revive the old reference"
+        );
+        let fresh = buf.slot(0).expect("slot 0 is occupied again");
+        assert_ne!(fresh.generation, held.generation);
+        assert_eq!(buf.get(fresh).unwrap().timestep, 0);
+    }
+
+    #[test]
+    fn a_sampler_draws_from_the_on_policy_buffer_through_the_store_interface() {
+        // The separation itself: one sampler, two retention policies, no
+        // knowledge of either on the sampler's side.
+        use crate::sampler::{SampleBatch, Sampler, UniformSampler};
+        let mut buf = RolloutBuffer::new(schema(), 3);
+        for _ in 0..3 {
+            buf.push(transition()).unwrap();
+        }
+        let mut sampler = UniformSampler::new(SeedStream::new(9, 9));
+        let mut batch = SampleBatch::new(16);
+        sampler.sample_into(&buf, 16, &mut batch).unwrap();
+        assert_eq!(batch.len(), 16);
+        assert!(batch.samples().iter().all(|s| s.slot.index < 3));
+        assert!(batch
+            .samples()
+            .iter()
+            .all(|s| s.source_generation == Some(Generation(0))));
     }
 
     #[test]

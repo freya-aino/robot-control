@@ -12,7 +12,7 @@ checksum-verified blob).
 | `descriptor` | `SkillDescriptor`: the typed, authoritative record of §10.2 |
 | `manifest` | The `skill-manifest/1` TOML format (ADR 0016): a skill library's typed descriptors on disk, round-tripping exactly; unknown keys, duplicates and invalid fields refused by name. `load_from_blob` reads one from a content-addressed `BlobStore` blob, checksum-verified by the store, with the failing layer named (`Store`, `NotText`, `Manifest`) |
 | `index` | `ExactIndex`: brute-force nearest-neighbor search, with a zero-allocation `nearest_into` for the R2 path |
-| `tiers` | `WorkingSet` (R1, generation-tagged, immutable) and `Router` (R2, resident, stale-generation-rejecting) |
+| `tiers` | `WorkingSet` (R1, generation-tagged, immutable) and `Router` (R2, resident, stale-generation-rejecting). `try_install`/`try_switch_to` name the refusal (`RoutingRejection`), and every install, query and switch is tallied by outcome and by reason in `RouterCounts` |
 | `selection` | `Selector`, the R2 decision. Recovery or the protective response comes first when falling, preempting dwell. Then nearest resident candidates, an out-of-distribution distance, a confidence margin, and `GuardTable` feasibility over `FeasibilityState` (stance, joint speed, support, actuator health, opponent distance), where an unknown guard fails closed. Then transition contracts, minimum dwell and hysteresis. A switch carries a `RecurrentAction::Reset` contract. Accepted proposals expire. Rejections are counted by reason and switches by skill in fixed arrays |
 | `cache` | `ExpertCache`: activation checks (schema, checksum, normalizer, memory budget) in §10.3's order, admission and eviction. `Stager` validates off the control thread with non-blocking `poll` |
 | `catalog` | §10.1's optional Markdown catalog: TF-IDF lexical search with no model call. `compose` can only reorder numerical candidates, never add one. `disagreements` flags prose that contradicts the typed contact assumption |
@@ -33,6 +33,33 @@ is the only query path `tiers::Router` calls.
 **R2 allocates nothing.** The selector's candidate buffer, descriptor
 table, guard table and counters are sized at R1. A decision reads only
 resident data (§10.6 item 1).
+
+**The router says why, not just no.** §10.2 requires rejection reasons and
+routing frequency to be logged. The selector has always counted its own
+reasons and switches in fixed arrays (`RoutingStats`), but the router's
+`install` and `switch_to` returned a bare `bool`, so a caller could see
+that routing had failed without learning whether R1 had never published a
+working set, had published a stale one, or had published one that did not
+hold the candidate. `Router::try_install` and `Router::try_switch_to` now
+return `RoutingRejection`, and `Router::counts()` reports installs, queries
+and switches split into accepted and refused, plus refusals by reason.
+
+Three details worth knowing. The stale-generation case reuses
+`robot_types::tier::CrossingRejection::StaleGeneration` rather than
+restating it, because installing a working set *is* an R1-to-R2 crossing.
+An empty query result stays `Ok(0)` — §10.6 item 6 requires R2 to retain
+the current controller rather than fail — but it now records *why* it was
+empty. And the selector maps the router's reason into its own log, so
+`Rejection::NoWorkingSet` (a pipeline failure) is no longer counted as
+`Rejection::NotResident` (a working-set composition failure); the two were
+previously indistinguishable in the counters.
+
+Counting costs nothing on the deadline path: the counters are `Cell<u64>`
+in a fixed-size struct, written through `&self` so the `&self` query path
+needs no mutable borrow, saturating rather than wrapping so a long run
+cannot make a taken path look untaken. `install` and `switch_to` are
+retained in `bool` form for existing callers and delegate to the checked
+forms, so neither skips the counters.
 
 **Unknown guards fail closed.** A descriptor naming an initiation guard no
 code implements is not feasible. Prose or a name is not a check.

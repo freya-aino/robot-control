@@ -31,3 +31,29 @@ exactly one. `examples/tagging_example.usda` shows each case and
 `examples/raised_plane.usda` a plane at 0.25 m. Run a scene with
 `robot sim multibody --floating --scene <file>`.
 
+## Several robots in one scene
+
+`examples/two_g1_bout.usda` places **two** G1 entities, `/scene/red` and
+`/scene/blue`, facing each other on a ground plane. Each is a USD *reference*
+to the same unmodified vendored layer, so the scene adds placement and identity
+and nothing else — the multi-entity scene composition of SPECS.md Section
+9.8.1. Both import to the same 30 links, 29 joints and 29 actuated degrees of
+freedom, and the only difference between the two profiles is the prim path each
+hull records as its source.
+
+Read it with the prim path, not the default prim:
+
+```
+robot_model::usd::articulation_roots(scene)          // -> /scene/red, /scene/blue
+robot_model::usd::import_fixed_base_at(scene, "/scene/red")
+```
+
+The simulator cannot *run* this scene as a bout: one `World` holds one robot,
+and the entity-indexed state two would need is specified in
+`crates/robot-sim/specs/13-multi-entity-worlds.md` with its open question C-31.
+`robot sim multibody --scene examples/two_g1_bout.usda` does not fail — it
+reads the scene for its tagged environment colliders only, so it would put its
+own single G1 fixture on this ground and ignore both declared entities. Use the
+scene through `articulation_roots` and `import_fixed_base_at` instead, which is
+what its tests do.
+

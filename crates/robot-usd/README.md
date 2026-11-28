@@ -14,6 +14,7 @@ no FFI, no `unsafe`.
 | `diagnostics` | Non-fatal findings: `shader_warnings` reports MDL material sources that exist only in Omniverse (the four G1 materials, all `OmniPBR.mdl`) |
 | `layer` | `Layer` and `Spec`: the format-independent view of one file, with format detection |
 | `stage` | Composition in LIVRPS order: sublayers, inherits, variant selections, internal and external references, payloads, specializes; layer offsets applied to time samples; full `SdfListOp` edits; relationship and connection targets remapped through arcs |
+| `usda` arcs | `references` and `payload` in USDA text parse as composition arcs — `@asset@`, `</Prim>`, `@asset@</Prim>`, with `prepend`/`append`/`add`/`delete`/`reorder` list edits and an arc's layer offset. Before 2026-11-28 the text front end had no arc syntax at all: the targeted form was a parse error and the bare form parsed as a plain asset path that composition then ignored, so a prim referencing a robot composed empty and nothing said why. An arc written outside a `references`/`payload` field is refused by name |
 | `replay` | `write_replay_usda(replay)`: a recorded robot run as a USDA layer with `timeSamples` on link world poses (per frame), UsdPhysics state and `robot:appliedTorque` on joints, and collision and primitive shapes as static children of their links (ADR 0015) |
 | `usda` | `write_usda(stage)` and `parse_layer` / `parse_stage` for the subset the writer emits |
 | `value` | `Value`, `ListOp`, `Arc`, `Specifier`, `Variability` |

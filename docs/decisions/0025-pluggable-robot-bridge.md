@@ -29,8 +29,9 @@ file** (bounded TOML subset), never by robot-specific code:
    timing, and — the heart of it — the mapping from every actuated joint
    of the robot's profile to a wire index.
 2. `BridgeConfig::load(text, &profile)` validates the whole artifact
-   against the profile before any transport exists: every actuated joint
-   mapped exactly once, indices dense, unknown joints and keys refused by
+   against the profile before any transport exists: the declared `robot`
+   equal to the profile's own name, every actuated joint mapped exactly
+   once, indices dense, unknown joints and keys refused by
    name, and the command validity cross-checked against the profile's
    own firmware contract (a profile that declares a positive
    `command_expiration` is the authority; an undeclared contract leaves
@@ -65,3 +66,21 @@ exit 2.
 - C-02's remaining open half is purchase and commissioning, not design.
 - The supervisor/safety isolation of SPECS.md §12 is untouched: the
   bridge is below the supervisor, and nothing routes around it.
+
+## Correction, 2026-11-28
+
+As first written, `load` read the `robot` key and never compared it with
+`profile.name`: a bridge file declaring any robot validated against any
+profile whose joint names happened to match, so item 2's "names the
+robot it serves" was decorative. The mapping check is not a substitute —
+profiles of one family share joint names while differing in the identity
+the rest of the stack gates on (`robot-cli` builds a host's identity as
+`"{name}/{profile_version}"`), and a wrong file would permute commands
+onto the wrong wire slots and impose its own watchdog timing, silently.
+`load` now refuses a mismatch with `BridgeError::RobotMismatch`.
+
+This also corrected the committed asset, which declared
+`robot = "unitree-g1-29dof"` while every vendored profile name carries
+the importer's `-usd` suffix (`unitree-g1-29dof-usd`, per the 2026-11-15
+review's H2 fix). Nothing had compared the two, so the asset's identity
+had been wrong since it was written without any test noticing.

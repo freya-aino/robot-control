@@ -44,3 +44,16 @@ Appendix D M-20 is also relevant to this step's evidence chain: the CPU referenc
 3. Every fidelity tier (12.2) MUST have its own energy-conservation and closed-form validation, following the pattern this session already established for the CPU-only solver (hand-derived pendulum closed form, RNE/ABA round-trip, multi-link free-motion energy conservation) — a cheap/fast tier that fails conservation checks a costlier tier passes is a real, reportable fidelity cost (Section 12.1's own framing), not a defect to hide.
 4. The contact-slot-exhaustion counter (11.2) MUST be exercised by a test that deliberately exceeds the configured budget and confirms the counter increments rather than the simulation silently continuing as if nothing were dropped.
 5. Cross-simulator or cross-engine comparison (against the reference simulator itself, via bindings) remains outside this document's scope and subject to `SPECS.md` Section 2's foreign-dependency exception procedure exactly as `SPECS.md` §9.1 already states; nothing here requests or assumes that exception.
+
+## Multi-entity note
+
+A multi-entity batched backend MUST meet this step's agreement gate on a
+two-entity fixture before it produces any training data, which `SPECS.md` row
+A-58 states as an acceptance row. The fixture is not optional detail: a backend
+that agrees with the CPU reference on one G1 and not on two has a cross-entity
+contact defect, and that is precisely the block a single-entity agreement test
+cannot see. Multi-entity determinism is a separate obligation of
+[step 13](13-multi-entity-worlds.md) item 4 of "Done when" and is checked on the
+CPU path first, because a bitwise-reproducible CPU run is what a GPU run is
+compared against. Platform requirement: `SPECS.md` Section 9.8.3 items 4 and 5
+(`TODO(ME-17)`, `TODO(ME-18)`).

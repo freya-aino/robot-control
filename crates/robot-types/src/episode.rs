@@ -11,7 +11,7 @@
 //! [`TorqueProvenance`], and a consumer that needs measured torque can refuse a
 //! current-derived estimate rather than train on it.
 
-use crate::ids::{ActuatorId, ContactSiteId, JointId, SensorId};
+use crate::ids::{ActuatorId, AgentId, ContactSiteId, JointId, SensorId};
 use crate::mode::ModeContext;
 use crate::rng::SeedStream;
 use crate::schema::SchemaVersion;
@@ -259,6 +259,65 @@ impl EpisodeTick {
     }
 }
 
+/// The result of a competitive bout, from one agent's point of view.
+///
+/// SPECS.md Section 9.8.5 item 5. Separate from [`CompletionReason`] so that
+/// the outcome can be mirrored and aggregated on its own: side-swapped
+/// evaluation (Section 9.8.5 item 7) relabels an outcome, and a no-contest is
+/// excluded from an aggregate rather than counted as a draw.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BoutOutcome {
+    /// The agent won.
+    Win,
+    /// The agent lost.
+    Loss,
+    /// Neither side won under the rule set's own terms.
+    Draw,
+    /// The bout did not produce a result: it was abandoned, a scoring input
+    /// was unavailable, or a rule-set precondition failed. Distinct from a
+    /// draw, which *is* a result, because the two mean different things to an
+    /// evaluation that aggregates them.
+    NoContest,
+}
+
+impl BoutOutcome {
+    /// The canonical identifier used in records.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Win => "win",
+            Self::Loss => "loss",
+            Self::Draw => "draw",
+            Self::NoContest => "no-contest",
+        }
+    }
+
+    /// The same bout from the other side. A draw and a no-contest are their
+    /// own mirrors; a win is a loss.
+    #[must_use]
+    pub const fn mirrored(self) -> Self {
+        match self {
+            Self::Win => Self::Loss,
+            Self::Loss => Self::Win,
+            Self::Draw => Self::Draw,
+            Self::NoContest => Self::NoContest,
+        }
+    }
+
+    /// Whether this outcome is a result at all, which is what an evaluation
+    /// may aggregate. A no-contest is not.
+    #[must_use]
+    pub const fn is_decided(self) -> bool {
+        matches!(self, Self::Win | Self::Loss | Self::Draw)
+    }
+}
+
+impl fmt::Display for BoutOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
 /// Why an episode ended.
 #[derive(Clone, PartialEq, Debug)]
 pub enum CompletionReason {
@@ -285,6 +344,27 @@ pub enum CompletionReason {
         /// The fault's stable identifier.
         fault: String,
     },
+    /// A competitive bout reached a result under its rule set.
+    ///
+    /// SPECS.md Section 9.8.5 item 5: without this variant a bout's result is
+    /// unrepresentable in an episode record, and a competitive run's outcome
+    /// would survive only in whatever reward number happened to be logged.
+    /// The outcome is stated *for one agent* — the record belongs to that
+    /// agent's side — together with the rule set that decided it and the named
+    /// condition that fired, so the decision can be re-derived rather than
+    /// trusted (`TODO(ME-30)`).
+    BoutDecided {
+        /// The outcome, from this record's agent's point of view.
+        outcome: BoutOutcome,
+        /// The agent the outcome applies to.
+        agent: AgentId,
+        /// Identity and version of the rule set that decided it, which is an
+        /// immutable artifact under Section 9.8.5 item 3.
+        rule_set: String,
+        /// The rule set's own name for the condition that ended the bout
+        /// (a knockdown rule, a round limit, a boundary condition).
+        condition: String,
+    },
 }
 
 impl CompletionReason {
@@ -305,6 +385,7 @@ impl CompletionReason {
             Self::Truncated => "truncated",
             Self::OperatorStopped { .. } => "operator-stopped",
             Self::Fault { .. } => "fault",
+            Self::BoutDecided { .. } => "bout-decided",
         }
     }
 }
@@ -793,5 +874,38 @@ mod tests {
     fn an_empty_episode_is_rejected() {
         let e = episode(OperatingMode::SimTrain, Vec::new());
         assert!(matches!(e.validate(), Err(EpisodeError::Empty)));
+    }
+
+    #[test]
+    fn a_bout_result_is_representable_and_terminal() {
+        let decided = CompletionReason::BoutDecided {
+            outcome: BoutOutcome::Win,
+            agent: AgentId::new(1),
+            rule_set: "noncontact-pad/1".to_owned(),
+            condition: "round-limit".to_owned(),
+        };
+        assert!(decided.is_terminal());
+        assert_eq!(decided.id(), "bout-decided");
+    }
+
+    #[test]
+    fn an_outcome_mirrors_and_says_whether_it_is_a_result() {
+        assert_eq!(BoutOutcome::Win.mirrored(), BoutOutcome::Loss);
+        assert_eq!(BoutOutcome::Loss.mirrored(), BoutOutcome::Win);
+        assert_eq!(BoutOutcome::Draw.mirrored(), BoutOutcome::Draw);
+        assert_eq!(BoutOutcome::NoContest.mirrored(), BoutOutcome::NoContest);
+        // Mirroring twice is the identity, which is what makes side-swapped
+        // evaluation (SPECS.md 9.8.5 item 7) a relabelling and not a judgement.
+        for o in [
+            BoutOutcome::Win,
+            BoutOutcome::Loss,
+            BoutOutcome::Draw,
+            BoutOutcome::NoContest,
+        ] {
+            assert_eq!(o.mirrored().mirrored(), o);
+        }
+        assert!(BoutOutcome::Draw.is_decided());
+        assert!(!BoutOutcome::NoContest.is_decided());
+        assert_eq!(BoutOutcome::NoContest.to_string(), "no-contest");
     }
 }

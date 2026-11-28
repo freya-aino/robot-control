@@ -124,9 +124,15 @@ pub enum Rejection {
     /// any candidate is meaningful (and `NaN` would slip past the
     /// out-of-distribution gate, whose comparison is false for it).
     NonFiniteQuery = 8,
+    /// The router holds no working set at all, so R1 never published one.
+    /// Distinct from [`Self::NotResident`], which means R1 published a set
+    /// that does not hold the candidate: the first is a pipeline failure,
+    /// the second a working-set composition failure, and counting them in
+    /// one slot hides which happened.
+    NoWorkingSet = 9,
 }
 
-const REJECTIONS: usize = 9;
+const REJECTIONS: usize = 10;
 
 /// Routing counters, fixed-size.
 #[derive(Clone, Debug)]
@@ -257,8 +263,13 @@ impl Selector {
         now_ns: i64,
         preempted: bool,
     ) -> Decision {
-        if !router.switch_to(to) {
-            self.reject(Rejection::NotResident);
+        if let Err(reason) = router.try_switch_to(to) {
+            // The router's own reason, not a guess: a missing working set
+            // and a non-resident candidate are different failures.
+            self.reject(match reason {
+                crate::tiers::RoutingRejection::NoWorkingSet => Rejection::NoWorkingSet,
+                _ => Rejection::NotResident,
+            });
             self.stats.kept += 1;
             return Decision::Keep;
         }
@@ -568,22 +579,55 @@ mod tests {
     #[test]
     fn falling_with_a_non_resident_recovery_goes_protective() {
         // The recovery skill is configured and its (empty) guard list
-        // passes, but no working set is installed, so the router refuses
-        // the switch. The ordinary skill must not keep running during a
-        // fall: the decision falls through to Protective.
-        let (mut sel, _) = setup();
-        let mut empty = Router::new();
+        // passes, but the router refuses the switch. The ordinary skill
+        // must not keep running during a fall: the decision falls through
+        // to Protective. Both of the router's refusals are exercised,
+        // because they are different operational failures and the log now
+        // tells them apart.
         let falling = FeasibilityState {
             falling: true,
             stance: Stance::Flight,
             ..standing()
         };
+
+        // 1. No working set at all: R1 never published.
+        let (mut sel, _) = setup();
+        let mut empty = Router::new();
         assert_eq!(
             sel.decide(&mut empty, &[0.0], &falling, 10),
             Decision::Protective
         );
         assert_eq!(sel.stats.fallbacks, 1);
+        assert_eq!(sel.stats.rejections[Rejection::NoWorkingSet as usize], 1);
+        assert_eq!(
+            sel.stats.rejections[Rejection::NotResident as usize],
+            0,
+            "a missing working set must not be logged as a composition failure"
+        );
+        assert_eq!(
+            empty.last_rejection(),
+            Some(crate::tiers::RoutingRejection::NoWorkingSet)
+        );
+
+        // 2. A working set that simply does not hold the recovery skill.
+        let (mut sel, _) = setup();
+        let mut partial = Router::new();
+        assert!(partial.install(WorkingSet::new(
+            Generation(2),
+            ExactIndex::build(1, vec![(SkillId(99), vec![0.0])]).unwrap(),
+            vec![SkillId(99)],
+        )));
+        assert_eq!(
+            sel.decide(&mut partial, &[0.0], &falling, 10),
+            Decision::Protective
+        );
+        assert_eq!(sel.stats.fallbacks, 1);
         assert!(sel.stats.rejections[Rejection::NotResident as usize] > 0);
+        assert_eq!(sel.stats.rejections[Rejection::NoWorkingSet as usize], 0);
+        assert!(matches!(
+            partial.last_rejection(),
+            Some(crate::tiers::RoutingRejection::NotResident { .. })
+        ));
     }
 
     #[test]
