@@ -21,6 +21,11 @@
 //! connectivity and each entity's own validity are checked, and
 //! [`profile::RobotProfile::activate`] adds the stricter extension-table rule
 //! SPECS.md Section 7.1 requires before a profile reaches a control path.
+//!
+//! One profile describes one body. A scene that places several of them is
+//! `scene::SceneComposition`, an explicit composition type *above*
+//! `RobotProfile` (SPECS.md Section 9.8.1, C-31), behind the default-on
+//! `multi-entity` feature so that Section 9.8 stays removable.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -37,6 +42,8 @@ pub mod kinematics;
 pub mod link;
 pub mod pose;
 pub mod profile;
+#[cfg(feature = "multi-entity")]
+pub mod scene;
 pub mod sensor;
 pub mod urdf;
 pub mod usd;

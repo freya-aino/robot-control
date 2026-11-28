@@ -11,6 +11,16 @@ description = "Kinematic tree, inertias, actuator limits and robot profiles (SPE
 robot-types = { path = "../robot-types" }
 robot-usd = { path = "../robot-usd" }
 
+[features]
+# The multi-entity scene composition of SPECS.md Section 9.8.1 (`scene`).
+# Turning it off removes `scene` — `SceneComposition`, `EntityDecl`,
+# `RootPlacement`, `CompositionError` — and nothing else: no other module
+# refers to it, so what remains is the single-entity crate unchanged. On by
+# default so the workspace gate compiles and tests it, per Section 9.8.6
+# item 3 (`TODO(ME-35)`, row A-30: the whole of Section 9.8 must be removable).
+default = ["multi-entity"]
+multi-entity = []
+
 [lints.rust]
 missing_docs = "warn"
 unsafe_code = "forbid"

@@ -21,6 +21,7 @@ profile of SPECS.md Section 7.1. Depends on `robot-types` and `robot-usd`
 | `urdf` | §7.1 | A minimal authored XML reader plus the URDF kinematic/mass subset this project supports |
 | `importer` | — | `ModelImporter` trait (associated `Error`) as the plug-in seam for description formats; `UrdfImporter` wraps `urdf::import_from_str` without changing it |
 | `usd` | §7.1, §9.8.1, ADR 0015 | Builds a `RobotProfile` from an OpenUSD robot layer read with `robot-usd`: links and masses from `physics:*`, revolute joints with their frames, limits, drives and gains, and the collision shapes. Refuses anything outside that subset by name. `import_fixed_base_at` imports a named prim path instead of the stage's `defaultPrim`, and `articulation_roots` reports what a stage carries — together the multi-entity composition of §9.8.1, exercised on `assets/scenes/examples/two_g1_bout.usda`, whose two G1 entities import to identical profiles up to the prim path each hull records |
+| `scene` | §9.8.1 | `SceneComposition`: the entities a scene declares, in a stable declared order (`EntityId` is the index), each an `EntityDecl` of a `Name`, an untouched `RobotProfile` and a `RootPlacement` — "a named instance of a robot profile with a root placement and nothing else". The scene owns the placements, so one profile placed twice gives two entities differing only in identity and placement, and nothing couples a profile to a scene or a placement to a profile. Behind the default-on `multi-entity` feature (§9.8.6 item 3). Declaration only: applying a placement is `robot-sim`'s, as the root body's initial `q` |
 | `volume` | §9.8.4 | `InteractionVolume`: a named region over the same collision primitives as a collider, with a kind (region, zone, boundary) and an attachment (a link, or the scene). It produces signals and never forces — no mass, no inertia, no contact law — and `contains_point` answers the three bounded primitives while returning `None` for a hull or mesh rather than guessing, because those are robot-sim's proximity queries to answer |
 | `fixtures` | §3 | Vendored real-robot descriptions built into validated `RobotProfile`s: Unitree's G1 humanoid, 29-DOF rev 1.0, from the URDF (`unitree_g1_29dof`), from the URDF with a floating base (`unitree_g1_29dof_floating_base`), and from the official OpenUSD layers, fixed-base and floating-base (`unitree_g1_29dof_usd`, `unitree_g1_29dof_usd_floating_base`); Unitree's Go2 quadruped (`unitree_go2_12dof_usd`) and H1 humanoid (`unitree_h1_19dof_usd`) from their official OpenUSD layers at the same pinned commit, each with a `_floating_base` variant |
 
@@ -203,9 +204,43 @@ and `2.69 + 1.66 < 4.65`. No rigid body has those moments. It passes the old
 diagonal-entry test. The accept-side fixture is now built by rotating a valid
 diagonal tensor, so it is valid by construction.
 
+## Multi-entity scenes: a composition type above `RobotProfile`
+
+SPECS.md Section 9.8.1 item 5 leaves open, as C-31, whether a multi-entity
+scene is a multi-root `RobotProfile` or "an explicit composition type above
+`RobotProfile`". `scene` is the second answer, and the choice is recorded in
+ADR 0029 (owned by the session holding `TODO(ME-05)`). `RobotProfile` is
+**unchanged**: it still declares one `root_link`, and its validation still
+rejects any link not reachable from it. The second kinematic tree is composed
+above that check, never by relaxing it — `SceneComposition::new` calls
+`RobotProfile::validate` per entity and reports its `ProfileError` verbatim,
+attributed to the offending entity's name and index.
+
+Construction refuses by name, with one `CompositionError` variant each: an
+empty entity list (`NoEntities`), two entities with one name
+(`DuplicateEntityName`), a profile that fails its own validation
+(`InvalidProfile`), and a non-finite root placement (`NonFinitePlacement`).
+Nothing is normalised: a NaN translation is not zeroed and a duplicate name is
+not suffixed.
+
+What `scene` deliberately does not do, because the clauses belong elsewhere:
+it never applies a placement (that enters `robot-sim` as the root body's
+initial `q`, spec 13.1 item 3), never compiles a model or partitions a `q`/`qd`
+pair (`TODO(ME-05)`), never reads a scene out of USD (a later unit; `usd`'s
+`import_fixed_base_at` and `articulation_roots` are what such a reader would
+assemble a composition from), and carries no volumes, agent bindings, rule set
+or collision-pair classes.
+
+The module is behind the default-on `multi-entity` cargo feature, because
+Section 9.8.6 item 3 (`TODO(ME-35)`, row A-30) requires the whole of
+Section 9.8 to be removable. Default-on so the workspace gate compiles and
+tests it; gated so that `--no-default-features` is the single-entity crate with
+nothing else changed, which is measured: 153 tests with the feature, the same
+143 as before without it.
+
 ## Testing
 
-`cargo test -p robot-model` — 115 tests: joint/link/actuator/sensor validation
+`cargo test -p robot-model` — 153 tests (143 with `--no-default-features`): joint/link/actuator/sensor validation
 boundaries (including `Free`'s own degenerate-axis exemption, its rejection
 of position limits, and `transform_at`'s documented panic), profile graph
 checks (dangling references, non-tree in-degrees, a
@@ -215,7 +250,12 @@ rejection case, and the vendored G1 fixture in both its fixed-base form
 (profile validation, the 29-DOF count, the expected joint names, the
 activation refusal above, forward kinematics at the zero posture) and its
 floating-base form (the added `world` link and `Free` joint, the 35-DOF
-count, the same activation refusal); and the URDF importer trait wrapper.
+count, the same activation refusal); the URDF importer trait wrapper; and, in
+`scene`, one test per `CompositionError` variant asserting the variant rather
+than that an error occurred, plus one profile placed twice differing only in
+identity and placement, the placement name round-tripping, declaration order
+being the entity order, and the one-entity composition holding its profile
+unchanged.
 
 ## The robot model sources (ADR 0015)
 
