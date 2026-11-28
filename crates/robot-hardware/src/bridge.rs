@@ -35,6 +35,14 @@ use robot_types::time::{Duration, MonotonicClock};
 /// The format this module reads.
 pub const FORMAT: &str = "robot-bridge/1";
 
+/// Upper bound, in microseconds, on a duration a bridge file may declare:
+/// one hour, which is already absurd for a command validity or a delay
+/// bound on a 50 Hz wire. It is not a judgement about plausible
+/// configurations but a refusal boundary — the fields are multiplied by
+/// 1000 to reach nanoseconds, and a value near `i64::MAX` panics in that
+/// multiplication rather than being refused by name.
+pub const MAX_DURATION_US: i64 = 3_600_000_000;
+
 /// Every key a `robot-bridge/1` file may contain at the root.
 pub const KNOWN_KEYS: &[&str] = &[
     "format",
@@ -83,13 +91,23 @@ pub enum BridgeError {
     /// contract. A profile that declares a positive expiration is the
     /// authority and the bridge must match it; a profile whose contract is
     /// undeclared (zero) leaves the bridge's own declaration standing.
+    /// Both sides are reported in **nanoseconds**, which is also how they
+    /// are compared: the bridge format speaks microseconds and
+    /// `command_expiration` is a [`Duration`], so comparing in
+    /// microseconds truncates the profile's value and a contract of
+    /// 100_500 ns would silently accept a bridge declaring 100 us.
     ValidityMismatch {
-        /// Microseconds the bridge declares.
-        bridge_us: i64,
-        /// Microseconds the profile's `command_expiration` declares.
-        profile_us: i64,
+        /// Nanoseconds the bridge declares (its microseconds x 1000).
+        bridge_ns: i64,
+        /// Nanoseconds the profile's `command_expiration` declares.
+        profile_ns: i64,
     },
-    /// A declared duration is not positive.
+    /// A declared duration is not positive, or exceeds
+    /// [`MAX_DURATION_US`]. The upper bound exists because the value is
+    /// multiplied by 1000 to reach nanoseconds: an unbounded one overflows
+    /// that multiplication, and `overflow-checks` is on in both profiles,
+    /// so the loader would panic on a configuration value instead of
+    /// refusing it like every other malformed field in this reader.
     BadDuration(&'static str),
 }
 
@@ -123,14 +141,18 @@ impl fmt::Display for BridgeError {
                 "joint {joint:?} maps to wire index {index}, which is out of range or taken"
             ),
             Self::ValidityMismatch {
-                bridge_us,
-                profile_us,
+                bridge_ns,
+                profile_ns,
             } => write!(
                 f,
-                "bridge command validity {bridge_us} us disagrees with the profile's \
-                 firmware command_expiration {profile_us} us; the profile is the authority"
+                "bridge command validity {bridge_ns} ns disagrees with the profile's \
+                 firmware command_expiration {profile_ns} ns; the profile is the authority"
             ),
-            Self::BadDuration(what) => write!(f, "bridge `{what}` must be positive"),
+            Self::BadDuration(what) => write!(
+                f,
+                "bridge `{what}` must be positive and at most {MAX_DURATION_US} \
+                 microseconds"
+            ),
         }
     }
 }
@@ -197,17 +219,22 @@ impl BridgeConfig {
         };
         let validity_us = int("command_validity_us")?;
         let delay_us = int("delay_bound_us")?;
-        if validity_us <= 0 {
+        if validity_us <= 0 || validity_us > MAX_DURATION_US {
             return Err(BridgeError::BadDuration("command_validity_us"));
         }
-        if delay_us <= 0 {
+        if delay_us <= 0 || delay_us > MAX_DURATION_US {
             return Err(BridgeError::BadDuration("delay_bound_us"));
         }
-        let profile_us = profile.firmware.command_expiration.nanos() / 1000;
-        if profile_us > 0 && validity_us != profile_us {
+        // Compared in nanoseconds, not microseconds: the profile's
+        // `Duration` carries nanosecond resolution, and dividing it down to
+        // microseconds first would truncate it, so a contract the bridge
+        // cannot actually express would read as a match. The bound checked
+        // above is what makes this multiplication safe.
+        let profile_ns = profile.firmware.command_expiration.nanos();
+        if profile_ns > 0 && validity_us * 1000 != profile_ns {
             return Err(BridgeError::ValidityMismatch {
-                bridge_us: validity_us,
-                profile_us,
+                bridge_ns: validity_us * 1000,
+                profile_ns,
             });
         }
 
@@ -370,6 +397,43 @@ mod tests {
     }
 
     #[test]
+    fn an_absurd_duration_is_refused_by_name_rather_than_overflowing() {
+        // Proved by probe in the 2026-11-28 review: `i64::MAX` here reached
+        // `Duration::from_nanos(validity_us * 1000)` and panicked with
+        // `attempt to multiply with overflow` — in release too, since both
+        // profiles set `overflow-checks`. Every other malformed value in
+        // this reader is refused by name, so this one is as well.
+        let (text, profile) = g1();
+        for field in ["command_validity_us", "delay_bound_us"] {
+            for value in [i64::MAX, MAX_DURATION_US + 1] {
+                let line = text
+                    .lines()
+                    .find(|l| l.starts_with(field))
+                    .expect("the committed bridge declares the field");
+                let hostile = text.replace(line, &format!("{field} = {value}"));
+                assert_ne!(hostile, text, "the {field} line must have been replaced");
+                let err = BridgeConfig::load(&hostile, &profile).unwrap_err();
+                assert_eq!(err, BridgeError::BadDuration(field), "{err}");
+            }
+        }
+        // The bound itself is admitted, so the refusal is an upper bound and
+        // not an off-by-one that rejects a legal value. The profile's own
+        // contract is the authority on validity, so this is checked on the
+        // delay bound, which has no such cross-check.
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("delay_bound_us"))
+            .expect("declared");
+        let at_bound = text.replace(line, &format!("delay_bound_us = {MAX_DURATION_US}"));
+        let bridge = BridgeConfig::load(&at_bound, &profile).expect("the bound is legal");
+        assert_eq!(
+            bridge.delay_bound,
+            Duration::from_micros(MAX_DURATION_US),
+            "the bound must survive the microsecond-to-nanosecond conversion"
+        );
+    }
+
+    #[test]
     fn a_command_round_trips_through_the_adapter_and_firmware_peer() {
         use crate::device::HardwareAdapter;
         use crate::link::{FirmwarePeer, MemoryLink};
@@ -401,10 +465,27 @@ mod tests {
         assert!(matches!(
             BridgeConfig::load(&text, &contracted),
             Err(BridgeError::ValidityMismatch {
-                bridge_us: 100_000,
-                profile_us: 50_000
+                bridge_ns: 100_000_000,
+                profile_ns: 50_000_000
             })
         ));
+        // A contract that is not a whole number of microseconds is a
+        // contract this format cannot express, so no bridge may claim to
+        // match it. Compared in microseconds the profile's 100_500 ns
+        // truncated to 100_000 and the committed bridge's 100_000 us
+        // passed a contract it does not meet.
+        let mut sub_micro = profile.clone();
+        sub_micro.firmware.command_expiration = Duration::from_nanos(100_000_500);
+        assert!(
+            matches!(
+                BridgeConfig::load(&text, &sub_micro),
+                Err(BridgeError::ValidityMismatch {
+                    bridge_ns: 100_000_000,
+                    profile_ns: 100_000_500
+                })
+            ),
+            "a sub-microsecond contract must not be matched by truncation"
+        );
         let agreeing = text.replace(
             "command_validity_us = 100000",
             "command_validity_us = 50000",

@@ -31,6 +31,17 @@ one side and DDS on the other is the named remaining hardware-bound
 work; until a robot exists the bridge drives the loopback and replay
 devices, which is what its tests do. This crate links no vendor SDK.
 
+Every field of a bridge file is refused by name, never interpreted
+loosely: the declared `robot` must equal the profile's name
+(`RobotMismatch` — joint names cannot catch a wrong file, because
+profiles of one robot family share them), the two duration fields must be
+positive and at most `MAX_DURATION_US` (one hour: they are multiplied by
+1000 to reach nanoseconds, and an unbounded value panics in that
+multiplication under the `overflow-checks` both profiles set), and a
+profile that declares a positive `command_expiration` is the authority,
+compared in **nanoseconds** so that a contract which is not a whole
+number of microseconds cannot be matched by truncation.
+
 ## Clocks across the link
 
 Feedback carries the device's sampling instant on the device clock. The

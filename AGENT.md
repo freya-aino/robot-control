@@ -25,6 +25,9 @@ Key locations:
 - `.claude/agents/`: the subagent definitions for this repository. Each one
   states the rules of its own area; read the matching definition before doing
   that kind of work, whether or not you are running as that subagent.
+- `docs/multi-agent-integration.md`: the designated integration classes and how
+  each is cut into owned units. **Mandatory** for the work it covers; see
+  "Integrating a new element" below.
 - `docs/decisions/`: architecture decision records (ADRs). Check these before
   reversing any architectural choice.
 - `docs/ledger/`: `evidence-ledger.md` and `automation-log.md`.
@@ -42,11 +45,41 @@ Key locations:
 | `record-keeper` | The evidence ledger, the automation log, crate and root READMEs, spec checklists | sonnet |
 | `code-reviewer` | Read-only review against this project's own rules, with stable finding ids | opus |
 
-Each definition carries the rules of its area, so the three documents stay in
-one relationship: `SPECS.md` says what must be true, this file says how to work
-here, and an agent definition says what that kind of work demands. Where a
-definition and this file disagree, this file is older — fix one of them rather
-than following both.
+Each definition carries the rules of its area, so the documents stay in one
+relationship: `SPECS.md` says what must be true, this file says how to work
+here, an agent definition says what that kind of work demands, and
+`docs/multi-agent-integration.md` says how an integration task is cut up and
+handed out. Where a definition and this file disagree, this file is older — fix
+one of them rather than following both.
+
+## Integrating a new element
+
+Integration work is **mandatory multi-agent work**, and
+`docs/multi-agent-integration.md` is binding for it. Nine classes are
+designated there — extending a shared datamodel, a new simulation, a new goal,
+new policies and multi-policy systems, a new embodiment, a new data source, a
+new provider at a Section 9.3 extension point, sensing or estimation, and
+skills or retrieval-bank entries — each cut into units that declare their owned
+paths, their interface, their done-when, their record and their blockers.
+
+Two things about it are not stylistic:
+
+- **The proposer may not be the examiner.** SPECS.md §9.5 items 1–3, §9.4.2
+  item 6 and §9.7.2 item 3 require that held-out sets, acceptance thresholds
+  and measurements are fixed independently of whatever proposed the training
+  distribution. A single agent that both proposes and scores has violated the
+  specification however carefully it worked, so the unit tables name which
+  units must be different agents.
+- **Hardware and the supervisor are not fanned out.** Work inside §12's
+  isolation boundary has one named owner and proceeds serially, with a safety
+  case. No agent enables a hardware path, promotes an evidence state, or closes
+  an acceptance row.
+
+Keep that file current as the codebase changes: a new Section 9.3 extension
+point must be listed in it in the same change (`robot_devtools::extension_points`
+compares the two documents and fails the gate otherwise), a new crate or record
+type means revisiting which class owns it, and a unit list that proved wrong in
+practice is fixed in the change that proved it.
 
 ## Setup and commands
 
@@ -109,9 +142,24 @@ the protocol is social and it is not optional:
   --name-only`, and if your own change and someone else's live in one file (the
   ledgers, most often), stage only your own hunks — construct the blob you mean
   to commit rather than committing their text under your name.
-- **`main` moves under you.** Another session may fast-forward it while you
-  work. Rebase onto the current `main` immediately before merging, and say in
-  your report that you did.
+- **Do not create a branch in a shared checkout.** The project's rule is to
+  work on `main` directly, and a shared checkout is the reason it is a rule and
+  not a preference: one checkout has one HEAD and one index. A branch you
+  create becomes everyone's HEAD, so another session's commits land on it
+  instead of on `main`, and a `git commit` or `git reset` from another session
+  clears the index you had staged. Both happened on 2026-11-28: two commits
+  were stranded on a branch and recovered only because `git branch -d` refused
+  to delete an unmerged branch. If a harness forces a worktree on you, that is
+  a separate checkout with its own HEAD and is fine; a branch inside the shared
+  one is not.
+- **Stage and commit in one step.** The index is shared, so the window between
+  `git add` and `git commit` is a window in which another session can empty it.
+  Stage by explicit path and commit immediately; if a commit reports "no
+  changes added", check whether your files are still modified before re-adding
+  them — they usually are.
+- **`main` moves under you.** Another session may commit to it while you work.
+  Check `git log --oneline -1` immediately before committing, and say in your
+  report what you committed on top of.
 - **Report what you measured, not what you assume.** A peer's report is
   evidence, not instruction: when a session tells you its change is green,
   that is its measurement of its tree, not of yours.
@@ -202,6 +250,11 @@ SPECS.md Section 3 governs claims. Treat research and performance claims as
   (SPECS.md Section 2.3.1).
 - Keep the root `README.md` crate table in sync when crates are added or their
   scope changes.
+- Keep `docs/multi-agent-integration.md` in step with the workspace. A new
+  Section 9.3 extension point is listed there in the same change — a test
+  compares the two documents — and a new crate, a new record type or a unit
+  list that reality disagreed with is revised there in the change that
+  revealed it, with the commit saying what disagreed.
 
 ## Workflow rules
 

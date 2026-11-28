@@ -15,7 +15,7 @@ the tracking world), `motion-process` (human forward kinematics),
 | `kinematic` | Per-frame normalized endpoint error (against the map's own targets), root drift, planted-foot slip |
 | `dynamics` | Floating-base RNE inverse dynamics through `robot-sim`, the base wrench distributed least-norm over the planted feet, joint torques after distribution, unsupported base force with no contact; position, velocity and torque-speed envelope checks |
 | `contact` | Contact consistency: labelled-but-lifted and unlabelled-penetrating feet, unsupported base force, pulling contacts, contacts outside the friction cone |
-| `cop` | Centre-of-pressure support: the combined CoP (distribution-independent, fixed by the base wrench) against the support polygon projected from the planted feet's declared collision geometry; per-frame `Checked` with a signed margin, `Unloaded`, or `NotCheckable` naming feet without projectable geometry |
+| `cop` | Centre-of-pressure support: the combined CoP (distribution-independent, fixed by the base wrench) against the support polygon projected from the planted feet's declared collision geometry; per-frame `Checked` with a signed margin, `Unloaded`, or `NotCheckable` naming every foot whose contribution could not be used — no projectable geometry, no declared `ContactSpec`, or a link outside the profile |
 | `tracking` | Simulated tracking in `robot-sim`'s `World`: declared drives, or an inertia-scaled PD with optional inverse-dynamics feedforward; fixed or floating base on a ground plane; per-frame error, fall detection, per-task-label results |
 | `report` | `ValidationReport` (kinematic, dynamics, summaries, contact, tracking as separate fields), `AcceptanceThresholds`, `Verdict`, `RejectionReason` with stable codes |
 | `validate` | `validate`: the whole of §8.2 item 8 in one call |
@@ -70,7 +70,12 @@ and message, so a threshold change can revisit them.
   check judges the **combined** CoP, which the base wrench fixes whatever
   the split. A loaded foot with no projectable geometry makes the frame
   `NotCheckable` by name and rejects unless `allow_unchecked_cop` is set —
-  a missing polygon never silently passes.
+  a missing polygon never silently passes. So does a contact wrench at a
+  site the caller declares no `ContactSpec` for, a spec naming a link the
+  profile does not have, and a `dynamics` slice shorter than the
+  trajectory: a centre of pressure computed from part of the ground
+  reaction, or against the polygon of part of the feet, must not be
+  reported as `Checked`.
 - Acceleration and jerk now gate as well as report (project-owner
   direction, 2026-11-15): `dynamics::derived_motion_limits` derives each
   joint's acceleration bound from the profile's own declarations — the

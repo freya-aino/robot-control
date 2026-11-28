@@ -62,7 +62,8 @@ pub struct QpSolution {
 pub enum QpError {
     /// `H`, `g`, `lo` and `hi` disagree on the problem's width.
     WidthMismatch,
-    /// A bound pair has `lo > hi`, or a bound is NaN: there is no feasible
+    /// A bound pair has `lo > hi`, is NaN, or pins a variable to an
+    /// infinity (`lo == hi`, both infinite): there is no usable feasible
     /// point, and Section 8.3 wants infeasibility answered, not looped on.
     InfeasibleBounds {
         /// The offending variable.
@@ -132,6 +133,16 @@ pub fn solve_box_qp(
         if lo[i].partial_cmp(&hi[i]) != Some(core::cmp::Ordering::Less)
             && lo[i].partial_cmp(&hi[i]) != Some(core::cmp::Ordering::Equal)
         {
+            return Err(QpError::InfeasibleBounds { variable: i });
+        }
+        // An equal pair compares `Equal` even when both sides are
+        // infinite, which the comparison above therefore admits. Such a
+        // variable is pinned to an infinity: the start projection sets
+        // `x[i] = inf` and the gradient becomes NaN for the whole solve, so
+        // one feasible-looking variable loses every other. An infinite
+        // bound is only meaningful as an *open* side, where it is never
+        // landed on.
+        if lo[i] == hi[i] && !lo[i].is_finite() {
             return Err(QpError::InfeasibleBounds { variable: i });
         }
     }
@@ -418,6 +429,40 @@ mod tests {
             solve_box_qp(&h, &[0.0, 0.0], &[f64::NAN, 0.0], &[1.0, 1.0], 10).unwrap_err(),
             QpError::InfeasibleBounds { variable: 0 }
         );
+        // An equal *infinite* pair compares `Equal` and used to pass as
+        // feasible; the start projection then pinned x[1] to an infinity
+        // and the gradient went NaN for every variable, not just this one.
+        assert_eq!(
+            solve_box_qp(
+                &h,
+                &[0.0, 0.0],
+                &[0.0, f64::INFINITY],
+                &[1.0, f64::INFINITY],
+                10
+            )
+            .unwrap_err(),
+            QpError::InfeasibleBounds { variable: 1 }
+        );
+        assert_eq!(
+            solve_box_qp(
+                &h,
+                &[0.0, 0.0],
+                &[f64::NEG_INFINITY, 0.0],
+                &[f64::NEG_INFINITY, 1.0],
+                10
+            )
+            .unwrap_err(),
+            QpError::InfeasibleBounds { variable: 0 }
+        );
+        // An infinity as an open side stays legal: it is never landed on.
+        assert!(solve_box_qp(
+            &h,
+            &[1.0, 1.0],
+            &[f64::NEG_INFINITY, -1.0],
+            &[f64::INFINITY, 1.0],
+            10
+        )
+        .is_ok());
     }
 
     #[test]

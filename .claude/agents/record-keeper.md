@@ -29,6 +29,12 @@ quietly broken.
 - Root `README.md` — the crate table, kept in sync when crates are added or
   their scope changes.
 - `docs/spec-checklists/` — per-section checklists against the specification.
+- `docs/multi-agent-integration.md` — the designated integration classes and
+  their unit tables. It is kept in step with the workspace, not with intent: a
+  new Section 9.3 extension point is listed there in the same change (a test
+  compares the two documents), and a unit list that proved wrong in practice is
+  corrected in the change that proved it, with the commit saying what reality
+  disagreed with.
 
 ## How to write an entry
 

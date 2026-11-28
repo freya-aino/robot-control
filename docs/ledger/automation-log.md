@@ -371,7 +371,16 @@ rewritten when that happens.
 - **Model identity/version:** Not confirmed. The name `gpt-6-sol` was reported by the session environment for this pass, but it was not verified and is not treated as a fact.
 - **Request:** Finish the actual CubeCL equality-only `solve_equality` port and per-environment hand-derived/CPU agreement tests. This entry supersedes the preceding entry's equality-solve "not done" statement; other items there remain open.
 - **Changes:** `crates/robot-sim-gpu/src/constraint.rs` validates every input width, finiteness, symmetry, format, zero equality margin and count-only limits before device work; `src/launch.rs` packs three bounded buffers and launches one thread/environment with local Cholesky arrays for `M^-1 J^T`, `A+diag(R)`, per-row impedance, timeconst clamp and force/qacc; on failed pivots outputs are unchanged with status 0. `tests/equality_agreement.rs` tests hand-derived scalar/coupled cases and random well-conditioned batches of 4097 envs at (nv,nrow)=(1,1),(1,2),(2,2),(2,4),(3,2),(6,6), nonlinear branches, clamp, direct format, malformed requests and non-SPD isolation. Spec 11/12, crate docs, README, ADR 0012 and the ledger reflect the narrower implemented subset.
-- **Verification:** `cargo fmt --all -- --check`, `cargo clippy -p robot-sim-gpu --features cubecl --all-targets --offline -- -D warnings`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo test --workspace --offline`, `devenv test` exit 0 (warm test stage 4.59 s); `cargo test -p robot-sim-gpu --features cubecl --offline -q` passes on Lavapipe (5+15+5+9+1) and Intel (same counts), about 4 s and 5 s warm; targeted equality tests passed after adding redundant rows. Equality max error/bound 0.2071 / 0.2325 respectively, tolerance abs `1e-4` + rel `5e-6` against f64 CPU at f32-rounded inputs.
+- **Verification:** `cargo fmt --all -- --check`, `cargo clippy -p
+  robot-sim-gpu --features cubecl --all-targets --offline -- -D
+  warnings`, `cargo clippy --workspace --all-targets --offline -- -D
+  warnings`, `cargo test --workspace --offline`, `devenv test` exit 0
+  (warm test stage 4.59 s); `cargo test -p robot-sim-gpu --features
+  cubecl --offline -q` passes on Lavapipe (5+15+5+9+1) and Intel (same
+  counts), about 4 s and 5 s warm; targeted equality tests passed after
+  adding redundant rows. Equality max error/bound 0.2071 / 0.2325
+  respectively, tolerance abs `1e-4` + rel `5e-6` against f64 CPU at
+  f32-rounded inputs.
 - **Open:** Dense systems above six DOFs/rows, ill-conditioned tests, full contact/friction/limit solver, RK4, `impP`, `fidelity.toml` GPU rows, B.6 gate 3 latency/resource measurement and gate 4 determinism. No MuJoCo runtime, parity or throughput claim.
 
 
@@ -1420,6 +1429,143 @@ Specs at 0.1.9-draft. Gate: 1085 tests, fmt and clippy clean.
   each queued as its own gate-green unit; the specs mark all three "a
   cost rather than a wrong answer" at today's 33-shape scale.
 
+## Entry 2026-11-28 (code-review fix pass: the open M and L findings)
+
+- **Tool / model:** Claude Code with Anthropic `claude-opus-5`, working
+  from `code-review-2026-11-28.md` (produced by the same tooling earlier
+  the same day, recorded in the entry above). Three other sessions held
+  parts of the tree concurrently; ownership was agreed by message before
+  any edit, and this entry covers only this session's files.
+- **Not this session's:** H1 was left to the session whose worktree
+  already held that fix, and L1 was written only after that session's
+  five commits fast-forwarded `main` (783e6b1), on top of its
+  `bridge.rs` rather than beside it; M1 and L9 (`devenv.nix`) were handed
+  to the session that owns that file; L5
+  (`robot-learn/src/gaussian_policy.rs`) was left to the session editing
+  that crate. `SPECS.md`, `crates/robot-sim/specs/` and `AGENT.md` were
+  not touched — the 25-crate correction this session made to `AGENT.md`
+  was handed over and landed in 7e31132.
+- **L1** (`robot-hardware/src/bridge.rs`): `command_validity_us` and
+  `delay_bound_us` are now bounded above by `MAX_DURATION_US` (one hour)
+  as well as below by zero, and refused through the existing
+  `BadDuration` by field name. Proved by probe in the review:
+  `command_validity_us = i64::MAX` reached
+  `Duration::from_nanos(validity_us * 1000)` and panicked with `attempt
+  to multiply with overflow`, in release too, since both profiles set
+  `overflow-checks`. The test asserts both fields, both `i64::MAX` and
+  one past the bound, and that the bound itself is still admitted and
+  survives the microsecond-to-nanosecond conversion.
+- **One defect outside the review, found by a peer session while reading
+  these lines and fixed here because the fix is in them:** the firmware
+  contract was compared as `command_expiration.nanos() / 1000`, which
+  truncates. A profile declaring 100_500 ns read as 100 us, so a bridge
+  declaring 100_000 us passed a contract it does not meet. The
+  comparison is now exact in nanoseconds and `ValidityMismatch` reports
+  nanoseconds on both sides, with a test for the sub-microsecond
+  contract. No committed profile or asset declares a sub-microsecond
+  expiration, so this tightens the check without changing any existing
+  verdict.
+- **M2** (`motion-validate/src/cop.rs`): a contact wrench whose site has
+  no `ContactSpec` is reported, not dropped from the total. Such a site
+  also now preempts the `Unloaded` conclusion, since a load that was
+  never summed must not read as a load that was not there.
+- **M3** (`robot-tasks/src/env.rs`): a reset whose state extraction fails
+  no longer keeps the previous episode's observation and `prev_state`; it
+  sets a flag the next `step` reports as a physics failure, which
+  `outcome_task_fn` turns into a terminal episode with zero reward. The
+  observation buffer width is asserted rather than `min`-ed.
+- **M4** (slice validation at public numeric entry points):
+  `derivative::rne_vel` validates `qd`, `cvel`, `cdof_dot`, `pos.cinert`
+  and `pos.cdof` against the model and refuses a non-finite `qd` as
+  `com_vel` and `rne` do; `cop::check` refuses a short `dynamics` and a
+  `ContactSpec` naming a link the profile lacks; `HullTopology::try_build`
+  returns `None` for a triangulation that does not address its points,
+  which is the state the one caller already handles.
+- **M5** (`robot-sim/src/world.rs`): the dense LU's singularity guard is
+  now `!best.is_finite() || best < composite::MINVAL`, the same guard
+  `composite::factor_m` applies, instead of `> 1e-300` — which admitted
+  `+inf` and pivots 285 orders of magnitude smaller than the crate's own
+  threshold.
+- **M6** (`robot-sim/src/world.rs`): the test named for the two implicit
+  variants agreeing now compares the two runs to each other, and is
+  paired with a control test at an anisotropic angular velocity where the
+  bias derivative is live and the two must differ. Measured: they do.
+- **L2** (`motion-validate/src/trajectory.rs`): a non-finite joint sample
+  or root pose is refused at the boundary by frame and channel, so the
+  property no longer depends on `dynamics::estimate` refusing first.
+- **L3** (`motion-retarget/src/qp.rs`): an equal pair of infinite bounds
+  is refused as infeasible; it compared `Equal` and pinned a variable to
+  an infinity, taking the whole solve to NaN.
+- **L4** (`motion-validate/src/report.rs`): the acceleration bound's
+  posture-blindness is now stated where the threshold is used, not only
+  where it is derived.
+- **L6** (`robot-cli/src/main.rs`): `--help` and `-h` are implemented per
+  command path from one usage table, exiting 0; the usage text's promise
+  that each command has `--help` is now true. A not-implemented command
+  still answers with its reason rather than a synopsis it cannot honour.
+- **L7** (this ledger): the Bevy 0.20.1 B.6 qualification has its row,
+  transcribed from ADR 0024's measurements, stating explicitly that no
+  windowed run is claimed.
+- **L8:** `AGENT.md` and `PLAN.md` say 25 crates, which is what the
+  workspace has.
+- **L10, L11:** `robot-sim/README.md` no longer says both that full
+  `implicit` is unimplemented and that it is implemented (the module
+  table and the `world` path sentence corrected too), and
+  `docs/example-system-mapping.md`'s two stale rows now describe the
+  ported state. `Blocks`' doc comment describes the layout the accessors
+  actually use (`[k * nv + c]`), not its transpose.
+- **Verification:** the full gate on this host, run in a private
+  `CARGO_TARGET_DIR` because three other sessions were building in the
+  same checkout: `cargo fmt --all -- --check` clean, `cargo clippy
+  --workspace --all-targets -- -D warnings` clean across 25 crates,
+  exclusion gate ok (107 default-closure entries all workspace paths,
+  712 lockfile packages none an excluded runtime, 25 manifests none
+  reaching robot-devtools, 2 `robot-service/1` + 4 `data-source/1`
+  records valid), `cargo test --workspace` **0 failed, 0 ignored** over
+  39 test binaries and 24 doc-test runs — 64 `test result` lines summing
+  to 1522, which is **1521 distinct tests** plus the one duplicate the
+  gate table of `code-review-2026-11-28.md` explains
+  (`checkpoint_is_loaded_by_a_separate_process` re-spawns the test
+  binary, and the child prints its own summary for a test already
+  counted); measured on `main` at 783e6b1 with this session's work
+  unstaged in the tree. That total includes three other sessions'
+  concurrent additions, so it is not a count of this entry's tests.
+  Per-crate as each change
+  landed: `robot-sim` 321 lib tests, `motion-validate` 32, `robot-tasks`
+  34, `motion-retarget` green, and `robot --help`/`-h` exercised on the
+  built binary. Sixteen tests are this entry's: four in `robot-sim`
+  (the LU guard's four pivot cases, the `rne_vel` refusals, the hull
+  triangulation that does not address its points, and the implicit
+  control test that must differ), six in `motion-validate` (the
+  unmatched contact site, the out-of-range link, the short `dynamics`
+  slice, and three for the non-finite trajectory boundary), two in
+  `robot-tasks` (the undescribed reset, the wrong-width reset buffer),
+  one in `robot-hardware` (the absurd duration; the sub-microsecond
+  contract is folded into that crate's existing refusal test), and
+  three in `robot-cli` (every command path's `--help`, the not-
+  implemented path keeping its reason, the table covering every
+  dispatched command); `motion-retarget`'s two new infinite-bound cases
+  are folded into its existing refusal test rather than added as one.
+- **One failure surfaced during these runs and was not from these
+  fixes:** `robot-eval`'s `matrix::tests::the_rows_match_the_specification`
+  went red on commit `b913cae`, which added ten `A-` rows to SPECS.md
+  Section 14 without extending `matrix::ROWS`. That test reads SPECS.md
+  through `include_str!`, so only a workspace run compiles it — the
+  authoring session's per-crate runs were green throughout. It was
+  reported to that session and fixed there, and the tally above is from
+  a run after the fix.
+- **A measurement withdrawn, recorded because the ledger is where that
+  belongs.** An earlier run of this same gate in the shared `target/`
+  reported 1487 passed over 43 `test result` lines and exited 0. It is
+  void rather than a smaller true number: a concurrent `cargo` in one
+  build directory removes another run's test binaries, so a workspace
+  run can stop after a subset of them and still exit 0 (a peer session
+  independently hit the same thing as `could not execute process ...
+  (never executed)`). Two rules follow and are worth keeping: a gate run
+  that is to be cited must use a per-session `CARGO_TARGET_DIR`, and a
+  test count is citable only with its binary count beside it, because a
+  truncated run is otherwise indistinguishable from a pass.
+
 ## Entry 2026-11-28 — multi-entity environments (SPECS.md §9.8)
 
 - **Tool:** Claude Code (Anthropic CLI agent), in the main checkout, with
@@ -1548,6 +1694,67 @@ Specs at 0.1.9-draft. Gate: 1085 tests, fmt and clippy clean.
   definition's frontmatter was checked for a `name` matching its filename, a
   description, a tool list and a model. `AGENT.md`'s crate count of 25 carries
   over another session's uncommitted one-line correction, with its agreement.
+
+## Entry 2026-11-28 — the multi-agent integration guide
+
+- **Tool:** Claude Code (Anthropic CLI agent), session `robot-control-b8`, main
+  checkout. Third entry from this session today.
+- **Model identity/version:** `claude-opus-5`.
+- **Prompt in the owner's words:** "multi agent designations should be
+  mandatory, that means using multiple agents to resolve specifically
+  designated quantized integration tasks. mostly adding entries on top of the
+  pre-existing datamodels... there should not be specific agent runtime
+  definition but rather a guide to using multi agent systems to deligate and
+  organize tasks for integrating new elements", designating three classes — a
+  new simulation, a new goal with its metrics and tuning, and new policies and
+  multi-policy systems — and asking "am I missing something?". The answer given
+  was four further classes plus two smaller ones; the owner took all of them
+  and added the requirement that the designations be revised as the codebase
+  changes.
+- **Produced:** `docs/multi-agent-integration.md`, which designates nine
+  integration classes and cuts each into units declaring owned paths,
+  interface, done-when, record and blockers. No new agent runtime definition
+  was added, per the instruction; the guide names roles that already exist in
+  `.claude/agents/`.
+- **The argument it rests on, which is the specification's and not this
+  session's:** SPECS.md §9.5 items 1-3, §9.4.2 item 6, §9.7.2 item 3 and
+  §2.3.1 already require that held-out sets, acceptance thresholds and
+  measurements be fixed independently of whatever proposed the training
+  distribution — "otherwise the generator and the examiner are the same
+  process". Mandatory decomposition is therefore how those clauses are
+  satisfied rather than a preference, and the unit tables name which units may
+  not be the same agent. The strictest case is the goal class: the held-out set
+  and the acceptance profile may not be the agent that proposes the training
+  distribution, and the measurement may not be the agent that authored the
+  reward terms or the rule set.
+- **The negative designation:** work inside SPECS.md §12's isolation boundary
+  — supervisor, hardware, control — is not fanned out. One named owner,
+  serial, with a safety case. No agent enables a hardware path, promotes an
+  evidence state or closes an acceptance row.
+- **The maintenance requirement, made enforceable rather than requested:** the
+  new `robot_devtools::extension_points` reads the extension-point table of
+  SPECS.md §9.3 and the guide's provider-class list, compares them name by name
+  and in order, and reports every disagreement. A seam added to the
+  specification and not listed in the guide fails the gate; so does a seam
+  invented in the guide; so does a renamed section, which would otherwise let
+  the check pass by finding nothing on either side. Five tests, one of them the
+  live cross-document comparison through `include_str!`. The same obligation is
+  written into AGENT.md's records section and into the `spec-author`,
+  `crate-implementer` and `record-keeper` definitions.
+- **A miscount corrected in passing:** §9.3 has **fourteen** extension points,
+  not the thirteen stated in conversation; the three added for §9.8 took it
+  from eleven. The guide's list is generated from the specification's own table
+  rather than retyped, which is why the check can be exact.
+- **What this entry does not claim:** no designation in the guide has been
+  revised by use, because the file is a day old. It says so in its own closing
+  section and tells the first task in each class to expect a unit that was
+  really two, and to correct the table rather than work around it.
+- **Verification:** `cargo fmt --all -- --check` clean, `cargo clippy -p
+  robot-devtools --all-targets -- -D warnings` clean, `cargo test -p
+  robot-devtools --lib` 39 passed (34 before, so five are this entry's). The
+  workspace run for this change is reported in the commit rather than here,
+  because `main` moved under this session mid-run when another session landed
+  five commits.
 
 ## Entry 2026-11-28 (spec-checklist closure, the runtime and safety block)
 

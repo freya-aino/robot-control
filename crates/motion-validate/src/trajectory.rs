@@ -40,6 +40,23 @@ pub enum TrajectoryError {
         /// The later frame.
         frame: usize,
     },
+    /// A joint sample was not finite. Refused here, at the boundary, so
+    /// that every downstream comparison on this trajectory is over finite
+    /// numbers: the acceptance thresholds in [`crate::report`] compare with
+    /// `<` and `>`, which are false for NaN, so a non-finite sample reaching
+    /// them would read as acceptance rather than as a refusal.
+    NotFinite {
+        /// Frame.
+        frame: usize,
+        /// Channel.
+        channel: usize,
+    },
+    /// A root pose component (translation or rotation) was not finite. Same
+    /// reason as [`Self::NotFinite`], for the floating base.
+    RootNotFinite {
+        /// Frame.
+        frame: usize,
+    },
 }
 
 impl fmt::Display for TrajectoryError {
@@ -56,6 +73,12 @@ impl fmt::Display for TrajectoryError {
                 write!(f, "frame {frame} channel {channel} is not a present scalar")
             }
             Self::RepeatedTimestamp { frame } => write!(f, "frame {frame} repeats a timestamp"),
+            Self::NotFinite { frame, channel } => {
+                write!(f, "frame {frame} channel {channel} is not finite")
+            }
+            Self::RootNotFinite { frame } => {
+                write!(f, "frame {frame} has a non-finite root pose")
+            }
         }
     }
 }
@@ -138,7 +161,15 @@ impl Trajectory {
                     (
                         JointValue::Scalar { value, .. },
                         Validity::Valid | Validity::Interpolated,
-                    ) => row.push(*value),
+                    ) => {
+                        if !value.is_finite() {
+                            return Err(TrajectoryError::NotFinite {
+                                frame: fi,
+                                channel: ci,
+                            });
+                        }
+                        row.push(*value);
+                    }
                     _ => {
                         return Err(TrajectoryError::NotScalar {
                             frame: fi,
@@ -152,14 +183,21 @@ impl Trajectory {
         let qd = derivative(&q, &times);
         let qdd = derivative(&qd, &times);
         let qddd = derivative(&qdd, &times);
-        let base: Vec<RigidPose> = reference
-            .frames
-            .iter()
-            .map(|f| RigidPose {
-                translation: f.root.translation,
-                rotation: f.root.rotation,
-            })
-            .collect();
+        let mut base: Vec<RigidPose> = Vec::with_capacity(n);
+        for (fi, frame) in reference.frames.iter().enumerate() {
+            let t = frame.root.translation;
+            let r = frame.root.rotation;
+            let finite = [t.x, t.y, t.z, r.w, r.x, r.y, r.z]
+                .iter()
+                .all(|v| v.is_finite());
+            if !finite {
+                return Err(TrajectoryError::RootNotFinite { frame: fi });
+            }
+            base.push(RigidPose {
+                translation: t,
+                rotation: r,
+            });
+        }
         let base_twist: Vec<[f64; 6]> = (0..n)
             .map(|i| {
                 let (a, b) = (i.saturating_sub(1), (i + 1).min(n - 1));
@@ -211,4 +249,52 @@ impl Trajectory {
 pub fn free_joint_q(pose: &RigidPose) -> [f64; 7] {
     let (t, r): (Vec3, Quat) = (pose.translation, pose.rotation);
     [t.x, t.y, t.z, r.w, r.x, r.y, r.z]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{g1, standing_reference};
+    use robot_types::motion::{JointValue, Validity};
+
+    /// A non-finite sample is refused where the trajectory is built, not
+    /// left to a downstream comparison that is false for NaN. The gate
+    /// fails closed today only because `dynamics::estimate` happens to
+    /// refuse first; this makes the property local to the boundary.
+    #[test]
+    fn a_non_finite_joint_sample_is_refused_by_frame_and_channel() {
+        let profile = g1();
+        let (mut r, _) = standing_reference(&profile, 4, true);
+        r.frames[2].values[5] = JointValue::Scalar {
+            value: f64::NAN,
+            unit: "rad",
+        };
+        r.frames[2].validity[5] = Validity::Valid;
+        assert_eq!(
+            Trajectory::from_reference(&r, profile.dof()),
+            Err(TrajectoryError::NotFinite {
+                frame: 2,
+                channel: 5
+            })
+        );
+    }
+
+    #[test]
+    fn a_non_finite_root_pose_is_refused_by_frame() {
+        let profile = g1();
+        let (mut r, _) = standing_reference(&profile, 4, true);
+        r.frames[1].root.translation.z = f64::INFINITY;
+        assert_eq!(
+            Trajectory::from_reference(&r, profile.dof()),
+            Err(TrajectoryError::RootNotFinite { frame: 1 })
+        );
+    }
+
+    #[test]
+    fn a_finite_standing_reference_still_builds() {
+        let profile = g1();
+        let (r, _) = standing_reference(&profile, 4, true);
+        let traj = Trajectory::from_reference(&r, profile.dof()).expect("finite reference");
+        assert_eq!(traj.len(), 4);
+    }
 }

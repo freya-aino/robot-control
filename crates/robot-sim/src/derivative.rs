@@ -162,9 +162,14 @@ fn mat6_mul(a: &[f64; 36], b: &[f64; 36]) -> [f64; 36] {
     out
 }
 
-/// A per-body (or per-dof) stack of 6 x nv derivative blocks: entry
-/// `[row][6 * c + k]`... stored flat as `rows * 6 * nv`, row-major by
-/// spatial component then column.
+/// A per-body (or per-dof) stack of 6 x nv derivative blocks. Each row is
+/// one 6 x nv block, stored flat as `rows * 6 * nv` and laid out **by
+/// spatial component first**: spatial component `k` of column `c` of block
+/// `r` is `row(r)[k * nv + c]`, so one spatial component across all nv
+/// columns is contiguous and one column is strided by `nv`. All access goes
+/// through [`Blocks::col`], [`Blocks::set_col`] and [`Blocks::add_col`],
+/// which are the definition of this layout; index the row slice directly
+/// only in that order, not as `6 * c + k`.
 struct Blocks {
     data: Vec<f64>,
     nv: usize,
@@ -232,7 +237,14 @@ impl Blocks {
 ///
 /// # Errors
 ///
-/// [`CompositeError::WidthMismatch`] when `qd` is the wrong width.
+/// [`CompositeError::WidthMismatch`] when `qd`, `cvel`, `cdof_dot` or
+/// `pos`'s per-body and per-dof arrays do not match `model` — every slice
+/// this function indexes is checked against the model first, so a
+/// `Position`/`ComVel` pair from a different model (or from before a model
+/// rebuild) is refused by name instead of panicking.
+/// [`CompositeError::NotFinite`] when `qd` holds a non-finite value, the
+/// same refusal [`crate::composite::com_vel`] and [`crate::composite::rne`] make: without
+/// it the whole matrix comes back NaN with nothing reported.
 pub fn rne_vel(
     model: &CompositeModel,
     pos: &Position,
@@ -241,14 +253,25 @@ pub fn rne_vel(
     qd: &[f64],
 ) -> Result<Vec<f64>, CompositeError> {
     let nv = model.tree.nv;
-    if qd.len() != nv {
-        return Err(CompositeError::WidthMismatch {
-            what: "qd",
-            expected: nv,
-            found: qd.len(),
-        });
-    }
     let nb = model.bodies.len();
+    for (what, expected, found) in [
+        ("qd", nv, qd.len()),
+        ("cvel", nb, cvel.len()),
+        ("cdof_dot", nv, cdof_dot.len()),
+        ("cinert", nb, pos.cinert.len()),
+        ("cdof", nv, pos.cdof.len()),
+    ] {
+        if found != expected {
+            return Err(CompositeError::WidthMismatch {
+                what,
+                expected,
+                found,
+            });
+        }
+    }
+    if qd.iter().any(|x| !x.is_finite()) {
+        return Err(CompositeError::NotFinite { what: "qd" });
+    }
     let mut dcvel = Blocks::zeros(nb, nv);
     let mut dcdofdot = Blocks::zeros(nv, nv);
 
@@ -428,5 +451,56 @@ mod tests {
         let d = rne_vel(&model, &pos, &cvel, &cdof_dot, &qd).unwrap();
         let max = d.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         assert!(max < 1e-12, "non-zero derivative at rest: {max}");
+    }
+
+    /// Every slice this function indexes is checked against the model, and
+    /// a non-finite `qd` is refused as `com_vel` and `rne` refuse it. A
+    /// `cvel`/`cdof_dot` pair from another model used to panic here, and a
+    /// non-finite `qd` used to return an all-NaN matrix with nothing said.
+    #[test]
+    fn the_derivative_refuses_mismatched_slices_and_a_non_finite_velocity() {
+        let profile = with_floating_base(
+            robot_model::fixtures::unitree_g1_29dof_usd().expect("fixture loads"),
+        )
+        .expect("floating wrap");
+        let model = CompositeModel::from_profile(&profile);
+        let nv = model.tree.nv;
+        let nb = model.bodies.len();
+        let mut q = vec![0.0; model.nq];
+        for body in &model.bodies {
+            if body.kind == JointKind::Free {
+                q[body.qpos_adr + 3] = 1.0;
+            }
+        }
+        let qd = vec![0.0; nv];
+        let pos = position(&model, &q).unwrap();
+        let (cvel, cdof_dot) = com_vel(&model, &pos, &qd).unwrap();
+
+        assert!(matches!(
+            rne_vel(&model, &pos, &cvel[..nb - 1], &cdof_dot, &qd),
+            Err(CompositeError::WidthMismatch { what: "cvel", .. })
+        ));
+        assert!(matches!(
+            rne_vel(&model, &pos, &cvel, &cdof_dot[..nv - 1], &qd),
+            Err(CompositeError::WidthMismatch {
+                what: "cdof_dot",
+                ..
+            })
+        ));
+        assert!(matches!(
+            rne_vel(&model, &pos, &cvel, &cdof_dot, &qd[..nv - 1]),
+            Err(CompositeError::WidthMismatch { what: "qd", .. })
+        ));
+        let mut bad = qd.clone();
+        bad[nv - 1] = f64::NAN;
+        assert!(matches!(
+            rne_vel(&model, &pos, &cvel, &cdof_dot, &bad),
+            Err(CompositeError::NotFinite { what: "qd" })
+        ));
+        bad[nv - 1] = f64::INFINITY;
+        assert!(matches!(
+            rne_vel(&model, &pos, &cvel, &cdof_dot, &bad),
+            Err(CompositeError::NotFinite { what: "qd" })
+        ));
     }
 }

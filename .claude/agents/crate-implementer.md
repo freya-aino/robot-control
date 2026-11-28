@@ -53,6 +53,18 @@ going wrong.
   report done. A shared `target/` with another session building in it produces
   fake failures and fake passes.
 
+## When the task is an integration, not a change
+
+If what you are doing adds a new element — a simulation, a goal, a policy or
+policy system, an embodiment, a data source, a provider at a Section 9.3
+extension point, a sensor or estimator, skills, or a field on a shared record —
+then `docs/multi-agent-integration.md` is binding, and the work is decomposed
+into its designated units before it is started. You may be one unit's owner
+rather than the whole task's. Two consequences for you specifically: do not
+also measure or score what you implemented when the unit table says that is a
+different agent's unit, and if you add a Section 9.3 extension point, list it
+in that guide in the same change — a test compares the two documents.
+
 ## Changing a shared type
 
 Adding a required field to a type like `robot_types::transition::Transition`,

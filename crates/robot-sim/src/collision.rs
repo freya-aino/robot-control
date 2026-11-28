@@ -113,9 +113,32 @@ const COPLANAR_DOT: f64 = 1.0 - 1e-8;
 
 impl HullTopology {
     /// Builds the topology from the hull's vertices and its outward-wound
-    /// triangles. Triangle indices must address `points`.
+    /// triangles, or `None` when a triangle index does not address
+    /// `points`. A hull whose faces do not describe its own vertices has no
+    /// topology, which is the same state as a hull no triangulation could
+    /// be produced for, and the support walk already falls back to the
+    /// brute-force scan for it.
+    #[must_use]
+    pub fn try_build(points: &[V3], faces: &[[usize; 3]]) -> Option<Self> {
+        let n = points.len();
+        if faces.iter().flatten().any(|&i| i >= n) {
+            return None;
+        }
+        Some(Self::build_checked(points, faces))
+    }
+
+    /// Builds the topology from the hull's vertices and its outward-wound
+    /// triangles. Prefer [`Self::try_build`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when a triangle index does not address `points`.
     #[must_use]
     pub fn build(points: &[V3], faces: &[[usize; 3]]) -> Self {
+        Self::try_build(points, faces).expect("triangle indices address points")
+    }
+
+    fn build_checked(points: &[V3], faces: &[[usize; 3]]) -> Self {
         let n = points.len();
 
         // Vertex adjacency from the triangle edges, deduplicated. Diagonals of
@@ -3215,5 +3238,21 @@ mod fuzz_tests {
 
         let triangle: Vec<usize> = vec![4, 6, 7];
         assert_eq!(hull4(&triangle, &points, 1), vec![6, 7, 4]);
+    }
+    /// `try_build` refuses a triangulation that does not address its own
+    /// vertices instead of indexing past them while building the adjacency
+    /// offsets. The caller already treats "no topology" as a legal state.
+    #[test]
+    fn a_triangulation_that_does_not_address_its_points_has_no_topology() {
+        let points: Vec<V3> = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let good = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        assert!(HullTopology::try_build(&points, &good).is_some());
+        let past_the_end = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 4]];
+        assert!(HullTopology::try_build(&points, &past_the_end).is_none());
     }
 }

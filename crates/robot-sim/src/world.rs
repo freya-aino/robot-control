@@ -333,8 +333,9 @@ impl World {
                     CollisionGeometry::ConvexHull { points, .. } => {
                         let verts: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
                         hull_topos.push(
-                            robot_model::hull::hull_faces(&verts)
-                                .map(|faces| collision::HullTopology::build(&verts, &faces)),
+                            robot_model::hull::hull_faces(&verts).and_then(|faces| {
+                                collision::HullTopology::try_build(&verts, &faces)
+                            }),
                         );
                         hulls.push(verts);
                         Some(ShapeGeom::Hull(hulls.len() - 1))
@@ -1534,8 +1535,12 @@ fn solve_dense_lu(a: &mut [f64], b: &mut [f64], n: usize) -> Result<(), Composit
                 pivot = r;
             }
         }
-        // NaN pivots fail this comparison too, which is the point.
-        if best.partial_cmp(&1e-300) != Some(core::cmp::Ordering::Greater) {
+        // The same guard `composite::factor_m` applies on the other
+        // factorization path: `MINVAL` (`mjMINVAL`), not an arbitrarily
+        // small epsilon, and non-finiteness refused explicitly so that a
+        // `+inf` pivot — which passes every magnitude comparison — is
+        // refused here rather than producing a zero column downstream.
+        if !best.is_finite() || best < composite::MINVAL {
             return Err(CompositeError::SingularInertia { dof: k });
         }
         if pivot != k {
@@ -1657,33 +1662,118 @@ mod tests {
         );
     }
 
+    /// 0.1 s of the free tumbler under `integrator` from the given
+    /// velocity, gravity and torque zero: `(q, qd)` at the end.
+    fn tumbler_run(integrator: Integrator, qd0: [f64; 6]) -> (Vec<f64>, Vec<f64>) {
+        let options = SimOptions {
+            timestep: Duration::from_millis(1),
+            integrator,
+            ..SimOptions::default()
+        };
+        let mut world = World::from_profile(&free_tumbler(), options);
+        world.model.gravity = [0.0, 0.0, 0.0];
+        let mut state = world.rest_state();
+        state.qd = qd0.to_vec();
+        let tau = vec![0.0; 6];
+        for _ in 0..100 {
+            world.step(&mut state, &tau).unwrap();
+        }
+        (state.q.clone(), state.qd.clone())
+    }
+
+    #[test]
+    fn the_dense_lu_refuses_a_non_finite_or_tiny_pivot_rather_than_dividing_by_it() {
+        // The guard is `composite::factor_m`'s, so that both factorization
+        // paths refuse the same systems: `MINVAL`, not an arbitrarily small
+        // epsilon, and non-finiteness named explicitly. An `inf` pivot is
+        // the case a magnitude comparison alone lets through.
+        let mut inf = vec![f64::INFINITY, 0.0, 0.0, 1.0];
+        let mut b = vec![1.0, 1.0];
+        assert!(matches!(
+            solve_dense_lu(&mut inf, &mut b, 2),
+            Err(CompositeError::SingularInertia { dof: 0 })
+        ));
+        let mut nan = vec![f64::NAN, 0.0, 0.0, 1.0];
+        let mut b = vec![1.0, 1.0];
+        assert!(matches!(
+            solve_dense_lu(&mut nan, &mut b, 2),
+            Err(CompositeError::SingularInertia { dof: 0 })
+        ));
+        // Below MINVAL but far above the 1e-300 this used to admit: the
+        // pivot that would have produced an astronomical `qacc` one call
+        // before `position` reported a non-finite `q`.
+        let mut tiny = vec![1.0, 0.0, 0.0, 1e-20];
+        let mut b = vec![1.0, 1.0];
+        assert!(matches!(
+            solve_dense_lu(&mut tiny, &mut b, 2),
+            Err(CompositeError::SingularInertia { dof: 1 })
+        ));
+        // MINVAL itself is admitted, as on the other path.
+        let mut ok = vec![1.0, 0.0, 0.0, composite::MINVAL];
+        let mut b = vec![1.0, composite::MINVAL];
+        assert!(solve_dense_lu(&mut ok, &mut b, 2).is_ok());
+        assert!((b[0] - 1.0).abs() < 1e-12 && (b[1] - 1.0).abs() < 1e-12);
+    }
+
     #[test]
     fn full_implicit_equals_implicitfast_when_the_bias_derivative_vanishes() {
         // Pure translation: no angular velocity, so the RNE bias derivative
-        // is zero and the two integrators must agree to rounding.
-        for integrator in [Integrator::ImplicitFast, Integrator::Implicit] {
-            let options = SimOptions {
-                timestep: Duration::from_millis(1),
-                integrator,
-                ..SimOptions::default()
-            };
-            let mut world = World::from_profile(&free_tumbler(), options);
-            world.model.gravity = [0.0, 0.0, 0.0];
-            let mut state = world.rest_state();
-            state.qd = vec![0.3, -0.2, 0.1, 0.0, 0.0, 0.0];
-            let tau = vec![0.0; 6];
-            for _ in 0..100 {
-                world.step(&mut state, &tau).unwrap();
-            }
-            // 0.1 s of constant-velocity translation.
+        // is zero and the two integrators must agree to rounding. The
+        // comparison is between the two runs themselves — asserting each
+        // against a constant-velocity trajectory separately would pass for
+        // every integrator in the enum and so could not fail for the
+        // reason this test is named for.
+        let (fast_q, fast_qd) =
+            tumbler_run(Integrator::ImplicitFast, [0.3, -0.2, 0.1, 0.0, 0.0, 0.0]);
+        let (full_q, full_qd) = tumbler_run(Integrator::Implicit, [0.3, -0.2, 0.1, 0.0, 0.0, 0.0]);
+        for (i, (a, b)) in fast_q.iter().zip(&full_q).enumerate() {
             assert!(
-                (state.q[0] - 0.03).abs() < 1e-12
-                    && (state.q[1] + 0.02).abs() < 1e-12
-                    && (state.q[2] - 0.01).abs() < 1e-12,
-                "{integrator:?}: {:?}",
-                &state.q[..3]
+                (a - b).abs() < 1e-14,
+                "q[{i}] diverged: implicitfast {a}, implicit {b}"
             );
         }
+        for (i, (a, b)) in fast_qd.iter().zip(&full_qd).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-14,
+                "qd[{i}] diverged: implicitfast {a}, implicit {b}"
+            );
+        }
+        // 0.1 s of constant-velocity translation, which is what the state
+        // should also be — kept so a shared error in both runs is caught.
+        assert!(
+            (full_q[0] - 0.03).abs() < 1e-12
+                && (full_q[1] + 0.02).abs() < 1e-12
+                && (full_q[2] - 0.01).abs() < 1e-12,
+            "{:?}",
+            &full_q[..3]
+        );
+    }
+
+    #[test]
+    fn full_implicit_differs_from_implicitfast_once_the_bias_derivative_is_live() {
+        // The control for the test above: the agreement there must come
+        // from the bias derivative vanishing, not from the two paths being
+        // the same code. An anisotropic angular velocity makes
+        // ∂bias/∂qvel non-zero — the whole point of the full variant — so
+        // the two runs must now separate measurably.
+        let spin = [0.0, 0.0, 0.0, 3.0, 5.0, 7.0];
+        let (fast_q, fast_qd) = tumbler_run(Integrator::ImplicitFast, spin);
+        let (full_q, full_qd) = tumbler_run(Integrator::Implicit, spin);
+        let dq = fast_q
+            .iter()
+            .zip(&full_q)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        let dqd = fast_qd
+            .iter()
+            .zip(&full_qd)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            dqd > 1e-9,
+            "the gyroscopic derivative must change qd: max difference {dqd}"
+        );
+        assert!(dq > 1e-12, "and therefore the pose: max difference {dq}");
     }
 
     #[test]

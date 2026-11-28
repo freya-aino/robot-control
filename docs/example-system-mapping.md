@@ -20,9 +20,9 @@ Each row names a parent area, the example sections worth reading, what to take f
 
 | Example | What to take | Current state | Candidate work |
 | --- | --- | --- | --- |
-| `01` §9.1 Euler, §9.2 implicit and implicitfast | The Euler update with the velocity sub-step, and implicit treatment of joint damping in the velocity equation | Semi-implicit Euler and `implicitfast` (`Integrator::ImplicitFast`, `qH = M + h diag(kd)`) selectable per run in `world.rs`; full `implicit` not ported | Compare the two damping treatments on the G1 at the step sizes used |
+| `01` §9.1 Euler, §9.2 implicit and implicitfast | The Euler update with the velocity sub-step, and implicit treatment of joint damping in the velocity equation | Semi-implicit Euler, `implicitfast` (`Integrator::ImplicitFast`, `qH = M + h diag(kd)`) and full `implicit` (`Integrator::Implicit`, `M + h(diag(kd) + ∂bias/∂qvel)` solved through `solve_dense_lu`) selectable per run in `world.rs` | Compare the three damping treatments on the G1 at the step sizes used |
 | `01` §9.4 Runge-Kutta 4 | Stage order, and that time advances only at the full step | Implemented (`Integrator::Rk4`, Munthe-Kaas correction `composite::rk_correct_free_velocity`), solver run per stage | Only if an integrator with higher order is needed for a fidelity tier (`09-fidelity-tiers.md`) |
-| `11` §3.4 `mjd_freeMhat`, §3.3 `mjd_freeBias_vel` | The effective mass `M + hD` and the velocity-derivative blocks used by implicit integration of a free body | Not used | Use as the reference for an implicit free-base update |
+| `11` §3.4 `mjd_freeMhat`, §3.3 `mjd_freeBias_vel` | The effective mass `M + hD` and the velocity-derivative blocks used by implicit integration of a free body | Ported as `derivative::rne_vel` (the dense velocity derivative) and consumed by `Integrator::Implicit`; `mjd_freeMhat`'s standalone-free-body special case under `implicitfast` is not ported, because full `implicit` covers that body through the global derivative | Done, apart from that special case |
 
 ### 2.2 State, coordinates and kinematics (parent `01-state-and-coordinates.md`, `02-pure-dynamics-core.md`)
 
