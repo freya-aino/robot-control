@@ -698,16 +698,60 @@ pub fn aabbs_apart(a: &Placed, b: &Placed, margin: f64) -> bool {
 }
 
 /// The result of a narrow-phase test between two convex shapes.
+///
+/// The two witness points are kept as they were found, one per surface, and
+/// the **contact position** of the reference formulation is their midpoint:
+/// [`Self::point`]. See that method for why the midpoint and not a witness.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Contact {
     /// Penetration depth, metres. Zero when the shapes are apart.
     pub depth: f64,
     /// Unit direction in which shape `a` must move to separate from `b`.
     pub normal: V3,
-    /// Contact point on shape `a`, world frame.
+    /// Witness point on shape `a`'s surface, world frame.
+    ///
+    /// This is a witness, not the contact position: a constraint row goes at
+    /// [`Self::point`]. Kept because a consumer that wants to know where each
+    /// surface was touched cannot recover it from the midpoint alone.
     pub point_a: V3,
-    /// Contact point on shape `b`, world frame.
+    /// Witness point on shape `b`'s surface, world frame. See [`Self::point_a`].
     pub point_b: V3,
+}
+
+impl Contact {
+    /// The contact position: the **midpoint of the two witnesses**,
+    /// `0.5 (point_a + point_b)`.
+    ///
+    /// This is the reference formulation's convention, in both of the places
+    /// it states one: `docs/example-system-specs/04` describes a primitive
+    /// contact's "world position `pos` (midway between the two surfaces)", and
+    /// `docs/example-system-specs/05` writes `con[i].pos = 0.5*(x1_i + x2_i)`
+    /// for the convex-convex path, calling it "the midpoint of the witnesses".
+    /// `crate::contact::plane_sphere_contact` already computed it this way.
+    ///
+    /// # Why this is the method every row builder must call
+    ///
+    /// Appendix D **M-29** (`specs/appendix-d-mathematical-challenges.md`)
+    /// records that `World::build_rows` applied its rows at a *witness* —
+    /// `point_a` for a shape pair, the shape's own surface for a ground contact
+    /// — and the witnesses are `depth` apart. A point of application that sits
+    /// on one surface rather than between them is not a smaller version of the
+    /// example's contact, it is a different one: it moves the row's lever arms
+    /// about each body's centre of mass by `depth/2`, which made a two-entity
+    /// contact depend on which shape the pair loop visited first (measured at
+    /// 8.546e-4 after one step at 5 mm of penetration, first order in the
+    /// depth, under both solvers) and biased every ground row this crate has
+    /// ever measured by `depth/2` in a direction nothing cancelled. Under
+    /// section 1.0.2 of that appendix the example's convention governs and ours
+    /// is overwritten, so the midpoint lives on the type: a `Contact` *is* the
+    /// example's contact, and no consumer has to remember to average.
+    ///
+    /// `depth` is unchanged by this and still means the overlap of the two
+    /// surfaces, which is the distance between the witnesses.
+    #[must_use]
+    pub fn point(&self) -> V3 {
+        scale(add(self.point_a, self.point_b), 0.5)
+    }
 }
 
 /// Result of a narrow-phase query that found the shapes apart.
@@ -1710,6 +1754,11 @@ pub fn gjk_epa_with(a: &Placed, b: &Placed, ccd: crate::options::CcdConfig) -> P
 /// capsule radius. A box gives its eight corners and a cylinder its two rims
 /// sampled at `rim_samples` points, all with zero radius. Corners and rim samples
 /// are what let a flat-lying box or cylinder rest on several points.
+///
+/// These are samples, not contacts: a caller that wants the contact a sample
+/// describes — its depth, its normal, its two witnesses and the contact
+/// position between them — calls [`plane_sample_contact`] on it rather than
+/// deriving a point itself, which is how Appendix D **M-29** happened.
 #[must_use]
 pub fn plane_contact_points(placed: &Placed, _rim_samples: usize) -> Vec<(V3, f64)> {
     // The plane's normal is `+z`, which is what the ground model uses.
@@ -1841,6 +1890,41 @@ pub fn plane_contact_points(placed: &Placed, _rim_samples: usize) -> Vec<(V3, f6
             let _ = (prjaxis_h, prjvec);
             out
         }
+    }
+}
+
+/// One [`plane_contact_points`] sample against the horizontal plane
+/// `z = height`, as the [`Contact`] the rest of the pipeline consumes.
+///
+/// `sample` is a `(centre, radius)` pair as that function returns it, so the
+/// witness on the shape is `centre - radius` along `+z` and the witness on the
+/// plane is the same point projected onto `z = height`; `depth` is their
+/// separation, `height - (centre.z - radius)`, positive for overlap and
+/// negative for a gap within the margin. The normal is `+z`, the direction the
+/// shape must move to separate, which is the sign convention
+/// [`Contact::normal`] states.
+///
+/// # Why the caller does not do this arithmetic itself
+///
+/// It did, and Appendix D **M-29** is what that cost: `World::build_rows`
+/// placed the ground row at `centre.z - radius`, the shape's own surface,
+/// `depth/2` below the example's contact position (`docs/example-system-specs/04`,
+/// "midway between the two surfaces"). The bias is in every single-entity run
+/// this crate has ever measured — about 2.2 mm of lever arm at the recorded
+/// −0.0044 m stance minimum — and it did not show up as an order dependence
+/// only because the plane is always the second shape. Routing the ground branch
+/// through the same type as the pair branch means one convention
+/// ([`Contact::point`]) serves both, per `specs/07-collision-pipeline.md` and
+/// section 1.0.2 of the appendix.
+#[must_use]
+pub fn plane_sample_contact(sample: (V3, f64), height: f64) -> Contact {
+    let (centre, radius) = sample;
+    let surface = [centre[0], centre[1], centre[2] - radius];
+    Contact {
+        depth: height - surface[2],
+        normal: [0.0, 0.0, 1.0],
+        point_a: surface,
+        point_b: [centre[0], centre[1], height],
     }
 }
 
@@ -2679,6 +2763,50 @@ mod tests {
         let d = at(Primitive::Sphere { radius: 0.1 }, [0.25, 0.0, 0.0]);
         assert!(spheres_apart(&a, &d, 0.0));
         assert!(!spheres_apart(&a, &d, 0.1));
+    }
+
+    /// The contact position of the reference formulation is the midpoint of the
+    /// two witnesses, and the witnesses survive the averaging (Appendix D
+    /// **M-29**, `docs/example-system-specs/04` and `05`).
+    ///
+    /// A sphere of radius 0.3 whose centre sits 0.295 above the plane overlaps
+    /// it by 5 mm, so the witnesses are at `z = -0.005` and `z = 0` and the
+    /// row's point of application is `z = -0.0025` -- exactly, because the
+    /// midpoint of two numbers whose sum is representable is representable.
+    #[test]
+    fn a_plane_sample_contact_is_the_midpoint_of_its_two_witnesses() {
+        let c = plane_sample_contact(([0.4, -0.2, 0.295], 0.3), 0.0);
+        assert!((c.depth - 0.005).abs() < 1e-17, "{}", c.depth);
+        assert_eq!(c.normal, [0.0, 0.0, 1.0]);
+        assert!((c.point_a[2] - -0.005).abs() < 1e-17, "{:?}", c.point_a);
+        assert_eq!([c.point_a[0], c.point_a[1]], [0.4, -0.2]);
+        assert_eq!(c.point_b, [0.4, -0.2, 0.0]);
+        assert!((c.point()[2] - -0.0025).abs() < 1e-17, "{:?}", c.point());
+        assert_eq!([c.point()[0], c.point()[1]], [0.4, -0.2]);
+        // The point is `depth/2` above the shape's surface and `depth/2` below
+        // the plane: that is what "midway between the two surfaces" is, and it
+        // is what the surface-witness convention M-29 records got wrong by.
+        // Exactly, not to a tolerance: halving is exact in binary, so the two
+        // offsets are the same `f64`.
+        assert_eq!(c.point()[2] - c.point_a[2], 0.5 * c.depth);
+        assert_eq!(c.point_b[2] - c.point()[2], 0.5 * c.depth);
+        // A gap inside the margin is a negative depth, and the midpoint is
+        // still the midpoint: the plane is above the surface by the gap.
+        let apart = plane_sample_contact(([0.0, 0.0, 0.302], 0.3), 0.0);
+        assert!((apart.depth - -0.002).abs() < 1e-17, "{}", apart.depth);
+        assert!(
+            (apart.point()[2] - 0.001).abs() < 1e-17,
+            "{:?}",
+            apart.point()
+        );
+        // Symmetry is the property the row builder needs: the midpoint does not
+        // know which witness came from which surface.
+        let swapped = Contact {
+            point_a: apart.point_b,
+            point_b: apart.point_a,
+            ..apart
+        };
+        assert_eq!(swapped.point(), apart.point());
     }
 }
 

@@ -32,12 +32,12 @@ what it's becoming.
 | `articulated` | `ArticulatedBody`: multi-body forward (Articulated-Body Algorithm) and inverse (Recursive Newton-Euler) dynamics over any `robot_model::RobotProfile`, including a floating base. Sphere ground contact (`forward_dynamics_with_ground`, `step_with_ground`, `lowest_contact_height`), a clamped PD `stance_torques` hold, plus `MultibodyState`, a semi-implicit-Euler stepper. Legacy path: its ABA/RNE recursions are the oracle the `composite` path is validated against, and its sphere-penalty contact is retired and reached by no command |
 | `derivative` | The analytic RNE velocity derivative (`rne_vel`, example 11's dense variant) and the 6x6 spatial-derivative blocks it is built from — the term that turns `implicitfast` into full `implicit`, held to finite differences of the bias on the floating G1. Every slice argument is validated against the model and a non-finite `qd` refused by name, as `composite::com_vel` and `composite::rne` refuse it |
 | `composite` | Example `02`'s dynamics on plain arrays: `crb` (composite-rigid-body mass matrix), `factor_m`/`solve_ld` (`L' D L`), `rne` bias forces, `forward_dynamics`, `integrate_pos` with the `Free`-joint quaternion path, and `rk_correct_free_velocity` (Munthe-Kaas correction for RK4) |
-| `collision` | Broad-phase rejection (`spheres_apart`, `aabbs_apart`) and pair filters, signed-volume GJK with EPA (`CcdConfig` budget), exact plane manifolds for sphere, box, cylinder and convex hull, and box-box SAT with face clipping. `HullTopology` (adjacency graph, coplanar-merged face polygons, 27-direction seed grid, built once per hull; `try_build` returns no topology for a triangulation that does not address its own vertices, the state a hull with no triangulation is already in) gives a hull the hill-climbing support walk of `mjc_hillclimbSupport` at ten vertices and above and the up-to-four-point plane manifold of `mjc_PlaneConvex` through `hull4` |
+| `collision` | Broad-phase rejection (`spheres_apart`, `aabbs_apart`) and pair filters, `Contact::point` — the contact position of the reference formulation, the midpoint of the two witnesses, with `point_a`/`point_b` kept as the per-surface witnesses — and `plane_sample_contact`, which turns one `plane_contact_points` sample into that same `Contact` so the ground branch and the pair branch share one convention (Appendix D M-29), signed-volume GJK with EPA (`CcdConfig` budget), exact plane manifolds for sphere, box, cylinder and convex hull, and box-box SAT with face clipping. `HullTopology` (adjacency graph, coplanar-merged face polygons, 27-direction seed grid, built once per hull; `try_build` returns no topology for a triangulation that does not address its own vertices, the state a hull with no triangulation is already in) gives a hull the hill-climbing support walk of `mjc_hillclimbSupport` at ten vertices and above and the up-to-four-point plane manifold of `mjc_PlaneConvex` through `hull4` |
 | `solver` | The unified constraint problem of examples `07` and `08`: contact rows as the generator-direction pyramid (`contact_rows`, all four `condim` values, `sliding_friction`, `decode_pyramid`), limit and equality rows, `solref`/`solimp` impedance (`row_impedance`) and the projected Gauss-Seidel `solve` used as the cross-check |
 | `newton` | `solve_newton`: the primal Newton solver of example `08` section 6, the default algorithm (Gauss-Seidel needs about a thousand sweeps where Newton needs one on sixteen pyramidal rows) |
 | `options` | `SimOptions` (every Section 12.1 knob plus `limit_margin`, `warm_start`, `solref`, `solimp` and `CcdConfig`), `Integrator` (`SemiImplicitEuler`, `ImplicitFast`, `Implicit`, `Rk4`), `SolverAlgorithm`, and `Tier` — the named fidelity bundles `rollout`/`reference`/`acceptance` of S-03, grounded in the measured stance sweep; validated rather than clamped, and `record()` emits them so a run carries its configuration |
-| `sensors` | `SensorSuite`: noise-free joint encoders and an IMU at a link site (specific force `R'(a - g)` and angular velocity from finite differences of the site pose); noise is `robot-perception`'s, per specs Appendix B S-06 |
-| `world` | `World`: the default simulation path (`robot sim multibody`) — composite dynamics, exact collision manifolds, the unified solver, the model's declared actuators through `actuator_torques` (`ActuationMode`), `Ground` from the scene layer; `WorldEnv` is its `Environment`/`Backend` (`cpu-world`) |
+| `sensors` | `SensorSuite`: noise-free joint encoders and an IMU at a link site (specific force `R'(a - g)` and angular velocity from finite differences of the site pose); noise is `robot-perception`'s, per specs Appendix B S-06. One suite reads one entity — `new` reads entity 0 and is unchanged for a one-entity world, `new_for_entity` names another, and an entity the world does not hold is refused by name (`specs/13` 13.1 item 2) |
+| `world` | `World`: the default simulation path (`robot sim multibody`) — composite dynamics, exact collision manifolds, the unified solver, the model's declared actuators through `actuator_torques` (`ActuationMode`), `Ground` from the scene layer; `WorldEnv` is its `Environment`/`Backend` (`cpu-world`). Multi-entity: `from_profiles` compiles several robots into one state, one mass matrix and one contact problem, `rest_state_at` places each entity's root and refuses a scene it cannot satisfy by name, every accessor that implied one robot has an `_of(entity)` form, and a shape pair is classified intra-entity / cross-entity / entity-against-environment with its own declared contact parameters |
 
 ## What this crate has and does not yet have
 
@@ -64,8 +64,135 @@ ms, the only integrator that passes the stance battery there),
 `reference` (identical to `SimOptions::default()`) and `acceptance` (RK4
 at 100 µs) — grounded in the measured stance sweep recorded in
 `specs/09-fidelity-tiers.md`, and reachable per run as `robot sim
-multibody --tier`. The paragraphs that follow describe the legacy
-`articulated` path, which is kept as the oracle.
+multibody --tier`.
+
+**Multi-entity worlds, the `World` half of `TODO(ME-05)`
+(`specs/13-multi-entity-worlds.md` 13.1 and 13.2).** What is implemented:
+`World::from_profiles` builds one world from several profiles over
+`CompositeModel::from_profiles`, filling every per-body array (welds,
+limits, efforts, drives, actuator slots, collision shapes) at that
+entity's own body offset taken from its span, so two entities compiled
+from one source layer no longer land on each other's bodies;
+`from_profile` is that constructor with one profile and is unchanged
+field for field, asserted. Entity-indexed accessors, each keeping its
+single-entity signature and meaning as the one-entity case:
+`entity_count`, `entity_span`, `entity_q`, `entity_qd`,
+`limit_fractions_of`, `lowest_contact_height_of`, `kinetic_energy_of`
+(well defined because the composite tests measure `M` exactly block
+diagonal), `q_external_of`, `qd_external_of`, `actuator_span` and
+`actuator_torques_of`; `WorldEnv::push_base` now pushes every entity or
+reports nothing, with `push_base_of` for one. `rest_state_at` applies a
+per-entity root placement and refuses by name — a wrong placement count,
+a non-finite value, a quaternion outside `World::QUAT_TOLERANCE`, an
+entity with no `Free` root, an entity below the ground collider, two
+entities overlapping beyond the cross-entity margin — using the world's
+own broad and narrow phase rather than a second collision path, and
+never resolving a bad placement by moving a body. `pair_can_collide`
+returns a three-way `PairClass` (intra-entity, cross-entity,
+entity-against-environment) and each class carries its own declared
+`PairContact` (friction, `condim`, `solref`, `solimp`, margin) in a named
+field, so `with_pair_friction` stays the intra-entity scalar it has
+always been and two robots do not inherit it; dropped contacts are
+reported per class with `StepReport::dropped_contacts` kept as their sum.
+Two floating-base G1s placed a metre apart compile, step and report their
+own spans. A contact row now has an **identity**: `StepReport::
+contact_identity` is one `ContactIdentity` per contact row, in row order,
+naming on both sides the entity, the link and the collision shape — or,
+for a ground contact, the entity's side and `None` on all three for the
+environment — with the pair class, the contact point (`collision::Contact::point`,
+the midpoint of the two witnesses, which is where the row's Jacobian was
+built), both per-surface witnesses, the normal, the
+relative velocity at that point, the penetration depth, and the impulse
+**the solver applied** to that row, read off `Solution::force` and scaled
+by the timestep (newton-seconds, documented on the type; a number
+recomputed from the depth would report what the contact model asked for
+rather than what the robot received). It is carried beside the rows, not
+on them: `solver::Row` is still a Jacobian, a residual and an impedance,
+both solvers are untouched, and a one-entity run is bitwise what it was
+before the record existed — checked against the pre-change commit, 40
+steps of the floating G1 on the plane, 34 rows, 8 contact points and 2
+active limits, as exact `f64` bit patterns in
+`world::tests::one_entity_trajectory_is_unchanged_by_the_identity_record`.
+Those bit patterns were **re-derived for Appendix D M-29**: the golden
+that shipped first (37 rows, 5 limits) encoded the superseded
+contact-point convention, so it was re-sourced from the same pre-record
+commit with M-29's midpoint applied to that worktree and nothing else.
+The provenance is therefore unchanged — the claim "adding the record
+changed no number" is still tested against code that has no record — and
+the superseded literals are recorded as superseded in the test itself.
+Cost of the record, measured on this host, release, the same run: 13.19 ms
+to 13.60 ms per 0.100 s of simulated time at `dt` = 500 µs, +3 % and
+about 2 µs per step for 32 records. That cost was measured **under the
+superseded contact-point convention** and has not been re-measured; the
+run's row inventory moved with M-29 (37 rows and 5 active limits became 34
+and 2 at step 40), so read it as the order of magnitude of a per-record
+cost and not as a current figure. The record is reported and consumed by
+nothing: 13.2 item 4 is satisfied, `TODO(ME-06)` stands until an evidence
+row is recorded for it, and no hit attribution, zone or score exists here
+(fenced by open question C-34). What is **not** done here:
+cross-entity contact scoring (ME-26..ME-32), agent identity
+and a multi-agent `Environment` (ME-08..ME-14), the multi-entity replay
+writer (ME-07) and interaction volumes (13.4, ME-23) are all untouched;
+the per-tier two-entity step cost (13.2's item 6) is unmeasured. Item 4 of
+"Done when" now holds in its first form for Newton and in its "or the
+dependency is recorded" form for projected Gauss-Seidel, measured in
+`world::tests::permuting_entity_order_is_measured_rather_than_assumed`:
+bitwise when the entities are apart; 9.7e-17 (Newton) and 8.4e-7
+(projected Gauss-Seidel) for a coupled row at zero penetration; and, at 5
+mm of penetration, 3.5e-17 after one step and 1.1e-16 after 100 under
+Newton, 1.4e-6 and 3.0e-7 under Gauss-Seidel, no longer scaling with the
+penetration depth. The dominant term — 8.5e-4 after one step and 4.3e-3
+after 100, first order in the depth and the same under both solvers — was
+the contact row being applied at the first shape's surface, and it is
+**fixed**, not merely recorded: Appendix D M-29's midpoint of the two
+witnesses is the same point in both entity orders. What remains is the
+Gauss-Seidel sweep order, worth about 1e-6; a canonical row order would
+remove it and belongs to `solver`. The paragraphs that follow describe the
+legacy `articulated` path, which is kept as the oracle.
+
+**The contact point is the midpoint of the two witnesses (Appendix D
+M-29).** A constraint row used to be applied at a *witness*: `point_a`,
+on the first shape's surface, for a shape pair, and the shape's own
+surface for a ground contact. The two witnesses are `depth` apart, so the
+row's point of application sat `depth/2` from where the reference
+formulation puts it (`docs/example-system-specs/04`, "midway between the
+two surfaces"; `05`, `con[i].pos = 0.5*(x1_i + x2_i)`), which moves every
+row's lever arms about the contacting bodies' centres of mass. Both halves
+are fixed in one change, because the ground half is in every single-entity
+run this crate has ever measured and the pair half is only its visible
+symptom. `collision::Contact::point` is the one accessor that states the
+convention and `collision::plane_sample_contact` puts the ground branch
+through the same type; `point_a`/`point_b` and `depth` keep their
+meanings, and `ContactIdentity` now reports the midpoint **and** both
+witnesses.
+
+Measured here, before and after, on this host (release, the vendored
+floating G1, the plane from `assets/scenes/g1_ground.usda`):
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| Entity-order difference at 5 mm penetration, 1 step / 100 steps, Newton | 8.5e-4 / 4.3e-3 | 3.5e-17 / 1.1e-16 |
+| Same, projected Gauss-Seidel | 8.5e-4 / 4.3e-3 | 1.4e-6 / 3.0e-7 |
+| `robot sim multibody --floating` pelvis minimum over 2 s at `dt` = 1e-4 | 0.788191 m (PASS) | 0.788209 m (PASS) |
+| Lowest contact minimum, same run | −0.004583 m | −0.004542 m |
+| Same at `dt` = 5e-4 | 0.788207 m / −0.004566 m | 0.788226 m / −0.004525 m |
+| Clamped-PD stance hold, 4000 steps at `dt` = 5e-4: pelvis minimum | 0.782327 m | 0.783001 m |
+| Same run, lowest contact minimum | −0.009431 m | −0.008808 m |
+| Zero-torque collapse, final pelvis height at `dt` = 1e-4 | 0.118771 m | 0.108325 m |
+
+The stance qualification still passes and the pelvis minimum is still
+0.788 m. Rest penetration is **smaller** in every configuration measured
+(by 0.9 % at the stance tier and 6.6 % under the hand-written hold) and
+the stance's peak kinetic energy after 0.5 s falls from 0.312 J to
+0.258 J: applying the row where the surfaces actually meet, rather than
+`depth/2` inside one of them, removes a spurious torque on the contacting
+link that the solver previously had to absorb. The entity-order dependence
+of a contacting two-entity run is gone to round-off under Newton. The
+ten-check analytic battery at both declared tiers is **bitwise
+unchanged**, including its three contact rows, because those checks build
+their rows by calling `solver::contact_rows` directly with a point of
+their own and never go through `World::build_rows` — which is a gap in the
+battery (Appendix D M-20) rather than a reassurance about the change.
 
 `spatial`/`articulated` are a real, validated multi-body dynamics solver
 (see their own doc comments and `SIMULATION_SPECS.md` §4 item 1: their
@@ -87,8 +214,9 @@ What remains missing, named precisely: there is no balance controller, so
 the robot cannot stand, balance or walk on its own; the declared drive
 gains are generated defaults (Appendix D M-28); the pelvis and torso carry
 no collision geometry in the vendored layer, so with zero torque the robot
-folds onto its limb hulls (the pelvis settles about 0.12 m above the plane
-at `dt = 1e-4`); and there is
+folds onto its limb hulls (the pelvis settles about 0.11 m above the plane
+at `dt = 1e-4`, re-measured after Appendix D M-29 — it was 0.12 m under
+the superseded contact-point convention); and there is
 **no GPU batched execution path in this crate**. The separate unpublished crate `crates/robot-sim-gpu` (feature `cubecl`, ADR 0012) has CubeCL kernels for semi-implicit Euler, implicit-damping Euler and equality-only `solve_equality` (per-environment dense Cholesky, `nv,nrow ≤ 6`), spring/damper/actuator forces, equality residual, `solimp` impedance with its derivative `impP` (asserted for both sides of the midpoint), and plane-sphere contact. It also has a named pendulum RK4 kernel (`gpu_rk4_pendulum_step`, asserted over 4097 environments and 1000 steps). The general closure-based `rk4_step` is not ported and has no CPU fallback on the GPU, and there is no contact/friction/limit solver or batched G1/ABA on the GPU (`SIMULATION_SPECS.md` §11). Its gate 3 timing (dev build, RK4 and equality only) and gate 4 in-process repeatability are on one device per run, with no throughput claim. Tolerance records are in `crates/robot-sim-gpu/tolerances.toml`. Run its tests with `cargo test -p robot-sim-gpu --features cubecl` under a Vulkan ICD (see ADR 0012). The
 robot cannot stand, balance or walk on its own, and it cannot run as a
 GPU-batched training environment yet.

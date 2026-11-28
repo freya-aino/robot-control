@@ -58,25 +58,59 @@ pub struct SensorReadings {
     pub imu: Option<ImuReading>,
 }
 
-/// The robot's sensors.
+/// One entity's sensors.
+///
+/// A suite reads **one** entity of the world it is given
+/// (`specs/13-multi-entity-worlds.md` 13.1 item 2: "Every accessor, sensor
+/// reader, observation extractor, replay writer and diagnostic that today
+/// implies one entity MUST take an entity index"). [`SensorSuite::new`] reads
+/// entity 0, which is the whole world when the world holds one entity, so its
+/// readings are unchanged; [`SensorSuite::new_for_entity`] names another.
+///
+/// The suite still refuses a world it does not match, and that refusal is now
+/// about the named entity rather than about the world's total width: before an
+/// entity index existed, a two-entity world was refused outright by a width
+/// check — the best of the three possible outcomes, and the reason these
+/// readings were never silently those of two robots added together.
 pub struct SensorSuite {
     profile: RobotProfile,
     imu: Option<ImuSite>,
     gravity: Vec3,
     history: Vec<(f64, RigidPose)>,
+    entity: usize,
 }
 
 impl SensorSuite {
-    /// Sensors for a world built from `profile`'s floating-base version.
+    /// Sensors for entity 0 of a world built from `profile`'s floating-base
+    /// version.
     #[must_use]
     pub fn new(profile: RobotProfile, imu: Option<ImuSite>) -> Self {
+        Self::new_for_entity(profile, imu, 0)
+    }
+
+    /// Sensors for one named entity of a multi-entity world, built from
+    /// `profile`'s floating-base version.
+    ///
+    /// The profile is that entity's own description. Two entities compiled
+    /// from one source layer have identical bodies, joints and actuators
+    /// (`specs/13` 13.3 item 2), so one profile serves both — but each needs
+    /// its own suite, because the IMU history is per entity.
+    #[must_use]
+    pub fn new_for_entity(profile: RobotProfile, imu: Option<ImuSite>, entity: usize) -> Self {
         let gravity = profile.gravity.acceleration();
         Self {
             profile,
             imu,
             gravity,
             history: Vec::with_capacity(3),
+            entity,
         }
+    }
+
+    /// Which entity of the world this suite reads.
+    #[must_use]
+    pub fn entity(&self) -> usize {
+        self.entity
     }
 
     /// Forgets the IMU history (after a reset of the world).
@@ -84,7 +118,14 @@ impl SensorSuite {
         self.history.clear();
     }
 
-    /// Samples every sensor at `state`, time `time` seconds.
+    /// Samples every sensor of this suite's entity at `state`, time `time`
+    /// seconds.
+    ///
+    /// # Errors
+    ///
+    /// A named refusal when the world has no such entity, or when that
+    /// entity's state is not the floating-base version of this suite's
+    /// profile.
     pub fn read(
         &mut self,
         world: &World,
@@ -92,16 +133,17 @@ impl SensorSuite {
         time: f64,
     ) -> Result<SensorReadings, String> {
         let q = world
-            .model()
-            .qpos_to_external(&state.q)
+            .q_external_of(self.entity, &state.q)
             .map_err(|e| e.to_string())?;
         let qd = world
-            .model()
-            .dof_to_external(&state.qd)
+            .qd_external_of(self.entity, &state.qd)
             .map_err(|e| e.to_string())?;
         let dof = self.profile.dof();
         if q.len() != 7 + dof || qd.len() != 6 + dof {
-            return Err("the world is not the floating-base version of this profile".into());
+            return Err(format!(
+                "entity {} of the world is not the floating-base version of this profile",
+                self.entity
+            ));
         }
         let joints = q[7..].to_vec();
         let imu = match self.imu {
@@ -240,5 +282,105 @@ mod tests {
         assert!(s
             .read(&fixed_world, &fixed_world.rest_state(), 0.0)
             .is_err());
+    }
+
+    #[test]
+    fn a_suite_reads_the_entity_it_was_given_and_refuses_one_the_world_lacks() {
+        // `specs/13-multi-entity-worlds.md` 13.1 item 2: a sensor reader takes
+        // an entity index. Before it had one, this suite refused a two-entity
+        // world outright on a width check -- which was the right answer at the
+        // time, and is not what should happen now that an entity can be named.
+        // The refusal survives for an entity the world does not hold.
+        let fixed = unitree_g1_29dof().unwrap();
+        let floating = with_floating_base(fixed.clone()).unwrap();
+        let world = World::from_profiles(&[&floating, &floating], SimOptions::default());
+        let mut state = world.rest_state();
+        // Move entity 1's first actuated joint only, through its own span.
+        let joints = fixed.dof();
+        let span = *world.entity_span(1).unwrap();
+        // The entity's own external index of that coordinate: the world-wide
+        // one shifted back by the entity's own offset, which is what
+        // `World::q_external_of` returns a slice of.
+        let external = world.model().qpos_ext_of_int[span.q_adr + 7] - span.q_adr;
+        state.q[span.q_adr + 7] = 0.3;
+
+        let mut zero = SensorSuite::new(fixed.clone(), None);
+        let mut one = SensorSuite::new_for_entity(fixed.clone(), None, 1);
+        assert_eq!(zero.entity(), 0);
+        assert_eq!(one.entity(), 1);
+        let r0 = zero.read(&world, &state, 0.0).unwrap();
+        let r1 = one.read(&world, &state, 0.0).unwrap();
+        assert_eq!(r0.joint_positions.len(), joints);
+        assert_eq!(r1.joint_positions.len(), joints);
+        assert!(
+            r0.joint_positions.iter().all(|v| *v == 0.0),
+            "entity 0 has not moved"
+        );
+        // The moved joint is entity 1's, and only entity 1's.
+        let slot = external - 7;
+        assert_eq!(r1.joint_positions[slot], 0.3);
+        assert_eq!(
+            r1.joint_positions.iter().filter(|v| **v != 0.0).count(),
+            1,
+            "exactly one joint of entity 1 moved"
+        );
+
+        // A third entity does not exist, and the refusal names it.
+        let mut missing = SensorSuite::new_for_entity(fixed.clone(), None, 2);
+        let error = missing.read(&world, &state, 0.0).unwrap_err();
+        assert!(error.contains("no entity 2"), "{error}");
+
+        // And an entity that is the wrong shape for this profile is still
+        // refused: a fixed-base entity against a floating-base profile.
+        let mixed = World::from_profiles(&[&floating, &fixed], SimOptions::default());
+        let mut wrong = SensorSuite::new_for_entity(fixed.clone(), None, 1);
+        let error = wrong.read(&mixed, &mixed.rest_state(), 0.0).unwrap_err();
+        assert!(error.contains("entity 1"), "{error}");
+    }
+
+    #[test]
+    fn an_imu_on_the_second_entity_reads_that_entitys_own_motion() {
+        // The IMU history is per entity, so two suites over one world report
+        // two robots. Entity 1 is given a base velocity and entity 0 is not;
+        // their gyros and accelerometers must not be each other's.
+        let fixed = unitree_g1_29dof().unwrap();
+        let floating = with_floating_base(fixed.clone()).unwrap();
+        let mut world = World::from_profiles(&[&floating, &floating], SimOptions::default());
+        let mut state = world
+            .rest_state_at(&[
+                [-1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+            ])
+            .expect("two G1s two metres apart are satisfiable");
+        let span = *world.entity_span(1).unwrap();
+        // Spin entity 1's base about world +z, which this path stores in the
+        // last three slots of the free joint's velocity.
+        state.qd[span.v_adr + 5] = 2.0;
+        let site = ImuSite {
+            link: pelvis(&fixed),
+            offset: Vec3::ZERO,
+        };
+        let mut zero = SensorSuite::new(fixed.clone(), Some(site));
+        let mut one = SensorSuite::new_for_entity(fixed.clone(), Some(site), 1);
+        let dt = world.options().timestep.as_secs_f64();
+        let tau = vec![0.0; world.nv()];
+        let mut last = (None, None);
+        for k in 0..4 {
+            world.step(&mut state, &tau).unwrap();
+            let t = (k + 1) as f64 * dt;
+            last = (
+                zero.read(&world, &state, t).unwrap().imu,
+                one.read(&world, &state, t).unwrap().imu,
+            );
+        }
+        let (a, b) = (last.0.unwrap(), last.1.unwrap());
+        assert!(
+            a.angular_velocity.norm() < 1e-9,
+            "entity 0 is not rotating: {a:?}"
+        );
+        assert!(
+            (b.angular_velocity.norm() - 2.0).abs() < 0.1,
+            "entity 1 spins at 2 rad/s: {b:?}"
+        );
     }
 }

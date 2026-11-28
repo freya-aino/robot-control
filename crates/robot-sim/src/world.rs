@@ -48,7 +48,7 @@
 
 use crate::backend::Backend;
 use crate::collision::{self, Placed, Primitive, Proximity};
-use crate::composite::{self, CompositeError, CompositeModel, Position};
+use crate::composite::{self, CompositeError, CompositeModel, EntitySpan, Position};
 use crate::env::{Environment, PhysicsStep};
 use crate::newton;
 use crate::options::{Integrator, SimOptions, SolverAlgorithm};
@@ -80,11 +80,251 @@ enum ShapeGeom {
 #[derive(Clone, Copy, Debug)]
 struct Shape {
     body: usize,
+    /// Entity owning the body this shape is attached to, or `None` for an
+    /// environment collider — a static shape that belongs to the scene rather
+    /// than to any entity.
+    ///
+    /// `specs/13-multi-entity-worlds.md` 13.2 item 1 makes the pair filter's
+    /// entity dimension three-valued, and this field is the whole of what
+    /// distinguishes the three classes (`World::pair_can_collide`). Every
+    /// shape a profile contributes is `Some`: a `World` compiled from profiles
+    /// has no environment colliders yet, because the static colliders
+    /// `robot_model::usd::import_environment` reads do not reach a `World`.
+    /// The variant exists now so that an environment contact does not later
+    /// arrive inheriting the intra-entity parameters, which is exactly what
+    /// 13.2 item 2 forbids.
+    entity: Option<usize>,
     geom: ShapeGeom,
     rotation: [[f64; 3]; 3],
     translation: [f64; 3],
     contype: u32,
     conaffinity: u32,
+}
+
+/// Which class a candidate shape pair falls in
+/// (`specs/13-multi-entity-worlds.md` 13.2 item 1).
+///
+/// The pair filter of `specs/07-collision-pipeline.md` gains an entity
+/// dimension and nothing else: the adjacency, weld and `contype`/`conaffinity`
+/// rules are unchanged and are applied to every class, which is why a
+/// one-entity world's pair set is exactly what it was.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PairClass {
+    /// Both shapes belong to the same entity: the existing self-collision case.
+    IntraEntity,
+    /// The shapes belong to two different entities.
+    CrossEntity,
+    /// One shape belongs to an entity and the other to the scene.
+    EntityEnvironment,
+}
+
+/// The contact parameters of one [`PairClass`]
+/// (`specs/13-multi-entity-worlds.md` 13.2 item 2: "declared rather than
+/// inherited").
+///
+/// This is three plain scalars and two fixed-size arrays per class, held in
+/// three named fields on [`World`] rather than in a map keyed by class: the
+/// purity contract of `specs/13` keeps a `HashMap` off every algorithm path,
+/// and `World::build_rows` is one.
+///
+/// Every field of every class is initialised from the run's [`SimOptions`], so
+/// a world that sets no class parameters builds exactly the rows it built
+/// before this type existed. Only `friction` starts away from an option, at
+/// zero, because [`SimOptions`] has no friction knob and
+/// [`World::with_pair_friction`] has always defaulted it to zero.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PairContact {
+    /// Sliding friction coefficient, as `solver::sliding_friction` takes it.
+    pub friction: f64,
+    /// Contact dimensionality, `condim`.
+    pub condim: usize,
+    /// Impedance reference, `solref`.
+    pub solref: [f64; 2],
+    /// Impedance parameters, `solimp`.
+    pub solimp: [f64; 5],
+    /// Contact detection margin, metres.
+    pub margin: f64,
+}
+
+impl PairContact {
+    /// The class parameters a run's options imply, with zero friction.
+    fn from_options(o: &SimOptions) -> Self {
+        Self {
+            friction: 0.0,
+            condim: o.condim,
+            solref: o.solref,
+            solimp: o.solimp,
+            margin: o.margin,
+        }
+    }
+}
+
+/// Contacts dropped in one step because
+/// [`crate::options::SimOptions::contact_slots`] was exhausted, counted per
+/// [`PairClass`] (`specs/13-multi-entity-worlds.md` 13.2 item 5).
+///
+/// The budget is shared between entities, so its exhaustion is both likelier
+/// and more consequential with a second entity present: a dropped cross-entity
+/// contact is a dropped interaction between two robots, where a dropped
+/// intra-entity one is a dropped self-contact. Reporting one number for both
+/// cannot tell them apart.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct DroppedContacts {
+    /// Dropped contacts between two shapes of one entity.
+    pub intra_entity: usize,
+    /// Dropped contacts between shapes of two different entities.
+    pub cross_entity: usize,
+    /// Dropped contacts between an entity and the scene, the ground plane
+    /// included.
+    pub environment: usize,
+}
+
+impl DroppedContacts {
+    /// Total dropped this step, which is what
+    /// [`StepReport::dropped_contacts`] reports.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.intra_entity + self.cross_entity + self.environment
+    }
+}
+
+/// Who touched whom in one contact row, and with what impulse
+/// (`specs/13-multi-entity-worlds.md` 13.2 item 4, `SPECS.md` Section 9.8.1
+/// item 6 and Section 9.8.5 items 1 and 2).
+///
+/// # Why this type exists
+///
+/// [`crate::solver::Row`] is a Jacobian, a residual and an impedance: it is
+/// everything the solver needs and nothing more, which is the FR-6 purity
+/// contract and is why the solver can be swapped between
+/// [`crate::solver::solve`] and [`crate::newton::solve_newton`] without either
+/// knowing what a shape is. The consequence is that the identity of the two
+/// sides of a contact — which entity, which link, which collision shape — was
+/// destroyed the moment [`World::build_rows`] projected the contact onto a
+/// Jacobian, so no accessor could recover it afterwards and 13.2 item 4 could
+/// not be satisfied at all.
+///
+/// This record is that identity, carried **beside** the rows rather than on
+/// them: a plain-data struct of `usize`, `Option<usize>` and `f64` arrays, with
+/// no map, no `RigidPose` and no `Matrix`, built in the same loops that build
+/// the rows and reported on [`StepReport::contact_identity`]. Keeping it
+/// parallel means [`crate::solver::Row`] still carries nothing it does not use,
+/// both solvers are untouched, and identity is an **output** of a step and
+/// never an input to one: removing this record would not change a single
+/// number in a trajectory
+/// (`one_entity_trajectory_is_unchanged_by_the_identity_record`).
+///
+/// # Alignment with the solved forces
+///
+/// [`World::build_rows`] emits every contact row before any joint-limit row and
+/// builds no equality rows, so the contact rows occupy `0..n` of both
+/// [`crate::solver::Row`] slice and [`crate::solver::Solution::force`], and
+/// entry `i` of [`StepReport::contact_identity`] describes row `i` of both.
+/// [`Self::row`] states that index rather than leaving it implicit, so a
+/// consumer that filters or reorders the records keeps the link to the force
+/// vector.
+///
+/// One *contact point* is one row at `condim` 1 and four at `condim` 3 (the
+/// pyramid edges), so several consecutive records can share an identity and
+/// differ only in which edge they are. [`Self::first_row`] and
+/// [`Self::row_count`] delimit that group, and [`Self::normal_impulse`] is the
+/// group's own total, identical across its rows.
+///
+/// # Impulse convention
+///
+/// Both impulse fields are **impulses in newton-seconds**: the solver's own
+/// constraint force for that row, `Solution::force[row]`, multiplied by the
+/// step's timestep `h`. They are not forces in newtons and they are not
+/// recovered from the geometry. 13.2 item 4 and `SPECS.md` Section 9.8.5
+/// item 2 both require attribution to come from the impulse the solver
+/// actually applied, because a number derived from penetration depth attributes
+/// what the contact model asked for rather than what the robot received, and
+/// those differ whenever a row is clamped, warm-started or unconverged.
+/// [`StepReport::normal_force`] keeps its existing meaning in newtons, so the
+/// two can be checked against each other: for a run at one timestep,
+/// `normal_force * h` is the sum of [`Self::normal_impulse`] over the first row
+/// of each contact.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ContactIdentity {
+    /// Index of the row this record describes, in both the row list and
+    /// [`crate::solver::Solution::force`]. Equal to this record's own index in
+    /// [`StepReport::contact_identity`].
+    pub row: usize,
+    /// First row of the contact point this row belongs to. Equal to
+    /// [`Self::row`] for a frictionless contact and for the first edge of a
+    /// pyramidal one.
+    pub first_row: usize,
+    /// How many rows this contact point produced: 1 at `condim` 1, 4 at
+    /// `condim` 3 with sliding friction.
+    pub row_count: usize,
+    /// Which class of pair produced this contact (13.2 item 1).
+    pub class: PairClass,
+    /// Entity owning the first side, or `None` if that side is a scene
+    /// collider. Side A of a ground contact is always the entity's shape, so
+    /// this is `Some` for every contact a profile-built world can produce.
+    pub entity_a: Option<usize>,
+    /// Body (link) index of the first side, in the composite model's internal
+    /// body order.
+    pub body_a: usize,
+    /// Collision-shape index of the first side, in [`World`]'s own shape order.
+    pub shape_a: usize,
+    /// Entity owning the second side; `None` when that side is the environment
+    /// — the ground plane or a scene collider.
+    pub entity_b: Option<usize>,
+    /// Body index of the second side; `None` when the second side is the
+    /// ground plane, which is scenery and has no body.
+    pub body_b: Option<usize>,
+    /// Shape index of the second side; `None` for the ground plane, which is
+    /// not one of [`World`]'s shapes.
+    pub shape_b: Option<usize>,
+    /// Contact point in world coordinates: the point the row was applied at.
+    ///
+    /// This is `collision::Contact::point`, the **midpoint of the two
+    /// witnesses**, for a shape pair and for a ground contact alike — the
+    /// reference formulation's convention (`docs/example-system-specs/04` and
+    /// `05`). Appendix D **M-29** records what it was before: the witness on
+    /// the first shape's surface for a pair and the shape's own surface for the
+    /// ground, each `depth/2` off the midpoint, which made a two-entity contact
+    /// depend on entity order and biased every ground row. The record reports
+    /// the point the solver's Jacobian was actually built at, so it changed
+    /// with the convention rather than reporting the old one.
+    pub point: [f64; 3],
+    /// Witness point on the first side's surface, world frame
+    /// (`collision::Contact::point_a`).
+    ///
+    /// [`Self::point`] is the midpoint of the two witnesses and so cannot be
+    /// resolved back into them; a consumer that wants to know where each
+    /// surface was touched — a renderer marking the touching triangle, a scorer
+    /// asking which link's skin was hit — needs the witnesses themselves, so
+    /// averaging them does not destroy them (Appendix D **M-29**).
+    pub witness_a: [f64; 3],
+    /// Witness point on the second side's surface, world frame
+    /// (`collision::Contact::point_b`). For a ground contact this is the
+    /// witness on the plane: [`Self::witness_a`] projected onto `z = height`.
+    pub witness_b: [f64; 3],
+    /// Contact normal, unit length, pointing so that a positive normal impulse
+    /// pushes the first side along it.
+    pub normal: [f64; 3],
+    /// Relative velocity of the two sides at [`Self::point`], world frame,
+    /// metres per second: the velocity of the point as fixed in the first
+    /// side's body minus its velocity as fixed in the second's. The second
+    /// side's term is zero when it is the environment.
+    pub relative_velocity: [f64; 3],
+    /// Penetration depth the narrow phase reported, metres; positive is
+    /// overlap. The sign is the opposite of [`crate::solver::Row::pos`].
+    pub depth: f64,
+    /// Impulse the solver applied along **this row's own** generator direction,
+    /// newton-seconds: `force[row] * h`. For a pyramid edge the direction is
+    /// `n +/- mu t`, not the normal, so this is a non-negative edge coefficient
+    /// and not by itself a force in any single direction — see
+    /// [`crate::solver::decode_pyramid`].
+    pub row_impulse: f64,
+    /// Normal impulse of the whole contact point, newton-seconds: the sum of
+    /// `force[r] * h` over `first_row..first_row + row_count`, which is
+    /// `mju_decodePyramid`'s normal component because every pyramid edge
+    /// carries one full unit of normal. Identical across the rows of one
+    /// contact, and the number a hit attribution would read.
+    pub normal_impulse: f64,
 }
 
 /// A horizontal ground plane with Coulomb friction.
@@ -176,6 +416,42 @@ struct Drive {
     ctrl_range: Option<(f64, f64)>,
 }
 
+impl Drive {
+    /// The joint torque this drive applies at one state, under `mode`.
+    ///
+    /// Factored out of [`World::actuator_torques`] so that
+    /// [`World::actuator_torques_of`] applies the same formula rather than a
+    /// second copy of it: the example's affine gain and affine bias as a
+    /// position servo, clamped to the declared `maxForce` (`specs/10`
+    /// section 2.5) and taken through the transmission.
+    fn force(&self, target: f64, length: f64, velocity: f64, mode: ActuationMode) -> f64 {
+        let target = match self.ctrl_range {
+            Some((lo, hi)) => target.clamp(lo, hi),
+            None => target,
+        };
+        // Dropping the stiffness leaves `-kd qd`, which is the damping mode:
+        // the same declared damping, with no position to hold.
+        let kp = match mode {
+            ActuationMode::Drives => self.kp,
+            ActuationMode::Damping | ActuationMode::Zero => 0.0,
+        };
+        let force = crate::passive::affine_actuator_force(
+            [kp, 0.0, 0.0],
+            [0.0, -kp, -self.kd],
+            target,
+            length,
+            velocity,
+        );
+        let clamped = force.clamp(-self.force_limit, self.force_limit);
+        let ratio = if self.ratio.abs() > f64::EPSILON {
+            self.ratio
+        } else {
+            1.0
+        };
+        clamped * (1.0 - self.efficiency_loss) / ratio
+    }
+}
+
 /// A supplied vector had the wrong width.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WidthMismatch {
@@ -196,6 +472,252 @@ impl core::fmt::Display for WidthMismatch {
 }
 
 impl core::error::Error for WidthMismatch {}
+
+/// Why a per-entity query could not be answered.
+///
+/// `specs/13-multi-entity-worlds.md` 13.1 item 2 requires every accessor that
+/// implies one entity to take an entity index while the single-entity
+/// signature keeps its exact meaning. An index the world does not have is
+/// therefore a refusal of its own rather than a silently clamped or wrapped
+/// lookup — the shape of defect the audit of this file found in
+/// `limit_fractions`, where a second entity's joints overwrote the first's
+/// slots.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntityError {
+    /// The world holds no entity with that index.
+    NoSuchEntity {
+        /// Index asked for.
+        requested: usize,
+        /// Number of entities the world holds.
+        count: usize,
+    },
+    /// A dynamics stage refused the query.
+    Dynamics(CompositeError),
+}
+
+impl core::fmt::Display for EntityError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NoSuchEntity { requested, count } => {
+                write!(f, "no entity {requested}: this world holds {count}")
+            }
+            Self::Dynamics(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl core::error::Error for EntityError {}
+
+impl From<CompositeError> for EntityError {
+    fn from(e: CompositeError) -> Self {
+        Self::Dynamics(e)
+    }
+}
+
+/// Why a declared set of entity placements cannot be realised.
+///
+/// `specs/13-multi-entity-worlds.md` 13.1 item 3: "A scene that cannot satisfy
+/// a declared placement — two entities initialised in overlap beyond the
+/// contact margin, or an entity below the ground collider — MUST refuse the
+/// run by name rather than resolve it by pushing bodies apart." Every variant
+/// here is one of those refusals, named, and nothing in
+/// [`World::rest_state_at`] moves a body to make a placement work.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PlacementError {
+    /// One placement per entity was required and a different number was given.
+    EntityCountMismatch {
+        /// Entities the world holds.
+        expected: usize,
+        /// Placements supplied.
+        found: usize,
+    },
+    /// A placement held a non-finite number.
+    NotFinite {
+        /// Entity whose placement it was.
+        entity: usize,
+    },
+    /// A placement's quaternion was not a unit quaternion to
+    /// [`World::QUAT_TOLERANCE`].
+    NonUnitQuaternion {
+        /// Entity whose placement it was.
+        entity: usize,
+        /// The norm that was supplied.
+        norm: f64,
+    },
+    /// The entity has no `Free` root, so there is no placement to write: its
+    /// base is welded to the world and its pose is the model's, not a
+    /// caller's.
+    NoFreeRoot {
+        /// Entity asked to be placed.
+        entity: usize,
+    },
+    /// A placed entity reaches below the ground collider by more than the
+    /// environment class's margin.
+    BelowGround {
+        /// Entity placed.
+        entity: usize,
+        /// Height its lowest collision shape reached.
+        lowest: f64,
+        /// Height of the ground plane.
+        height: f64,
+    },
+    /// Two placed entities overlap by more than the cross-entity class's
+    /// margin.
+    EntitiesOverlap {
+        /// First entity.
+        entity_a: usize,
+        /// Second entity.
+        entity_b: usize,
+        /// Body of the first entity that overlaps.
+        body_a: usize,
+        /// Body of the second entity that overlaps.
+        body_b: usize,
+        /// Penetration depth, metres.
+        depth: f64,
+        /// Margin it had to stay within.
+        margin: f64,
+    },
+    /// A dynamics or collision stage refused the placed state.
+    Dynamics(CompositeError),
+}
+
+impl core::fmt::Display for PlacementError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::EntityCountMismatch { expected, found } => write!(
+                f,
+                "a placement is required for each of the {expected} entities, found {found}"
+            ),
+            Self::NotFinite { entity } => {
+                write!(f, "entity {entity}'s placement is not finite")
+            }
+            Self::NonUnitQuaternion { entity, norm } => write!(
+                f,
+                "entity {entity}'s placement quaternion has norm {norm}, not 1"
+            ),
+            Self::NoFreeRoot { entity } => write!(
+                f,
+                "entity {entity} has no Free root, so it cannot be placed"
+            ),
+            Self::BelowGround {
+                entity,
+                lowest,
+                height,
+            } => write!(
+                f,
+                "entity {entity} reaches {lowest} m, below the ground plane at {height} m"
+            ),
+            Self::EntitiesOverlap {
+                entity_a,
+                entity_b,
+                body_a,
+                body_b,
+                depth,
+                margin,
+            } => write!(
+                f,
+                "entities {entity_a} and {entity_b} overlap by {depth} m at bodies \
+                 {body_a} and {body_b}, beyond the {margin} m margin"
+            ),
+            Self::Dynamics(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl core::error::Error for PlacementError {}
+
+impl From<CompositeError> for PlacementError {
+    fn from(e: CompositeError) -> Self {
+        Self::Dynamics(e)
+    }
+}
+
+impl From<EntityError> for PlacementError {
+    fn from(e: EntityError) -> Self {
+        match e {
+            EntityError::NoSuchEntity { requested, count } => Self::EntityCountMismatch {
+                expected: count,
+                found: requested,
+            },
+            EntityError::Dynamics(d) => Self::Dynamics(d),
+        }
+    }
+}
+
+/// Why a velocity written in [`crate::articulated`]'s convention could not be
+/// converted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VelocityConversionError {
+    /// The supplied vector was not [`World::nv`] wide.
+    WidthMismatch {
+        /// Width the world requires.
+        expected: usize,
+        /// Width supplied.
+        found: usize,
+    },
+    /// Fewer rotations were supplied than the model has `Free` joints. The
+    /// conversion of a `Free` joint's linear velocity needs that body's world
+    /// rotation; substituting the identity for a missing one would return a
+    /// vector of the right width and the wrong meaning.
+    MissingRotations {
+        /// Rotations required, one per `Free` joint.
+        expected: usize,
+        /// Rotations supplied.
+        found: usize,
+    },
+    /// The world holds more than one entity.
+    ///
+    /// `specs/13-multi-entity-worlds.md` 13.1 item 4 keeps this conversion a
+    /// single-entity boundary: nothing about a second entity licenses a second
+    /// convention, and a caller migrating a multi-entity state from the legacy
+    /// path has to say which entity each rotation belongs to.
+    MultipleEntities {
+        /// Entities the world holds.
+        entities: usize,
+    },
+}
+
+impl core::fmt::Display for VelocityConversionError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::WidthMismatch { expected, found } => {
+                write!(f, "expected {expected} velocity entries, found {found}")
+            }
+            Self::MissingRotations { expected, found } => write!(
+                f,
+                "one rotation per Free joint is required: expected {expected}, found {found}"
+            ),
+            Self::MultipleEntities { entities } => write!(
+                f,
+                "the legacy velocity conversion is a single-entity boundary; \
+                 this world holds {entities} entities"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for VelocityConversionError {}
+
+/// The slots one entity owns in the world's actuator-indexed vectors.
+///
+/// Two spans, because the two widths are different and conflating them is how
+/// a second entity's joint limits came to overwrite the first's: an actuated
+/// joint has a slot whether or not it carries a drive, while
+/// [`World::actuator_torques`]'s `ctrl` has one entry per *declared drive*. A
+/// profile with 29 actuated joints and no declared gains has 29 slots and no
+/// drives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ActuatorSpan {
+    /// First actuated-joint slot this entity owns, as
+    /// [`World::limit_fractions`] indexes them.
+    pub slot_adr: usize,
+    /// Number of actuated-joint slots it owns.
+    pub slot_num: usize,
+    /// First drive it owns, as [`World::actuator_gains`] indexes them.
+    pub drive_adr: usize,
+    /// Number of drives it owns.
+    pub drive_num: usize,
+}
 
 /// One simulation instance.
 pub struct World {
@@ -223,11 +745,22 @@ pub struct World {
     /// nor the external layout. The mapping is therefore taken from the
     /// profile rather than inferred from an offset.
     actuated_index: Vec<Option<usize>>,
-    /// Number of actuated joints, the width of [`Self::limit_fractions`].
+    /// Number of actuated joints over every entity, the width of
+    /// [`Self::limit_fractions`].
     actuated_count: usize,
+    /// Which actuator slots and drives each entity owns, in entity order.
+    entity_actuators: Vec<ActuatorSpan>,
     ground: Option<Ground>,
-    /// Friction coefficient between two shapes of the robot.
-    pair_friction: f64,
+    /// Contact parameters of the [`PairClass::IntraEntity`] class: two shapes
+    /// of one entity. [`Self::with_pair_friction`] sets this one, which is
+    /// what it has always set.
+    intra_entity_contact: PairContact,
+    /// Contact parameters of the [`PairClass::CrossEntity`] class.
+    cross_entity_contact: PairContact,
+    /// Contact parameters of the [`PairClass::EntityEnvironment`] class. The
+    /// ground plane's friction is [`Ground::friction`] and keeps its own
+    /// meaning; the remaining knobs of a ground contact come from here.
+    entity_environment_contact: PairContact,
     options: SimOptions,
     /// Previous step's constraint forces, for warm starting.
     warm: Vec<f64>,
@@ -283,156 +816,281 @@ pub struct StepReport {
     /// silently dropped under load" against memory; this counter is what keeps
     /// the dropping from being *silent*. Zero whenever the budget is `None` or
     /// large enough.
+    ///
+    /// Exactly the sum of the three per-class counters below, kept as the sum
+    /// so that every existing reader of this field keeps its meaning
+    /// (`specs/13` 13.2 item 5).
     pub dropped_contacts: usize,
+    /// Of those, drops between two shapes of one entity (`specs/13` 13.2
+    /// item 5: "a multi-entity run SHOULD report dropped cross-entity contacts
+    /// separately from dropped intra-entity ones").
+    pub dropped_intra_entity_contacts: usize,
+    /// Of those, drops between shapes of two different entities.
+    pub dropped_cross_entity_contacts: usize,
+    /// Of those, drops between an entity and the scene, the ground plane
+    /// included.
+    pub dropped_environment_contacts: usize,
+    /// Who touched whom, one [`ContactIdentity`] per contact row of this step,
+    /// in row order, with the impulse the solver applied to that row
+    /// (`specs/13-multi-entity-worlds.md` 13.2 item 4).
+    ///
+    /// Entry `i` describes row `i` of the step's constraint problem, because
+    /// [`World::build_rows`] emits every contact row before any limit row and
+    /// no equality row exists; its length is therefore the number of contact
+    /// rows, which is **not** [`Self::contacts`] — that counts contact
+    /// *points*, and a `condim` 3 point is four rows. [`ContactIdentity::
+    /// first_row`] and [`ContactIdentity::row_count`] group the rows of one
+    /// point.
+    ///
+    /// Empty for a step with no contact, and the only field here that is not a
+    /// scalar summary: it is the record `SPECS.md` Section 9.8.5's hit
+    /// attribution is built on, reported and used by nothing in this crate.
+    /// Under Runge-Kutta it describes the **first** stage, which is the state
+    /// the step began at, for the same reason [`Self::rows`] does.
+    pub contact_identity: Vec<ContactIdentity>,
 }
 
 impl World {
+    /// Tolerance a placement quaternion's norm must meet in
+    /// [`Self::rest_state_at`]: `|norm - 1| <= 1e-9`.
+    ///
+    /// Why this number. A quaternion a caller computed — from an axis and an
+    /// angle, or by composing a few rotations — carries round-off of order a
+    /// few times `f64::EPSILON` (2.2e-16) per operation, so even a few hundred
+    /// compositions stay seven orders of magnitude inside this bound. Every
+    /// way of getting it actually wrong is far outside it: an unnormalised
+    /// axis-angle vector, a scaled quaternion, a quaternion with a component
+    /// in the wrong slot, or the all-zero quaternion a `Default` leaves
+    /// behind. The tolerance therefore refuses mistakes and admits arithmetic,
+    /// and it is stated here rather than chosen inline.
+    ///
+    /// It is deliberately much tighter than `composite::MINVAL`, which is the
+    /// point below which the position stage substitutes the identity rotation:
+    /// that substitution is the silent resolution 13.1 item 3 forbids, and
+    /// this check runs before it can happen.
+    pub const QUAT_TOLERANCE: f64 = 1e-9;
+
     /// Builds a world from a validated profile.
     ///
     /// Assumes `profile.validate()` has passed.
+    ///
+    /// Exactly `World::from_profiles(&[profile], options)`: one entity is the
+    /// one-entity case of the general constructor rather than a second code
+    /// path, which is how `specs/13-multi-entity-worlds.md` item 1 of "Done
+    /// when" ("a one-entity scene compiles to a model that is bitwise
+    /// identical to the present single-entity path") is met by construction
+    /// instead of by comparison.
     #[must_use]
     pub fn from_profile(profile: &RobotProfile, options: SimOptions) -> Self {
-        let model = CompositeModel::from_profile(profile);
-        let order = profile.topological_link_order();
+        Self::from_profiles(&[profile], options)
+    }
+
+    /// Builds one world holding several entities, in the given order.
+    ///
+    /// `SPECS.md` Section 9.8.1 item 5 (`TODO(ME-05)`) and
+    /// `specs/13-multi-entity-worlds.md` 13.1: the entities share one `q`/`qd`
+    /// pair, one mass matrix, one collision problem and one constraint solve,
+    /// and each owns a contiguous span of all of them
+    /// ([`crate::composite::EntitySpan`], recorded by
+    /// [`CompositeModel::from_profiles`]).
+    ///
+    /// Every per-body array this function fills is filled **per entity at that
+    /// entity's own body offset**, taken from the entity's span. The offset
+    /// cannot come from the enumeration of one profile's link order, which is
+    /// what the single-entity version did: `topological_link_order()` restarts
+    /// at zero for each profile while the composite body indices do not, so
+    /// the second entity's limits, efforts, collision shapes and drives would
+    /// land on the first entity's bodies.
+    ///
+    /// A placement is not applied here: per 13.1 item 3 the compiled bodies
+    /// are placement-independent and a placement enters as the root body's
+    /// initial `q`, through [`Self::rest_state_at`].
+    ///
+    /// # Panics
+    ///
+    /// If `profiles` is empty, or if two profiles declare different gravity:
+    /// both are [`CompositeModel::from_profiles`]'s panics, and a caller
+    /// composing a scene is expected to have refused them by name already.
+    #[must_use]
+    pub fn from_profiles(profiles: &[&RobotProfile], options: SimOptions) -> Self {
+        let model = CompositeModel::from_profiles(profiles);
+        let body_count = model.bodies.len();
         let mut shapes = Vec::new();
         let mut hulls: Vec<Vec<[f64; 3]>> = Vec::new();
         let mut hull_topos: Vec<Option<collision::HullTopology>> = Vec::new();
-        let mut limits = vec![None; model.bodies.len()];
-        let mut effort = vec![0.0; model.bodies.len()];
-        let mut actuated_index: Vec<Option<usize>> = vec![None; model.bodies.len()];
-        // The joint name attaching each body, by internal body index, so an
-        // actuator can be matched to the degree of freedom it drives.
-        let mut order_names: Vec<robot_types::ids::Name> = Vec::with_capacity(model.bodies.len());
-        let actuated_order: Vec<_> = profile.actuated_joints().map(|j| j.id).collect();
-        let actuated_count = actuated_order.len();
+        let mut limits = vec![None; body_count];
+        let mut effort = vec![0.0; body_count];
+        let mut actuated_index: Vec<Option<usize>> = vec![None; body_count];
+        let mut entity_actuators: Vec<ActuatorSpan> = Vec::with_capacity(profiles.len());
+        let mut drives = Vec::new();
+        let mut actuated_count = 0usize;
         let mut unmodelled = 0usize;
 
-        for (index, link_id) in order.into_iter().skip(1).enumerate() {
-            let link = profile
-                .link(link_id)
-                .expect("link exists in a validated profile");
-            let joint = profile
-                .parent_joint_of(link_id)
-                .expect("every non-root link has a parent joint");
-            effort[index] = joint.limits.effort.value();
-            actuated_index[index] = actuated_order.iter().position(|id| *id == joint.id);
-            order_names.push(joint.name.clone());
-            limits[index] = match (joint.kind, joint.limits.position) {
-                (JointKind::Revolute | JointKind::Prismatic, Some(range)) => {
-                    Some((range.lo.value(), range.hi.value()))
-                }
-                _ => None,
-            };
-            for shape in &link.collision {
-                let primitive = match &shape.geometry {
-                    // A reduced hull is a convex shape the narrow phase can
-                    // contact, through the same support query every other
-                    // primitive answers. A raw, unreduced mesh is not convex
-                    // and must not reach a convex-convex routine
-                    // (`specs/07` item 2), so it stays uncounted.
-                    CollisionGeometry::ConvexHull { points, .. } => {
-                        let verts: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
-                        hull_topos.push(
-                            robot_model::hull::hull_faces(&verts).and_then(|faces| {
-                                collision::HullTopology::try_build(&verts, &faces)
-                            }),
-                        );
-                        hulls.push(verts);
-                        Some(ShapeGeom::Hull(hulls.len() - 1))
+        for (entity, profile) in profiles.iter().enumerate() {
+            let span = *model
+                .entity(entity)
+                .expect("from_profiles compiles one span per profile");
+            // The entity's own first body index. Body `local` of this
+            // profile's topological order is composite body
+            // `span.body_adr + local`, because `CompositeModel::from_profiles`
+            // appends each compiled tree whole and in order.
+            let body_base = span.body_adr;
+            let order = profile.topological_link_order();
+            // The joint name attaching each of this entity's bodies, in that
+            // same local order, so an actuator can be matched to the degree of
+            // freedom it drives.
+            let mut order_names: Vec<robot_types::ids::Name> = Vec::with_capacity(span.body_num);
+            let actuated_order: Vec<_> = profile.actuated_joints().map(|j| j.id).collect();
+            let slot_adr = actuated_count;
+            actuated_count += actuated_order.len();
+            let drive_adr = drives.len();
+
+            for (local, link_id) in order.into_iter().skip(1).enumerate() {
+                let index = body_base + local;
+                let link = profile
+                    .link(link_id)
+                    .expect("link exists in a validated profile");
+                let joint = profile
+                    .parent_joint_of(link_id)
+                    .expect("every non-root link has a parent joint");
+                effort[index] = joint.limits.effort.value();
+                // The slot is this entity's own slot space, shifted past the
+                // entities before it, so two entities compiled from one source
+                // layer do not share slots.
+                actuated_index[index] = actuated_order
+                    .iter()
+                    .position(|id| *id == joint.id)
+                    .map(|local_slot| slot_adr + local_slot);
+                order_names.push(joint.name.clone());
+                limits[index] = match (joint.kind, joint.limits.position) {
+                    (JointKind::Revolute | JointKind::Prismatic, Some(range)) => {
+                        Some((range.lo.value(), range.hi.value()))
                     }
-                    CollisionGeometry::Sphere { radius } => {
-                        Some(ShapeGeom::Closed(Primitive::Sphere { radius: *radius }))
-                    }
-                    CollisionGeometry::Box { half_extents } => {
-                        Some(ShapeGeom::Closed(Primitive::Box {
-                            half: [half_extents.x, half_extents.y, half_extents.z],
-                        }))
-                    }
-                    CollisionGeometry::Cylinder { radius, length } => {
-                        Some(ShapeGeom::Closed(Primitive::Cylinder {
-                            radius: *radius,
-                            half_height: 0.5 * length,
-                        }))
-                    }
-                    CollisionGeometry::Mesh { .. } => None,
+                    _ => None,
                 };
-                match primitive {
-                    Some(geom) => {
-                        let q = shape.pose.rotation;
-                        let c = shape.pose.translation;
-                        let r = crate::spatial::rotation_from_quat(q.w, q.x, q.y, q.z);
-                        shapes.push(Shape {
-                            body: index,
-                            geom,
-                            rotation: [[r[0], r[1], r[2]], [r[3], r[4], r[5]], [r[6], r[7], r[8]]],
-                            translation: [c.x, c.y, c.z],
-                            contype: 1,
-                            conaffinity: 1,
-                        });
+                for shape in &link.collision {
+                    let primitive = match &shape.geometry {
+                        // A reduced hull is a convex shape the narrow phase can
+                        // contact, through the same support query every other
+                        // primitive answers. A raw, unreduced mesh is not convex
+                        // and must not reach a convex-convex routine
+                        // (`specs/07` item 2), so it stays uncounted.
+                        CollisionGeometry::ConvexHull { points, .. } => {
+                            let verts: Vec<[f64; 3]> =
+                                points.iter().map(|p| [p.x, p.y, p.z]).collect();
+                            hull_topos.push(robot_model::hull::hull_faces(&verts).and_then(
+                                |faces| collision::HullTopology::try_build(&verts, &faces),
+                            ));
+                            hulls.push(verts);
+                            Some(ShapeGeom::Hull(hulls.len() - 1))
+                        }
+                        CollisionGeometry::Sphere { radius } => {
+                            Some(ShapeGeom::Closed(Primitive::Sphere { radius: *radius }))
+                        }
+                        CollisionGeometry::Box { half_extents } => {
+                            Some(ShapeGeom::Closed(Primitive::Box {
+                                half: [half_extents.x, half_extents.y, half_extents.z],
+                            }))
+                        }
+                        CollisionGeometry::Cylinder { radius, length } => {
+                            Some(ShapeGeom::Closed(Primitive::Cylinder {
+                                radius: *radius,
+                                half_height: 0.5 * length,
+                            }))
+                        }
+                        CollisionGeometry::Mesh { .. } => None,
+                    };
+                    match primitive {
+                        Some(geom) => {
+                            let q = shape.pose.rotation;
+                            let c = shape.pose.translation;
+                            let r = crate::spatial::rotation_from_quat(q.w, q.x, q.y, q.z);
+                            shapes.push(Shape {
+                                body: index,
+                                entity: Some(entity),
+                                geom,
+                                rotation: [
+                                    [r[0], r[1], r[2]],
+                                    [r[3], r[4], r[5]],
+                                    [r[6], r[7], r[8]],
+                                ],
+                                translation: [c.x, c.y, c.z],
+                                contype: 1,
+                                conaffinity: 1,
+                            });
+                        }
+                        None => unmodelled += 1,
                     }
-                    None => unmodelled += 1,
                 }
             }
+
+            // The entity's own actuators. A profile that declares none, or
+            // declares zero gains (as `placeholder_actuator` does for a URDF
+            // import, which carries no actuator metadata at all), yields no
+            // drives, and `actuator_torques` then applies nothing -- which is
+            // the honest outcome rather than a fabricated default.
+            for actuator in &profile.actuators {
+                let Some(gains) = actuator.gains else {
+                    continue;
+                };
+                if gains.kp == 0.0 && gains.kd == 0.0 {
+                    continue;
+                }
+                let Some(joint) = profile.joints.iter().find(|j| j.id == actuator.joint) else {
+                    continue;
+                };
+                // Locate the body this joint attaches, by name, within this
+                // entity's own bodies, and take its internal addresses.
+                let Some(body) = order_names
+                    .iter()
+                    .position(|name| *name == joint.name)
+                    .map(|local| &model.bodies[body_base + local])
+                else {
+                    continue;
+                };
+                if body.dof_num != 1 || body.qpos_num != 1 {
+                    continue;
+                }
+                drives.push(Drive {
+                    dof: body.dof_adr,
+                    qpos: body.qpos_adr,
+                    kp: gains.kp,
+                    kd: gains.kd,
+                    force_limit: joint.limits.effort.value(),
+                    ratio: actuator.transmission.ratio,
+                    efficiency_loss: actuator.transmission.efficiency_loss,
+                    ctrl_range: joint.limits.position.map(|r| (r.lo.value(), r.hi.value())),
+                });
+            }
+
+            entity_actuators.push(ActuatorSpan {
+                slot_adr,
+                slot_num: actuated_order.len(),
+                drive_adr,
+                drive_num: drives.len() - drive_adr,
+            });
         }
 
-        let mut weld: Vec<usize> = (0..model.bodies.len()).collect();
-        for i in 0..model.bodies.len() {
+        let mut weld: Vec<usize> = (0..body_count).collect();
+        for i in 0..body_count {
             if model.bodies[i].dof_num == 0 {
                 if let Some(p) = model.bodies[i].parent {
                     weld[i] = weld[p];
                 }
             }
         }
-        let weld_parent: Vec<Option<usize>> = (0..model.bodies.len())
+        let weld_parent: Vec<Option<usize>> = (0..body_count)
             .map(|i| model.bodies[weld[i]].parent.map(|p| weld[p]))
             .collect();
 
-        // The model's own actuators. A profile that declares none, or declares
-        // zero gains (as `placeholder_actuator` does for a URDF import, which
-        // carries no actuator metadata at all), yields no drives, and
-        // `actuator_torques` then applies nothing -- which is the honest
-        // outcome rather than a fabricated default.
-        let mut drives = Vec::new();
-        for actuator in &profile.actuators {
-            let Some(gains) = actuator.gains else {
-                continue;
-            };
-            if gains.kp == 0.0 && gains.kd == 0.0 {
-                continue;
-            }
-            let Some(joint) = profile.joints.iter().find(|j| j.id == actuator.joint) else {
-                continue;
-            };
-            // Locate the body this joint attaches, by name, and take its
-            // internal addresses.
-            let Some(body) = order_names
-                .iter()
-                .position(|name| *name == joint.name)
-                .map(|index| &model.bodies[index])
-            else {
-                continue;
-            };
-            if body.dof_num != 1 || body.qpos_num != 1 {
-                continue;
-            }
-            drives.push(Drive {
-                dof: body.dof_adr,
-                qpos: body.qpos_adr,
-                kp: gains.kp,
-                kd: gains.kd,
-                force_limit: joint.limits.effort.value(),
-                ratio: actuator.transmission.ratio,
-                efficiency_loss: actuator.transmission.efficiency_loss,
-                ctrl_range: joint.limits.position.map(|r| (r.lo.value(), r.hi.value())),
-            });
-        }
-
+        let class = PairContact::from_options(&options);
         Self {
             hulls,
             hull_topos,
             drives,
             actuated_index,
             actuated_count,
+            entity_actuators,
             model,
             shapes,
             weld,
@@ -440,7 +1098,9 @@ impl World {
             limits,
             effort,
             ground: None,
-            pair_friction: 0.0,
+            intra_entity_contact: class,
+            cross_entity_contact: class,
+            entity_environment_contact: class,
             options,
             warm: Vec::new(),
             unmodelled,
@@ -460,10 +1120,67 @@ impl World {
     /// previous pipeline could not give a link-against-link contact friction at
     /// all (Appendix D M-10), so defaulting it to a non-zero value would change
     /// behaviour without a model to justify the number.
+    /// Sets the friction coefficient between two shapes of **one** entity:
+    /// the [`PairClass::IntraEntity`] class.
+    ///
+    /// Zero by default, which is deliberate rather than an oversight: the
+    /// previous pipeline could not give a link-against-link contact friction at
+    /// all (Appendix D M-10), so defaulting it to a non-zero value would change
+    /// behaviour without a model to justify the number.
+    ///
+    /// It is the intra-entity class and nothing else, which
+    /// `specs/13-multi-entity-worlds.md` 13.2 item 2 requires in those words:
+    /// "The present `World::with_pair_friction` is a single intra-entity
+    /// scalar and MUST NOT silently become the cross-entity value." Use
+    /// [`Self::with_cross_entity_friction`] for that, and note that it too
+    /// starts at zero, so two robots strike each other frictionlessly until a
+    /// declared value says otherwise.
     #[must_use]
     pub fn with_pair_friction(mut self, mu: f64) -> Self {
-        self.pair_friction = mu;
+        self.intra_entity_contact.friction = mu;
         self
+    }
+
+    /// Sets the friction coefficient between shapes of two **different**
+    /// entities: the [`PairClass::CrossEntity`] class.
+    ///
+    /// Zero by default, for the same reason the intra-entity value is: this
+    /// crate has no measurement of a robot-against-robot friction coefficient,
+    /// and the pair-class model itself is open as Appendix B S-14. A zero here
+    /// is honest and visible; silently reusing
+    /// [`Self::with_pair_friction`]'s number would be neither.
+    #[must_use]
+    pub fn with_cross_entity_friction(mut self, mu: f64) -> Self {
+        self.cross_entity_contact.friction = mu;
+        self
+    }
+
+    /// Sets every contact parameter of one [`PairClass`].
+    ///
+    /// The per-class resolution 13.2 item 2 asks for, in full: friction,
+    /// `condim`, `solref`, `solimp` and the detection margin. Each class
+    /// starts at the run's [`SimOptions`] values with zero friction, so a
+    /// world that calls this for no class builds exactly the rows it would
+    /// have built before classes existed.
+    #[must_use]
+    pub fn with_pair_contact(mut self, class: PairClass, params: PairContact) -> Self {
+        *match class {
+            PairClass::IntraEntity => &mut self.intra_entity_contact,
+            PairClass::CrossEntity => &mut self.cross_entity_contact,
+            PairClass::EntityEnvironment => &mut self.entity_environment_contact,
+        } = params;
+        self
+    }
+
+    /// The contact parameters in force for one [`PairClass`], so a run can
+    /// record what it resolved rather than what it assumed.
+    #[must_use]
+    pub fn pair_contact(&self, class: PairClass) -> PairContact {
+        match class {
+            PairClass::IntraEntity => self.intra_entity_contact,
+            PairClass::CrossEntity => self.cross_entity_contact,
+            PairClass::EntityEnvironment => self.entity_environment_contact,
+        }
     }
 
     /// Width of a position vector.
@@ -519,6 +1236,140 @@ impl World {
         }
     }
 
+    /// The rest state with each entity's root placed where the caller says.
+    ///
+    /// One `[tx, ty, tz, qw, qx, qy, qz]` per entity, in the world's entity
+    /// order, written into that entity's root `Free` joint's own
+    /// `qpos_adr..qpos_adr + 7`. Every other coordinate is
+    /// [`Self::rest_state`]'s: zero, with any non-root `Free` joint's
+    /// quaternion at the identity.
+    ///
+    /// This is `specs/13-multi-entity-worlds.md` 13.1 item 3. The placement
+    /// enters as the root body's initial `q` and not as a change to the
+    /// compiled model, and a placement that cannot be satisfied is **refused
+    /// by name** rather than resolved: nothing here pushes a body out of an
+    /// overlap or lifts one off the floor. The five refusals are
+    /// [`PlacementError::EntityCountMismatch`], [`PlacementError::NotFinite`],
+    /// [`PlacementError::NonUnitQuaternion`], [`PlacementError::BelowGround`]
+    /// and [`PlacementError::EntitiesOverlap`], plus
+    /// [`PlacementError::NoFreeRoot`] for an entity whose base is welded to
+    /// the world and so has no placement to write.
+    ///
+    /// The overlap test is the world's own broad and narrow phase at the
+    /// placed state — the same `spheres_apart`/`aabbs_apart` rejection and the
+    /// same convex-pair query `Self::build_rows` runs, through the one shared
+    /// `Self::narrow_phase` — so a scene that this function accepts and a
+    /// scene that the first step finds in contact are decided by the same
+    /// geometry, not by a second collision path that could disagree with it.
+    ///
+    /// # Errors
+    ///
+    /// Any [`PlacementError`]. [`PlacementError::Dynamics`] carries whatever
+    /// the position stage reports about the placed state.
+    pub fn rest_state_at(&self, placements: &[[f64; 7]]) -> Result<State, PlacementError> {
+        if placements.len() != self.entity_count() {
+            return Err(PlacementError::EntityCountMismatch {
+                expected: self.entity_count(),
+                found: placements.len(),
+            });
+        }
+        let mut q = self.rest_state().q;
+        for (entity, placement) in placements.iter().enumerate() {
+            if placement.iter().any(|v| !v.is_finite()) {
+                return Err(PlacementError::NotFinite { entity });
+            }
+            let norm = (placement[3] * placement[3]
+                + placement[4] * placement[4]
+                + placement[5] * placement[5]
+                + placement[6] * placement[6])
+                .sqrt();
+            if (norm - 1.0).abs() > Self::QUAT_TOLERANCE {
+                return Err(PlacementError::NonUnitQuaternion { entity, norm });
+            }
+            let adr = self
+                .free_root_of(entity)
+                .ok_or(PlacementError::NoFreeRoot { entity })?
+                .qpos_adr;
+            q[adr..adr + 7].copy_from_slice(placement);
+        }
+
+        // Both remaining refusals are read off the placed state, so they are
+        // checked after every placement is written rather than one entity at a
+        // time: an entity is not below the floor or inside another entity until
+        // all of them are where they were asked to be.
+        if let Some(ground) = self.ground {
+            let margin = self.entity_environment_contact.margin;
+            for entity in 0..self.entity_count() {
+                let Some(lowest) = self.lowest_contact_height_of(entity, &q)? else {
+                    continue;
+                };
+                if lowest < ground.height - margin {
+                    return Err(PlacementError::BelowGround {
+                        entity,
+                        lowest,
+                        height: ground.height,
+                    });
+                }
+            }
+        }
+        self.refuse_cross_entity_overlap(&q)?;
+        Ok(State {
+            qd: vec![0.0; self.model.nv()],
+            q,
+        })
+    }
+
+    /// The first `Free` body of `entity`, which is the body a placement is
+    /// written into and the body [`WorldEnv::push_base_of`] pushes.
+    ///
+    /// "First" rather than "the root" because that is what the single-entity
+    /// path has always meant by the floating base, and a profile may declare
+    /// more than one `Free` joint (two free bodies in one tree). For every
+    /// floating-base fixture in this workspace the first is the root.
+    fn free_root_of(&self, entity: usize) -> Option<&crate::composite::CompositeBody> {
+        let span = self.model.entity(entity)?;
+        self.model.bodies[span.body_adr..span.body_adr + span.body_num]
+            .iter()
+            .find(|b| b.kind == JointKind::Free)
+    }
+
+    /// Refuses a state in which two entities overlap beyond the cross-entity
+    /// class's margin (13.1 item 3's second case).
+    fn refuse_cross_entity_overlap(&self, q: &[f64]) -> Result<(), PlacementError> {
+        if self.entity_count() < 2 {
+            return Ok(());
+        }
+        let margin = self.cross_entity_contact.margin;
+        let pos = composite::position(&self.model, q)?;
+        for (i, a) in self.shapes.iter().enumerate() {
+            for b in &self.shapes[i + 1..] {
+                if self.pair_can_collide(a, b) != Some(PairClass::CrossEntity) {
+                    continue;
+                }
+                let pa = self.place(a, &pos);
+                let pb = self.place(b, &pos);
+                if collision::spheres_apart(&pa, &pb, margin)
+                    || collision::aabbs_apart(&pa, &pb, margin)
+                {
+                    continue;
+                }
+                for c in self.narrow_phase(&pa, &pb) {
+                    if c.depth > margin {
+                        return Err(PlacementError::EntitiesOverlap {
+                            entity_a: a.entity.unwrap_or(0),
+                            entity_b: b.entity.unwrap_or(0),
+                            body_a: a.body,
+                            body_b: b.body,
+                            depth: c.depth,
+                            margin,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Converts a velocity vector written in [`crate::articulated`]'s
     /// convention into this one.
     ///
@@ -526,29 +1377,55 @@ impl World {
     /// first and keeps both halves in the body frame, while this path stores
     /// world-frame linear first and body-frame angular second. `rotation` is
     /// the free body's world rotation, row-major, which the caller has from
-    /// its own kinematics.
+    /// its own kinematics, one entry per `Free` joint in model order.
     ///
     /// Provided so a caller migrating between the two paths converts
     /// deliberately rather than passing a vector that happens to have the right
     /// width and the wrong meaning.
-    #[must_use]
-    pub fn from_articulated_velocity(&self, legacy: &[f64], rotation: &[[f64; 9]]) -> Vec<f64> {
-        let mut out = legacy.to_vec();
-        for (free_index, body) in self
+    ///
+    /// # Errors
+    ///
+    /// [`VelocityConversionError::MultipleEntities`] on a multi-entity world:
+    /// `specs/13-multi-entity-worlds.md` 13.1 item 4 keeps this conversion a
+    /// single-entity boundary. [`VelocityConversionError::WidthMismatch`] on a
+    /// vector that is not [`Self::nv`] wide, and
+    /// [`VelocityConversionError::MissingRotations`] when fewer rotations are
+    /// supplied than the model has `Free` joints — which this function used to
+    /// answer by substituting the identity rotation, returning a vector of the
+    /// right width whose free-joint entries meant something the caller never
+    /// asked for.
+    pub fn from_articulated_velocity(
+        &self,
+        legacy: &[f64],
+        rotation: &[[f64; 9]],
+    ) -> Result<Vec<f64>, VelocityConversionError> {
+        if self.entity_count() > 1 {
+            return Err(VelocityConversionError::MultipleEntities {
+                entities: self.entity_count(),
+            });
+        }
+        if legacy.len() != self.model.nv() {
+            return Err(VelocityConversionError::WidthMismatch {
+                expected: self.model.nv(),
+                found: legacy.len(),
+            });
+        }
+        let free: Vec<&crate::composite::CompositeBody> = self
             .model
             .bodies
             .iter()
             .filter(|b| b.kind == JointKind::Free)
-            .enumerate()
-        {
+            .collect();
+        if rotation.len() < free.len() {
+            return Err(VelocityConversionError::MissingRotations {
+                expected: free.len(),
+                found: rotation.len(),
+            });
+        }
+        let mut out = legacy.to_vec();
+        for (free_index, body) in free.iter().enumerate() {
             let a = body.dof_adr;
-            if a + 6 > legacy.len() {
-                break;
-            }
-            let r = rotation
-                .get(free_index)
-                .copied()
-                .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+            let r = rotation[free_index];
             // Legacy layout: angular 0..3, body-local linear 3..6.
             let omega = [legacy[a], legacy[a + 1], legacy[a + 2]];
             let v_local = [legacy[a + 3], legacy[a + 4], legacy[a + 5]];
@@ -560,26 +1437,42 @@ impl World {
             out[a + 4] = omega[1];
             out[a + 5] = omega[2];
         }
-        out
+        Ok(out)
     }
 
-    /// Whether a pair of collision shapes may generate a contact
-    /// (`03` sections 2.1 and 2.5).
-    fn pair_can_collide(&self, a: &Shape, b: &Shape) -> bool {
+    /// Which [`PairClass`] a pair of collision shapes falls in, or `None` when
+    /// the pair filter excludes it (`03` sections 2.1 and 2.5, and
+    /// `specs/13-multi-entity-worlds.md` 13.2 item 1).
+    ///
+    /// The four filter rules are unchanged and are applied to every class
+    /// before it is named, so a one-entity world admits exactly the pairs it
+    /// admitted when this function returned a `bool`. Across two trees three
+    /// of them cannot fire — two bodies of different trees never share a weld
+    /// body and neither is the other's weld parent — which is precisely why
+    /// the previous `true` return was an unclassified cross-entity pair that
+    /// then took the intra-entity friction scalar.
+    fn pair_can_collide(&self, a: &Shape, b: &Shape) -> Option<PairClass> {
         if (a.contype & b.conaffinity) == 0 && (b.contype & a.conaffinity) == 0 {
-            return false;
+            return None;
         }
         let (wa, wb) = (self.weld[a.body], self.weld[b.body]);
         if wa == wb {
-            return false;
+            return None;
         }
         if self.model.bodies[wa].dof_num == 0 && self.model.bodies[wb].dof_num == 0 {
-            return false;
+            return None;
         }
         if self.weld_parent[a.body] == Some(wb) || self.weld_parent[b.body] == Some(wa) {
-            return false;
+            return None;
         }
-        true
+        match (a.entity, b.entity) {
+            (Some(x), Some(y)) if x == y => Some(PairClass::IntraEntity),
+            (Some(_), Some(_)) => Some(PairClass::CrossEntity),
+            // Two scene colliders are both static scenery; a contact between
+            // them would carry no entity and move nothing.
+            (None, None) => None,
+            _ => Some(PairClass::EntityEnvironment),
+        }
     }
 
     /// The world placement of a shape.
@@ -610,12 +1503,47 @@ impl World {
         }
     }
 
+    /// The narrow phase for one placed pair: the exact box-box manifold where
+    /// both shapes are boxes, and the signed-volume proximity query otherwise.
+    ///
+    /// One function because `specs/13` 13.2 item 3 claims a cross-entity
+    /// contact needs no new shape pair, and [`Self::rest_state_at`]'s overlap
+    /// refusal has to be decided by the same geometry that the step itself
+    /// will see. Two copies of this dispatch could disagree, and the one that
+    /// disagreed would be the one deciding whether a scene is allowed to run.
+    fn narrow_phase(&self, pa: &Placed<'_>, pb: &Placed<'_>) -> Vec<collision::Contact> {
+        match (pa.shape, pb.shape) {
+            (Primitive::Box { .. }, Primitive::Box { .. }) => {
+                collision::box_box_contacts(pa, pb).unwrap_or_default()
+            }
+            _ => match collision::proximity_with(pa, pb, self.options.ccd) {
+                Proximity::Overlap(c) => vec![c],
+                Proximity::Apart { .. } => Vec::new(),
+            },
+        }
+    }
+
     /// Builds every constraint row at the current state.
     ///
-    /// The second return is the number of contact points discarded because the
+    /// The second return is the contact points discarded because the
     /// [`crate::options::SimOptions::contact_slots`] budget was exhausted
     /// (`specs/09` section 12.1): the budget is enforced here, where contacts
     /// are born, and the count is reported rather than the drop being silent.
+    /// It is counted per [`PairClass`], because the budget is now shared
+    /// between entities (`specs/13` 13.2 item 5).
+    ///
+    /// Each contact's friction, `condim`, impedance and margin are resolved
+    /// from its own pair class ([`Self::pair_contact`], 13.2 item 2) rather
+    /// than from one world-wide scalar.
+    ///
+    /// The third return is the identity of every contact row built here, one
+    /// [`ContactIdentity`] per contact row in row order, which is what
+    /// `specs/13` 13.2 item 4 requires and what no [`Row`] can carry under
+    /// FR-6. Its impulse fields are left at zero and filled by
+    /// [`Self::accel_at`] once the solver has run, because the impulse is the
+    /// solver's own and cannot be known here. Every contact row precedes every
+    /// limit row, and no equality row is built, so record `i` describes row `i`
+    /// of the returned [`Row`] list.
     fn build_rows(
         &self,
         q: &[f64],
@@ -623,100 +1551,159 @@ impl World {
         cvel: &[[f64; 6]],
         cdof_dot: &[[f64; 6]],
         qd: &[f64],
-    ) -> Result<(Vec<Row>, usize), CompositeError> {
+    ) -> Result<(Vec<Row>, Vec<ContactIdentity>, DroppedContacts), CompositeError> {
         let o = &self.options;
         let mut rows = Vec::new();
+        let mut identity: Vec<ContactIdentity> = Vec::new();
         let slot_budget = o.contact_slots.unwrap_or(usize::MAX);
         let mut slots_used = 0usize;
-        let mut dropped = 0usize;
+        let mut dropped = DroppedContacts::default();
 
-        // Ground contacts.
+        // Ground contacts. The plane is scenery, so a shape against it is the
+        // entity-against-environment class; its friction is the plane's own
+        // declared `Ground::friction` and the remaining knobs are the class's,
+        // which start at the run options' values.
         if let Some(g) = self.ground {
-            for s in &self.shapes {
+            let p = self.entity_environment_contact;
+            for (shape_a, s) in self.shapes.iter().enumerate() {
                 let placed = self.place(s, pos);
-                for (point, radius) in collision::plane_contact_points(&placed, 0) {
-                    let depth = g.height + radius - point[2];
-                    if depth <= -o.margin {
+                for sample in collision::plane_contact_points(&placed, 0) {
+                    // The row goes at the midpoint of the two witnesses, which
+                    // is the example's contact position (Appendix D M-29,
+                    // `collision::Contact::point`); the shape's own surface,
+                    // which this branch used to pass, sits `depth/2` below it.
+                    let c = collision::plane_sample_contact(sample, g.height);
+                    let depth = c.depth;
+                    if depth <= -p.margin {
                         continue;
                     }
                     if slots_used >= slot_budget {
-                        dropped += 1;
+                        dropped.environment += 1;
                         continue;
                     }
                     slots_used += 1;
-                    // The contact point is on the shape's surface.
-                    let surface = [point[0], point[1], point[2] - radius];
+                    let at = c.point();
+                    let first_row = rows.len();
                     solver::contact_rows(
                         &self.model,
                         pos,
                         cvel,
                         cdof_dot,
                         qd,
-                        surface,
-                        [0.0, 0.0, 1.0],
+                        at,
+                        c.normal,
                         depth,
                         s.body,
                         None,
-                        o.condim,
+                        p.condim,
                         solver::sliding_friction(g.friction),
-                        o.solref,
-                        o.solimp,
-                        o.margin,
+                        p.solref,
+                        p.solimp,
+                        p.margin,
                         &mut rows,
                     )?;
+                    // The plane is scenery: it carries no entity, no body and
+                    // no shape index, which is how 13.2 item 4's "the
+                    // environment" side reads in this record.
+                    push_identity(
+                        &mut identity,
+                        &rows,
+                        first_row,
+                        ContactFacts {
+                            class: PairClass::EntityEnvironment,
+                            entity_a: s.entity,
+                            body_a: s.body,
+                            shape_a,
+                            entity_b: None,
+                            body_b: None,
+                            shape_b: None,
+                            point: at,
+                            witness_a: c.point_a,
+                            witness_b: c.point_b,
+                            normal: c.normal,
+                            depth,
+                            relative_velocity: point_velocity(pos, cvel, s.body, at),
+                        },
+                    );
                 }
             }
         }
 
         // Shape-pair contacts, behind the broad phase and the pair filter.
         for (i, a) in self.shapes.iter().enumerate() {
-            for b in &self.shapes[i + 1..] {
-                if !self.pair_can_collide(a, b) {
+            for (shape_b, b) in self.shapes.iter().enumerate().skip(i + 1) {
+                let Some(class) = self.pair_can_collide(a, b) else {
                     continue;
-                }
+                };
+                let p = self.pair_contact(class);
                 let pa = self.place(a, pos);
                 let pb = self.place(b, pos);
-                if collision::spheres_apart(&pa, &pb, o.margin)
-                    || collision::aabbs_apart(&pa, &pb, o.margin)
+                if collision::spheres_apart(&pa, &pb, p.margin)
+                    || collision::aabbs_apart(&pa, &pb, p.margin)
                 {
                     continue;
                 }
-                let contacts: Vec<collision::Contact> = match (pa.shape, pb.shape) {
-                    (Primitive::Box { .. }, Primitive::Box { .. }) => {
-                        collision::box_box_contacts(&pa, &pb).unwrap_or_default()
-                    }
-                    _ => match collision::proximity_with(&pa, &pb, o.ccd) {
-                        Proximity::Overlap(c) => vec![c],
-                        Proximity::Apart { .. } => Vec::new(),
-                    },
-                };
-                for c in contacts {
-                    if c.depth <= -o.margin {
+                for c in self.narrow_phase(&pa, &pb) {
+                    if c.depth <= -p.margin {
                         continue;
                     }
                     if slots_used >= slot_budget {
-                        dropped += 1;
+                        match class {
+                            PairClass::IntraEntity => dropped.intra_entity += 1,
+                            PairClass::CrossEntity => dropped.cross_entity += 1,
+                            PairClass::EntityEnvironment => dropped.environment += 1,
+                        }
                         continue;
                     }
                     slots_used += 1;
+                    // The row goes at the midpoint of the two witnesses, not at
+                    // the witness on whichever shape the pair loop reached
+                    // first (Appendix D M-29, `collision::Contact::point`).
+                    let at = c.point();
+                    let first_row = rows.len();
                     solver::contact_rows(
                         &self.model,
                         pos,
                         cvel,
                         cdof_dot,
                         qd,
-                        c.point_a,
+                        at,
                         c.normal,
                         c.depth,
                         a.body,
                         Some(b.body),
-                        o.condim,
-                        solver::sliding_friction(self.pair_friction),
-                        o.solref,
-                        o.solimp,
-                        o.margin,
+                        p.condim,
+                        solver::sliding_friction(p.friction),
+                        p.solref,
+                        p.solimp,
+                        p.margin,
                         &mut rows,
                     )?;
+                    let rel = {
+                        let va = point_velocity(pos, cvel, a.body, at);
+                        let vb = point_velocity(pos, cvel, b.body, at);
+                        [va[0] - vb[0], va[1] - vb[1], va[2] - vb[2]]
+                    };
+                    push_identity(
+                        &mut identity,
+                        &rows,
+                        first_row,
+                        ContactFacts {
+                            class,
+                            entity_a: a.entity,
+                            body_a: a.body,
+                            shape_a: i,
+                            entity_b: b.entity,
+                            body_b: Some(b.body),
+                            shape_b: Some(shape_b),
+                            point: at,
+                            witness_a: c.point_a,
+                            witness_b: c.point_b,
+                            normal: c.normal,
+                            depth: c.depth,
+                            relative_velocity: rel,
+                        },
+                    );
                 }
             }
         }
@@ -753,7 +1740,7 @@ impl World {
                 });
             }
         }
-        Ok((rows, dropped))
+        Ok((rows, identity, dropped))
     }
 
     /// `mjd_smooth_vel` with `flg_bias = 0`: the velocity derivative of the
@@ -794,7 +1781,7 @@ impl World {
         qd: &[f64],
         tau: &[f64],
         warm: Option<&[f64]>,
-    ) -> Result<(Vec<f64>, solver::Solution, Vec<Row>, usize), CompositeError> {
+    ) -> Result<ConstrainedAccel, CompositeError> {
         let pos = composite::position(&self.model, q)?;
         let (cvel, cdof_dot) = composite::com_vel(&self.model, &pos, qd)?;
         // Under `implicitfast` the unconstrained acceleration is solved against
@@ -808,7 +1795,7 @@ impl World {
             }
             _ => composite::forward_dynamics(&self.model, &pos, qd, tau)?,
         };
-        let (rows, dropped_contacts) = self.build_rows(q, &pos, &cvel, &cdof_dot, qd)?;
+        let (rows, mut identity, dropped) = self.build_rows(q, &pos, &cvel, &cdof_dot, qd)?;
         // Both solvers answer the same convex problem and have the same
         // signature, so the choice is a dispatch and nothing else depends on
         // it. `SolverAlgorithm`'s documentation carries the measurement that
@@ -827,7 +1814,25 @@ impl World {
             self.options.solver_config(),
             warm,
         )?;
-        Ok((solution.qacc.clone(), solution, rows, dropped_contacts))
+        // The impulse is the solver's own, read off `Solution::force` and
+        // scaled by the timestep, which is the whole of what `specs/13` 13.2
+        // item 4 and `SPECS.md` Section 9.8.5 item 2 mean by "the impulse the
+        // solver applied": not a number recomputed from the penetration depth,
+        // which would report what the contact model asked for rather than what
+        // the robot received.
+        let h = self.options.timestep.as_secs_f64();
+        for record in &mut identity {
+            record.row_impulse = h * solution.force[record.row];
+            let group = record.first_row..record.first_row + record.row_count;
+            record.normal_impulse = h * solution.force[group].iter().sum::<f64>();
+        }
+        Ok(ConstrainedAccel {
+            qacc: solution.qacc.clone(),
+            solution,
+            rows,
+            identity,
+            dropped,
+        })
     }
 
     /// Forward dynamics with the smooth-force velocity derivative folded in:
@@ -934,8 +1939,13 @@ impl World {
             Some(self.warm.clone())
         };
 
-        let (qacc, solution, rows, dropped_contacts) =
-            self.accel_at(&state.q, &state.qd, tau, warm.as_deref())?;
+        let ConstrainedAccel {
+            qacc,
+            solution,
+            rows,
+            identity,
+            dropped: dropped_contacts,
+        } = self.accel_at(&state.q, &state.qd, tau, warm.as_deref())?;
 
         match self.options.integrator {
             // All three take the same semi-implicit update; they differ only
@@ -971,7 +1981,10 @@ impl World {
                     let mut qi = q0.clone();
                     composite::integrate_pos(&self.model, &mut qi, &d_qvel, dt)?;
                     let qdi: Vec<f64> = qd0.iter().zip(&d_qacc).map(|(v, a)| v + dt * a).collect();
-                    let (fi, _, _, _) = self.accel_at(&qi, &qdi, tau, None)?;
+                    // Only the acceleration: a stage's contact identity is not
+                    // reported, because the step's report describes the step
+                    // and the stage states are intermediate.
+                    let fi = self.accel_at(&qi, &qdi, tau, None)?.qacc;
                     let mut corrected = qdi;
                     composite::rk_correct_free_velocity(&self.model, &mut corrected, &d_qvel, dt);
                     stage_vel.push(corrected);
@@ -1033,7 +2046,11 @@ impl World {
             normal_force,
             clamped_rows: solution.clamped_rows.len(),
             limit_torque,
-            dropped_contacts,
+            dropped_contacts: dropped_contacts.total(),
+            dropped_intra_entity_contacts: dropped_contacts.intra_entity,
+            dropped_cross_entity_contacts: dropped_contacts.cross_entity,
+            dropped_environment_contacts: dropped_contacts.environment,
+            contact_identity: identity,
         })
     }
 
@@ -1142,34 +2159,7 @@ impl World {
             return Ok(());
         }
         for (drive, target) in self.drives.iter().zip(ctrl) {
-            let target = match drive.ctrl_range {
-                Some((lo, hi)) => target.clamp(lo, hi),
-                None => *target,
-            };
-            let length = q[drive.qpos];
-            let velocity = qd[drive.dof];
-            // The example's affine gain and affine bias, as a position servo.
-            // Dropping the stiffness leaves `-kd qd`, which is the damping
-            // mode: the same declared damping, with no position to hold.
-            let kp = match mode {
-                ActuationMode::Drives => drive.kp,
-                ActuationMode::Damping | ActuationMode::Zero => 0.0,
-            };
-            let force = crate::passive::affine_actuator_force(
-                [kp, 0.0, 0.0],
-                [0.0, -kp, -drive.kd],
-                target,
-                length,
-                velocity,
-            );
-            // Section 2.5: clamp to the drive's force range.
-            let clamped = force.clamp(-drive.force_limit, drive.force_limit);
-            let ratio = if drive.ratio.abs() > f64::EPSILON {
-                drive.ratio
-            } else {
-                1.0
-            };
-            tau[drive.dof] += clamped * (1.0 - drive.efficiency_loss) / ratio;
+            tau[drive.dof] += drive.force(*target, q[drive.qpos], qd[drive.dof], mode);
         }
         Ok(())
     }
@@ -1259,6 +2249,14 @@ impl World {
     ///
     /// Reported for the replay, which colours a joint by how close it is to its
     /// stop.
+    ///
+    /// With more than one entity the slots are **concatenated in entity
+    /// order**, each entity owning [`ActuatorSpan::slot_num`] of them from
+    /// [`ActuatorSpan::slot_adr`], so this is one entity's vector exactly when
+    /// the world holds one entity. Two entities compiled from one source layer
+    /// used to share a slot space and the later one overwrote the earlier's
+    /// readings; [`Self::limit_fractions_of`] is the per-entity view 13.1
+    /// item 2 asks for.
     #[must_use]
     pub fn limit_fractions(&self, q: &[f64]) -> Vec<Option<f64>> {
         let mut out = vec![None; self.actuated_count];
@@ -1340,6 +2338,233 @@ impl World {
         Ok(lowest)
     }
 
+    /// How many entities this world holds. One for a world built by
+    /// [`Self::from_profile`].
+    #[must_use]
+    pub fn entity_count(&self) -> usize {
+        self.model.entity_count()
+    }
+
+    /// The span of state entity `entity` owns, or `None` for an index the
+    /// world does not have.
+    ///
+    /// The record `specs/13-multi-entity-worlds.md` 13.1 item 1 requires: the
+    /// contiguous `[q_offset, q_len)` and `[v_offset, v_len)` of the single
+    /// `q`/`qd` pair, as offsets rather than a map.
+    #[must_use]
+    pub fn entity_span(&self, entity: usize) -> Option<&EntitySpan> {
+        self.model.entity(entity)
+    }
+
+    /// The part of a full-width position vector that belongs to `entity`.
+    #[must_use]
+    pub fn entity_q<'a>(&self, entity: usize, q: &'a [f64]) -> Option<&'a [f64]> {
+        self.model.entity_q(entity, q)
+    }
+
+    /// The part of a full-width velocity vector that belongs to `entity`.
+    ///
+    /// The `Free`-joint convention of `specs/01-state-and-coordinates.md`
+    /// applies inside this span unchanged (13.1 item 4): two entities' root
+    /// velocity spans are the same layout at different offsets.
+    #[must_use]
+    pub fn entity_qd<'a>(&self, entity: usize, qd: &'a [f64]) -> Option<&'a [f64]> {
+        self.model.entity_qd(entity, qd)
+    }
+
+    /// Which actuator slots and drives `entity` owns.
+    ///
+    /// # Errors
+    ///
+    /// [`EntityError::NoSuchEntity`] for an index the world does not have.
+    pub fn actuator_span(&self, entity: usize) -> Result<ActuatorSpan, EntityError> {
+        self.entity_actuators
+            .get(entity)
+            .copied()
+            .ok_or(EntityError::NoSuchEntity {
+                requested: entity,
+                count: self.entity_count(),
+            })
+    }
+
+    /// [`Self::limit_fractions`] for one entity: its own slots, in its own
+    /// slot order, [`ActuatorSpan::slot_num`] wide.
+    ///
+    /// Equal to [`Self::limit_fractions`] entry for entry when the world holds
+    /// one entity, which is 13.1 item 2's requirement that the single-entity
+    /// signature keep its exact meaning.
+    ///
+    /// # Errors
+    ///
+    /// [`EntityError::NoSuchEntity`] for an index the world does not have.
+    pub fn limit_fractions_of(
+        &self,
+        entity: usize,
+        q: &[f64],
+    ) -> Result<Vec<Option<f64>>, EntityError> {
+        let span = self.actuator_span(entity)?;
+        let all = self.limit_fractions(q);
+        Ok(all[span.slot_adr..span.slot_adr + span.slot_num].to_vec())
+    }
+
+    /// [`Self::lowest_contact_height`] for one entity: the lowest point of any
+    /// collision shape **that entity** owns, or `None` when it owns none.
+    ///
+    /// # Errors
+    ///
+    /// [`EntityError::NoSuchEntity`], or whatever the position stage reports.
+    pub fn lowest_contact_height_of(
+        &self,
+        entity: usize,
+        q: &[f64],
+    ) -> Result<Option<f64>, EntityError> {
+        if entity >= self.entity_count() {
+            return Err(EntityError::NoSuchEntity {
+                requested: entity,
+                count: self.entity_count(),
+            });
+        }
+        let pos = composite::position(&self.model, q)?;
+        let mut lowest: Option<f64> = None;
+        for s in self.shapes.iter().filter(|s| s.entity == Some(entity)) {
+            let placed = self.place(s, &pos);
+            for (point, radius) in collision::plane_contact_points(&placed, 0) {
+                let bottom = point[2] - radius;
+                lowest = Some(lowest.map_or(bottom, |l| l.min(bottom)));
+            }
+        }
+        Ok(lowest)
+    }
+
+    /// [`Self::kinetic_energy`] for one entity: `0.5 qd_e' M_ee qd_e` over that
+    /// entity's own degree-of-freedom span.
+    ///
+    /// This is a well-defined quantity rather than a convenient slice, and the
+    /// reason is measured rather than assumed: `crate::composite`'s own tests
+    /// show `M` of a two-entity model to be **exactly** block diagonal, every
+    /// cross-entity entry an exact zero, on a three-link chain, two free bodies
+    /// and two floating-base G1s. The off-diagonal blocks that would otherwise
+    /// make a per-entity energy meaningless are not small, they are absent, so
+    /// the per-entity energies sum to the total.
+    ///
+    /// They sum to it in exact arithmetic and to about `1e-16` relative in
+    /// floating point, not bitwise: the total sums `qd_i (M qd)_i` over every
+    /// degree of freedom in index order and multiplies by one half once, while
+    /// the per-entity values halve each group's own sum, and
+    /// `0.5 a + 0.5 b != 0.5 (a + b)` in general.
+    ///
+    /// # Errors
+    ///
+    /// [`EntityError::NoSuchEntity`], or whatever the position stage reports.
+    pub fn kinetic_energy_of(&self, entity: usize, state: &State) -> Result<f64, EntityError> {
+        let span = *self.entity_span(entity).ok_or(EntityError::NoSuchEntity {
+            requested: entity,
+            count: self.entity_count(),
+        })?;
+        let pos = composite::position(&self.model, &state.q)?;
+        let m = composite::crb(&self.model, &pos);
+        let mv = composite::mul_m(&self.model.tree, &m, &state.qd);
+        let dofs = span.v_adr..span.v_adr + span.v_num;
+        Ok(0.5
+            * state.qd[dofs.clone()]
+                .iter()
+                .zip(&mv[dofs])
+                .map(|(a, b)| a * b)
+                .sum::<f64>())
+    }
+
+    /// [`Self::q_external`] for one entity: that entity's own position
+    /// coordinates, in external order.
+    ///
+    /// `internal` is the **full-width** vector, as every other accessor here
+    /// takes it; the entity's external span is at the same offsets as its
+    /// internal one, because a composition shifts both by the same amount.
+    ///
+    /// # Errors
+    ///
+    /// [`EntityError::NoSuchEntity`], or
+    /// [`CompositeError::WidthMismatch`] on a wrong width.
+    pub fn q_external_of(&self, entity: usize, internal: &[f64]) -> Result<Vec<f64>, EntityError> {
+        let span = *self.entity_span(entity).ok_or(EntityError::NoSuchEntity {
+            requested: entity,
+            count: self.entity_count(),
+        })?;
+        let all = self.model.qpos_to_external(internal)?;
+        Ok(all[span.q_adr..span.q_adr + span.q_num].to_vec())
+    }
+
+    /// [`Self::qd_external`] for one entity: that entity's own velocity
+    /// coordinates, in external order and with their values unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`EntityError::NoSuchEntity`], or
+    /// [`CompositeError::WidthMismatch`] on a wrong width.
+    pub fn qd_external_of(&self, entity: usize, internal: &[f64]) -> Result<Vec<f64>, EntityError> {
+        let span = *self.entity_span(entity).ok_or(EntityError::NoSuchEntity {
+            requested: entity,
+            count: self.entity_count(),
+        })?;
+        let all = self.model.dof_to_external(internal)?;
+        Ok(all[span.v_adr..span.v_adr + span.v_num].to_vec())
+    }
+
+    /// [`Self::actuator_torques`] for one entity: its own drives, driven by its
+    /// own `ctrl`.
+    ///
+    /// `ctrl` is [`ActuatorSpan::drive_num`] wide — this entity's drives, in
+    /// its own order — while `q`, `qd` and `tau` are full width, because the
+    /// state and the generalized force are one vector over the whole world
+    /// (13.1 item 1). Only this entity's degree-of-freedom span of `tau` is
+    /// written: it is zeroed and then accumulated into, so composing several
+    /// entities' torques is a sequence of calls and not a sum the caller has to
+    /// assemble. For a one-entity world that span is the whole vector, so this
+    /// is [`Self::actuator_torques`] exactly.
+    ///
+    /// # Errors
+    ///
+    /// [`EntityError::NoSuchEntity`], or
+    /// [`CompositeError::WidthMismatch`] if any vector is the wrong width.
+    pub fn actuator_torques_of(
+        &self,
+        entity: usize,
+        q: &[f64],
+        qd: &[f64],
+        ctrl: &[f64],
+        mode: ActuationMode,
+        tau: &mut [f64],
+    ) -> Result<(), EntityError> {
+        let span = *self.entity_span(entity).ok_or(EntityError::NoSuchEntity {
+            requested: entity,
+            count: self.entity_count(),
+        })?;
+        let actuators = self.actuator_span(entity)?;
+        let nv = self.model.nv();
+        for (what, len, expected) in [
+            ("q", q.len(), self.model.nq),
+            ("qd", qd.len(), nv),
+            ("ctrl", ctrl.len(), actuators.drive_num),
+            ("tau", tau.len(), nv),
+        ] {
+            if len != expected {
+                return Err(EntityError::Dynamics(CompositeError::WidthMismatch {
+                    what,
+                    expected,
+                    found: len,
+                }));
+            }
+        }
+        tau[span.v_adr..span.v_adr + span.v_num].fill(0.0);
+        if mode == ActuationMode::Zero {
+            return Ok(());
+        }
+        let drives = &self.drives[actuators.drive_adr..actuators.drive_adr + actuators.drive_num];
+        for (drive, target) in drives.iter().zip(ctrl) {
+            tau[drive.dof] += drive.force(*target, q[drive.qpos], qd[drive.dof], mode);
+        }
+        Ok(())
+    }
+
     /// Gravity this world integrates under.
     #[must_use]
     pub fn gravity(&self) -> Vec3 {
@@ -1416,25 +2641,50 @@ impl WorldEnv {
         &self.state
     }
 
-    /// Adds `delta_v` (world frame, m/s) to the floating base's linear
-    /// velocity: an impulsive push, as a perturbation task applies it.
-    /// Returns `false`, changing nothing, when the model has no free joint.
+    /// Adds `delta_v` (world frame, m/s) to **every** entity's floating base
+    /// linear velocity: an impulsive push, as a perturbation task applies it.
+    ///
+    /// Returns `false`, changing nothing at all, when any entity has no `Free`
+    /// joint to push. All or nothing, because the previous behaviour — push the
+    /// first `Free` body found and report success — reports a two-entity
+    /// perturbation as applied having moved only entity 0, and a task that
+    /// trusts the `true` then measures a recovery from a push half of its
+    /// subjects never received. For a one-entity world the result and the
+    /// effect are exactly what they were.
+    ///
+    /// [`Self::push_base_of`] pushes one named entity, which is what a
+    /// perturbation of a single robot in a populated scene wants.
     pub fn push_base(&mut self, delta_v: Vec3) -> bool {
-        let Some(body) = self
-            .world
-            .model()
-            .bodies
-            .iter()
-            .find(|b| b.kind == JointKind::Free)
-        else {
+        let count = self.world.entity_count();
+        let bases: Vec<usize> = (0..count)
+            .filter_map(|e| self.world.free_root_of(e).map(|b| b.dof_adr))
+            .collect();
+        if bases.len() != count {
+            return false;
+        }
+        for adr in bases {
+            self.add_base_velocity(adr, delta_v);
+        }
+        true
+    }
+
+    /// [`Self::push_base`] for one entity. Returns `false`, changing nothing,
+    /// for an entity the world does not have or one with no `Free` joint.
+    pub fn push_base_of(&mut self, entity: usize, delta_v: Vec3) -> bool {
+        let Some(adr) = self.world.free_root_of(entity).map(|b| b.dof_adr) else {
             return false;
         };
-        // This path's free-joint velocity is world linear first.
-        let adr = body.dof_adr;
-        self.state.qd[adr] += delta_v.x;
-        self.state.qd[adr + 1] += delta_v.y;
-        self.state.qd[adr + 2] += delta_v.z;
+        self.add_base_velocity(adr, delta_v);
         true
+    }
+
+    /// This path's free-joint velocity is world linear first (Appendix D
+    /// M-01), so a world-frame push is an addition to the first three slots
+    /// with no rotation involved.
+    fn add_base_velocity(&mut self, dof_adr: usize, delta_v: Vec3) {
+        self.state.qd[dof_adr] += delta_v.x;
+        self.state.qd[dof_adr + 1] += delta_v.y;
+        self.state.qd[dof_adr + 2] += delta_v.z;
     }
 
     /// The world, for a caller that needs to query the configuration.
@@ -1521,6 +2771,104 @@ impl Backend for WorldEnv {
     }
 }
 
+/// What [`World::accel_at`] produced: the constrained acceleration and
+/// everything about the solve a caller or a [`StepReport`] reads afterwards.
+///
+/// A named struct rather than a tuple because it grew a fifth member when
+/// `specs/13` 13.2 item 4's contact identity was added, and a five-member
+/// tuple of `Vec`s says nothing about which is which at the call site.
+struct ConstrainedAccel {
+    /// The constrained acceleration, `solution.qacc`.
+    qacc: Vec<f64>,
+    /// The solved constraint problem.
+    solution: solver::Solution,
+    /// The rows that problem was built from.
+    rows: Vec<Row>,
+    /// One [`ContactIdentity`] per contact row, in row order, impulses filled.
+    identity: Vec<ContactIdentity>,
+    /// Contacts the slot budget discarded, per class.
+    dropped: DroppedContacts,
+}
+
+/// Everything [`World::build_rows`] knows about one contact point before the
+/// solver runs: the two sides' identity and the geometry at the point.
+///
+/// A private argument bundle, not a second vocabulary: its fields are copied
+/// verbatim into the [`ContactIdentity`] of each row the contact produced. It
+/// exists so [`push_identity`] takes one parameter instead of eleven.
+struct ContactFacts {
+    class: PairClass,
+    entity_a: Option<usize>,
+    body_a: usize,
+    shape_a: usize,
+    entity_b: Option<usize>,
+    body_b: Option<usize>,
+    shape_b: Option<usize>,
+    point: [f64; 3],
+    witness_a: [f64; 3],
+    witness_b: [f64; 3],
+    normal: [f64; 3],
+    depth: f64,
+    relative_velocity: [f64; 3],
+}
+
+/// Records one [`ContactIdentity`] per row the contact just appended, in row
+/// order, with the impulse fields left at zero.
+///
+/// `rows` is the row list **after** `solver::contact_rows` has pushed, so
+/// `first_row..rows.len()` is exactly this contact's group; the group's size is
+/// what distinguishes a frictionless row from the four edges of a pyramid
+/// without this function having to know `condim`.
+fn push_identity(
+    out: &mut Vec<ContactIdentity>,
+    rows: &[Row],
+    first_row: usize,
+    facts: ContactFacts,
+) {
+    let row_count = rows.len() - first_row;
+    for row in first_row..rows.len() {
+        out.push(ContactIdentity {
+            row,
+            first_row,
+            row_count,
+            class: facts.class,
+            entity_a: facts.entity_a,
+            body_a: facts.body_a,
+            shape_a: facts.shape_a,
+            entity_b: facts.entity_b,
+            body_b: facts.body_b,
+            shape_b: facts.shape_b,
+            point: facts.point,
+            witness_a: facts.witness_a,
+            witness_b: facts.witness_b,
+            normal: facts.normal,
+            relative_velocity: facts.relative_velocity,
+            depth: facts.depth,
+            row_impulse: 0.0,
+            normal_impulse: 0.0,
+        });
+    }
+}
+
+/// World-frame velocity of `point` taken as fixed in `body`, metres per second.
+///
+/// `cvel[body]` is that body's spatial velocity about `pos.subtree_com[body]`,
+/// angular first, so the point's velocity is `v + w x (point - com)`. This is
+/// `solver::point_jacobian(.., point, body)` contracted with `qd` — the same
+/// `cdof` sum in the same order — evaluated directly instead, because a
+/// diagnostic must not put two `3 x nv` allocations per contact on the stepping
+/// path.
+fn point_velocity(pos: &Position, cvel: &[[f64; 6]], body: usize, point: [f64; 3]) -> [f64; 3] {
+    let c = cvel[body];
+    let com = pos.subtree_com[body];
+    let r = [point[0] - com[0], point[1] - com[1], point[2] - com[2]];
+    [
+        c[3] + c[1] * r[2] - c[2] * r[1],
+        c[4] + c[2] * r[0] - c[0] * r[2],
+        c[5] + c[0] * r[1] - c[1] * r[0],
+    ]
+}
+
 /// Dense partial-pivot LU solve of `a x = b` in place (`a` row-major
 /// `n x n`, destroyed; `b` becomes `x`) — the unsymmetric solve full
 /// `implicit` needs, the example's `qLU` in dense form.
@@ -1573,6 +2921,8 @@ fn solve_dense_lu(a: &mut [f64], b: &mut [f64], n: usize) -> Result<(), Composit
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options::SolverAlgorithm;
+    use robot_model::fixtures::unitree_g1_29dof;
     use robot_types::time::Duration;
 
     /// The G1 as the official OpenUSD description, which is the model that
@@ -2780,6 +4130,1218 @@ mod tests {
         );
     }
 
+    /// A single free body carrying one sphere collider: the lightest fixture
+    /// that can be placed, collided with another entity and rested on the
+    /// ground, so that a refusal can be asserted without stepping two G1s.
+    ///
+    /// `robot_model::usd::with_floating_base` supplies the `world` root link
+    /// and the `Free` joint, exactly as it does for the G1 fixture, so the
+    /// entity's root body is a `Free` joint here for the same reason it is
+    /// there.
+    fn free_sphere(radius: f64, name: &str) -> RobotProfile {
+        use robot_model::link::{
+            CollisionGeometry, CollisionShape, InertiaTensor, LinkSpec, MassProperties,
+        };
+        use robot_model::pose::RigidPose;
+        use robot_model::profile::{FirmwareContract, PROFILE_SCHEMA_VERSION};
+        use robot_types::frames::{FrameId, GravityConvention};
+        use robot_types::ids::{LinkId, Name};
+        use robot_types::schema::ExtensionTable;
+        use robot_types::units::Kilograms;
+        let mut mp = MassProperties::MASSLESS;
+        mp.mass = Kilograms(1.0);
+        // The solid sphere's own inertia, so the fixture is a real body and
+        // not a point mass with an invented tensor.
+        let i = 0.4 * mp.mass.value() * radius * radius;
+        mp.inertia = InertiaTensor {
+            ixx: i,
+            iyy: i,
+            izz: i,
+            ixy: 0.0,
+            ixz: 0.0,
+            iyz: 0.0,
+        };
+        let fixed = RobotProfile {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            name: Name::new(name).unwrap(),
+            profile_version: "1.0".to_owned(),
+            joints: Vec::new(),
+            links: vec![LinkSpec {
+                id: LinkId::new(0),
+                name: Name::new("ball").unwrap(),
+                mass: mp,
+                collision: vec![CollisionShape {
+                    geometry: CollisionGeometry::Sphere { radius },
+                    pose: RigidPose::IDENTITY,
+                }],
+            }],
+            actuators: Vec::new(),
+            sensors: Vec::new(),
+            root_link: LinkId::new(0),
+            gravity: GravityConvention::minus_z_standard(FrameId::WORLD),
+            firmware: FirmwareContract {
+                version: "1.0".to_owned(),
+                command_expiration: Duration::from_millis(100),
+                watchdog_timeout: Duration::from_millis(200),
+                has_independent_estop: true,
+                allowed_modes: Vec::new(),
+            },
+            extensions: ExtensionTable::new(),
+        };
+        robot_model::usd::with_floating_base(fixed).unwrap()
+    }
+
+    /// A placement at `(x, y, z)` with no rotation.
+    fn at(x: f64, y: f64, z: f64) -> [f64; 7] {
+        [x, y, z, 1.0, 0.0, 0.0, 0.0]
+    }
+
+    #[test]
+    fn one_profile_builds_exactly_the_world_it_built_before_entities_existed() {
+        // `specs/13` item 1 of "Done when": a one-entity scene compiles to the
+        // present single-entity path. `from_profile` is now a call to
+        // `from_profiles`, so this holds by construction -- and this test is
+        // what keeps the two from being forked apart later. Compared field by
+        // field, including the private per-body arrays, because those are what
+        // the multi-entity offsets changed.
+        let profile = g1();
+        let options = SimOptions {
+            timestep: Duration::from_millis(1),
+            ..SimOptions::default()
+        };
+        let one = World::from_profile(&profile, options);
+        let many = World::from_profiles(&[&profile], options);
+        assert_eq!(one.entity_count(), 1);
+        assert_eq!(many.entity_count(), 1);
+        assert_eq!(one.nq(), many.nq());
+        assert_eq!(one.nv(), many.nv());
+        assert_eq!(one.shape_count(), many.shape_count());
+        assert_eq!(one.unmodelled_shape_count(), many.unmodelled_shape_count());
+        assert_eq!(one.limits, many.limits);
+        assert_eq!(one.effort, many.effort);
+        assert_eq!(one.actuated_index, many.actuated_index);
+        assert_eq!(one.actuated_count, many.actuated_count);
+        assert_eq!(one.weld, many.weld);
+        assert_eq!(one.weld_parent, many.weld_parent);
+        assert_eq!(one.actuator_gains(), many.actuator_gains());
+        assert_eq!(
+            one.drives
+                .iter()
+                .map(|d| (d.dof, d.qpos))
+                .collect::<Vec<_>>(),
+            many.drives
+                .iter()
+                .map(|d| (d.dof, d.qpos))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            one.entity_actuators,
+            vec![ActuatorSpan {
+                slot_adr: 0,
+                slot_num: one.actuated_count,
+                drive_adr: 0,
+                drive_num: one.drives.len(),
+            }]
+        );
+        // And the same trajectory, bitwise, over fifty steps.
+        let (mut wa, mut wb) = (one, many);
+        let (mut sa, mut sb) = (wa.rest_state(), wb.rest_state());
+        assert_eq!(sa, sb);
+        let tau = vec![0.0; wa.nv()];
+        for step in 0..50 {
+            let ra = wa.step(&mut sa, &tau).unwrap();
+            let rb = wb.step(&mut sb, &tau).unwrap();
+            assert_eq!(ra, rb, "step {step} reported differently");
+            assert_eq!(sa, sb, "step {step} diverged");
+        }
+    }
+
+    #[test]
+    fn two_entities_own_their_own_bodies_shapes_limits_and_actuator_slots() {
+        // The defect this constructor exists to fix. `from_profile` took the
+        // composite body index from `order.skip(1).enumerate()`, which restarts
+        // at zero for every profile, so a second entity's efforts, limits,
+        // collision shapes and actuator slots all landed on the first entity's
+        // bodies. Each of those arrays is checked here against the entity span
+        // the model records.
+        let profile = g1_usd();
+        let world = World::from_profiles(&[&profile, &profile], SimOptions::default());
+        let one = World::from_profile(&profile, SimOptions::default());
+        assert_eq!(world.entity_count(), 2);
+        assert_eq!(world.nq(), 2 * one.nq());
+        assert_eq!(world.nv(), 2 * one.nv());
+        assert_eq!(world.shape_count(), 2 * one.shape_count());
+        assert_eq!(
+            world.unmodelled_shape_count(),
+            2 * one.unmodelled_shape_count()
+        );
+        assert_eq!(world.actuator_count(), 2 * one.actuator_count());
+        // The G1 declares 30 actuated joints and 29 drives -- the thirtieth
+        // being the `Free` joint of the floating base, which has a slot and no
+        // actuator -- so the two widths are different and both are per entity.
+        let slots = one.actuated_count;
+        let drives = one.drives.len();
+        assert_eq!((slots, drives), (30, 29));
+        assert_eq!(
+            world.limit_fractions(&world.rest_state().q).len(),
+            2 * slots
+        );
+
+        for entity in 0..2 {
+            let span = *world.entity_span(entity).unwrap();
+            let actuators = world.actuator_span(entity).unwrap();
+            assert_eq!(actuators.slot_num, slots);
+            assert_eq!(actuators.drive_num, drives);
+            assert_eq!(actuators.slot_adr, entity * slots);
+            assert_eq!(actuators.drive_adr, entity * drives);
+            // Every shape of this entity names a body inside its span.
+            for s in world.shapes.iter().filter(|s| s.entity == Some(entity)) {
+                assert!(span.holds_body(s.body), "shape on body {} escaped", s.body);
+            }
+            // So does every effort, limit and actuator slot.
+            for body in span.body_adr..span.body_adr + span.body_num {
+                assert_eq!(
+                    world.effort[body],
+                    one.effort[body - span.body_adr],
+                    "effort of body {body}"
+                );
+                assert_eq!(
+                    world.limits[body],
+                    one.limits[body - span.body_adr],
+                    "limit of body {body}"
+                );
+                if let Some(slot) = world.actuated_index[body] {
+                    assert!(
+                        slot >= actuators.slot_adr
+                            && slot < actuators.slot_adr + actuators.slot_num,
+                        "body {body} of entity {entity} took slot {slot}"
+                    );
+                }
+            }
+            // And every drive of this entity drives a degree of freedom inside
+            // its own velocity span.
+            for drive in
+                &world.drives[actuators.drive_adr..actuators.drive_adr + actuators.drive_num]
+            {
+                assert!(
+                    span.holds_dof(drive.dof),
+                    "a drive of entity {entity} reaches dof {}",
+                    drive.dof
+                );
+                assert!(drive.qpos >= span.q_adr && drive.qpos < span.q_adr + span.q_num);
+            }
+        }
+        // No two entities share an actuator slot.
+        let mut slots: Vec<usize> = world.actuated_index.iter().flatten().copied().collect();
+        slots.sort_unstable();
+        let total = slots.len();
+        slots.dedup();
+        assert_eq!(slots.len(), total, "two bodies share an actuator slot");
+    }
+
+    #[test]
+    fn a_second_entitys_joint_limits_no_longer_overwrite_the_firsts() {
+        // `limit_fractions` wrote into `actuated_index[index]`, a slot space
+        // built from one profile's actuated-joint order, so with two entities
+        // from one source the second overwrote the first's readings. The
+        // per-entity views must now differ exactly as the two postures do.
+        let profile = g1();
+        let world = World::from_profiles(&[&profile, &profile], SimOptions::default());
+        let mut state = world.rest_state();
+        // Move one bounded joint of entity 1 only.
+        let span1 = *world.entity_span(1).unwrap();
+        let (body, (lo, hi)) = (span1.body_adr..span1.body_adr + span1.body_num)
+            .find_map(|b| world.limits[b].map(|r| (b, r)))
+            .expect("the G1 has bounded joints");
+        let qpos = world.model().bodies[body].qpos_adr;
+        state.q[qpos] = lo + 0.25 * (hi - lo);
+
+        let zero = World::from_profile(&profile, SimOptions::default());
+        let reference = zero.limit_fractions(&zero.rest_state().q);
+        let of_zero = world.limit_fractions_of(0, &state.q).unwrap();
+        let of_one = world.limit_fractions_of(1, &state.q).unwrap();
+        assert_eq!(of_zero.len(), reference.len());
+        assert_eq!(
+            of_zero, reference,
+            "entity 0 must read exactly what a one-entity world reads"
+        );
+        assert_ne!(of_one, of_zero, "entity 1's moved joint must be visible");
+        let slots = zero.actuated_count;
+        let slot = world.actuated_index[body].unwrap() - slots;
+        assert!(
+            (of_one[slot].unwrap() - 0.25).abs() < 1e-12,
+            "entity 1 slot {slot} reads {:?}",
+            of_one[slot]
+        );
+        // The concatenation is the two views in entity order.
+        let all = world.limit_fractions(&state.q);
+        assert_eq!(all[..slots].to_vec(), of_zero);
+        assert_eq!(all[slots..].to_vec(), of_one);
+        assert!(matches!(
+            world.limit_fractions_of(2, &state.q),
+            Err(EntityError::NoSuchEntity {
+                requested: 2,
+                count: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn a_per_entity_kinetic_energy_sums_to_the_total_because_m_is_block_diagonal() {
+        // Valid precisely because `composite`'s own tests measure `M` of a
+        // two-entity model to be exactly block diagonal: there is no
+        // cross-entity inertia term for a per-entity energy to be missing.
+        // The sum agrees to rounding rather than bitwise, because the factor
+        // one half distributes over the two group sums differently.
+        let profile = g1();
+        let world = World::from_profiles(&[&profile, &profile], SimOptions::default());
+        let mut state = world.rest_state();
+        let mut rng = Rng::new(SeedStream::new(11, 0));
+        for v in &mut state.qd {
+            *v = rng.uniform(-0.5, 0.5);
+        }
+        let total = world.kinetic_energy(&state).unwrap();
+        let a = world.kinetic_energy_of(0, &state).unwrap();
+        let b = world.kinetic_energy_of(1, &state).unwrap();
+        assert!(a > 0.0 && b > 0.0, "both entities are moving: {a}, {b}");
+        assert!(
+            (a + b - total).abs() <= 1e-12 * total.abs(),
+            "per-entity {a} + {b} against the total {total}"
+        );
+        // Zeroing one entity's velocity leaves the other's energy untouched,
+        // which is the block-diagonality the claim rests on, stated as an
+        // observation of this world rather than of the composite tests.
+        let mut only_zero = state.clone();
+        let span1 = *world.entity_span(1).unwrap();
+        for v in &mut only_zero.qd[span1.v_adr..span1.v_adr + span1.v_num] {
+            *v = 0.0;
+        }
+        assert_eq!(world.kinetic_energy_of(0, &only_zero).unwrap(), a);
+        assert_eq!(world.kinetic_energy_of(1, &only_zero).unwrap(), 0.0);
+        assert!(matches!(
+            world.kinetic_energy_of(2, &state),
+            Err(EntityError::NoSuchEntity { .. })
+        ));
+    }
+
+    #[test]
+    fn the_per_entity_accessors_are_the_whole_world_when_there_is_one_entity() {
+        // 13.1 item 2: "The single-entity signature MUST remain available and
+        // MUST agree with the one-entity case exactly, so that existing tests
+        // and measurements keep their meaning." Asserted for each accessor
+        // that gained an entity index.
+        let profile = g1_usd();
+        let world = World::from_profile(&profile, SimOptions::default()).with_ground(Ground {
+            height: 0.0,
+            friction: 0.8,
+        });
+        let mut state = world.rest_state();
+        state.q[2] += 0.7;
+        state.qd[0] = 0.3;
+        assert_eq!(world.entity_count(), 1);
+        let span = *world.entity_span(0).unwrap();
+        assert_eq!(span.q_adr, 0);
+        assert_eq!(span.q_num, world.nq());
+        assert_eq!(span.v_adr, 0);
+        assert_eq!(span.v_num, world.nv());
+        assert_eq!(world.entity_q(0, &state.q).unwrap(), &state.q[..]);
+        assert_eq!(world.entity_qd(0, &state.qd).unwrap(), &state.qd[..]);
+        assert_eq!(
+            world.limit_fractions_of(0, &state.q).unwrap(),
+            world.limit_fractions(&state.q)
+        );
+        assert_eq!(
+            world.lowest_contact_height_of(0, &state.q).unwrap(),
+            world.lowest_contact_height(&state.q).unwrap()
+        );
+        assert_eq!(
+            world.kinetic_energy_of(0, &state).unwrap(),
+            world.kinetic_energy(&state).unwrap()
+        );
+        assert_eq!(
+            world.q_external_of(0, &state.q).unwrap(),
+            world.q_external(&state.q).unwrap()
+        );
+        assert_eq!(
+            world.qd_external_of(0, &state.qd).unwrap(),
+            world.qd_external(&state.qd).unwrap()
+        );
+        let n = world.actuator_count();
+        let ctrl: Vec<f64> = (0..n).map(|i| 0.01 * i as f64).collect();
+        let mut tau_all = vec![0.0; world.nv()];
+        let mut tau_one = vec![0.0; world.nv()];
+        world
+            .actuator_torques(
+                &state.q,
+                &state.qd,
+                &ctrl,
+                ActuationMode::Drives,
+                &mut tau_all,
+            )
+            .unwrap();
+        world
+            .actuator_torques_of(
+                0,
+                &state.q,
+                &state.qd,
+                &ctrl,
+                ActuationMode::Drives,
+                &mut tau_one,
+            )
+            .unwrap();
+        assert_eq!(tau_all, tau_one);
+    }
+
+    #[test]
+    fn a_per_entity_actuator_torque_reaches_only_that_entitys_degrees_of_freedom() {
+        let profile = g1_usd();
+        let world = World::from_profiles(&[&profile, &profile], SimOptions::default());
+        let state = world.rest_state();
+        let actuators = world.actuator_span(1).unwrap();
+        let ctrl = vec![0.05; actuators.drive_num];
+        let mut tau = vec![0.0; world.nv()];
+        world
+            .actuator_torques_of(
+                1,
+                &state.q,
+                &state.qd,
+                &ctrl,
+                ActuationMode::Drives,
+                &mut tau,
+            )
+            .unwrap();
+        let span1 = *world.entity_span(1).unwrap();
+        for (dof, t) in tau.iter().enumerate() {
+            if span1.holds_dof(dof) {
+                continue;
+            }
+            assert_eq!(*t, 0.0, "entity 1's drives reached dof {dof}");
+        }
+        assert!(
+            tau[span1.v_adr..].iter().any(|t| t.abs() > 1e-9),
+            "entity 1's own degrees of freedom should be driven"
+        );
+        // The width of `ctrl` is the entity's own drive count, and a
+        // world-wide one is refused rather than silently truncated.
+        let mut tau2 = vec![0.0; world.nv()];
+        assert!(world
+            .actuator_torques_of(
+                1,
+                &state.q,
+                &state.qd,
+                &vec![0.0; 2 * actuators.drive_num],
+                ActuationMode::Drives,
+                &mut tau2,
+            )
+            .is_err());
+        assert!(world
+            .actuator_torques_of(
+                2,
+                &state.q,
+                &state.qd,
+                &ctrl,
+                ActuationMode::Drives,
+                &mut tau2,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn rest_state_at_writes_each_placement_into_its_own_entitys_span() {
+        // 13.1 item 3: the placement enters as the root body's initial `q`.
+        // Two entities that used to start coincident at the origin, fully
+        // interpenetrating, now start where the caller put them -- and
+        // `rest_state` itself still means the identity placement.
+        let ball = free_sphere(0.2, "ball");
+        let world = World::from_profiles(&[&ball, &ball], SimOptions::default());
+        let state = world
+            .rest_state_at(&[at(-0.6, 0.1, 1.0), at(0.6, -0.1, 2.0)])
+            .expect("two separated placements are satisfiable");
+        for (entity, expected) in [at(-0.6, 0.1, 1.0), at(0.6, -0.1, 2.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let q = world.entity_q(entity, &state.q).unwrap();
+            assert_eq!(q[..7], expected, "entity {entity}");
+        }
+        assert!(state.qd.iter().all(|v| *v == 0.0));
+        // `rest_state` keeps its signature and its meaning -- the identity
+        // placement -- and for one entity that is a placement
+        // `rest_state_at` accepts.
+        let alone = World::from_profiles(&[&ball], SimOptions::default());
+        assert_eq!(
+            alone.rest_state_at(&[at(0.0, 0.0, 0.0)]).unwrap(),
+            alone.rest_state()
+        );
+        // For two entities it is not a placement at all: it is both roots at
+        // the origin, fully interpenetrating, which is exactly what
+        // `rest_state_at` refuses and what nothing used to check.
+        let coincident = world.rest_state();
+        assert_eq!(
+            world.entity_q(0, &coincident.q).unwrap(),
+            world.entity_q(1, &coincident.q).unwrap()
+        );
+        assert!(matches!(
+            world.rest_state_at(&[at(0.0, 0.0, 0.0), at(0.0, 0.0, 0.0)]),
+            Err(PlacementError::EntitiesOverlap { .. })
+        ));
+        // And it steps: the two entities are separate bodies in one state.
+        let mut world = world;
+        let mut state = state;
+        let tau = vec![0.0; world.nv()];
+        for _ in 0..20 {
+            world.step(&mut state, &tau).unwrap();
+        }
+        let z0 = world.entity_q(0, &state.q).unwrap()[2];
+        let z1 = world.entity_q(1, &state.q).unwrap()[2];
+        assert!(z0 < 1.0 && z1 < 2.0, "both fall: {z0}, {z1}");
+        assert!((z1 - z0 - 1.0).abs() < 1e-12, "and fall together");
+    }
+
+    #[test]
+    fn a_placement_count_that_is_not_the_entity_count_is_refused_by_name() {
+        let ball = free_sphere(0.2, "ball");
+        let world = World::from_profiles(&[&ball, &ball], SimOptions::default());
+        assert!(matches!(
+            world.rest_state_at(&[at(0.0, 0.0, 1.0)]),
+            Err(PlacementError::EntityCountMismatch {
+                expected: 2,
+                found: 1
+            })
+        ));
+        assert!(matches!(
+            world.rest_state_at(&[]),
+            Err(PlacementError::EntityCountMismatch {
+                expected: 2,
+                found: 0
+            })
+        ));
+    }
+
+    #[test]
+    fn a_non_finite_or_non_unit_placement_is_refused_by_name() {
+        // The quaternion tolerance is stated as `World::QUAT_TOLERANCE` and
+        // checked on both sides of it: arithmetic round-off is admitted, a
+        // quaternion that is actually not a rotation is refused. Without this
+        // the position stage would renormalise it silently, which is the
+        // resolution 13.1 item 3 forbids.
+        let ball = free_sphere(0.2, "ball");
+        let world = World::from_profiles(&[&ball, &ball], SimOptions::default());
+        assert!(matches!(
+            world.rest_state_at(&[at(0.0, 0.0, 1.0), at(f64::NAN, 0.0, 2.0)]),
+            Err(PlacementError::NotFinite { entity: 1 })
+        ));
+        assert!(matches!(
+            world.rest_state_at(&[at(0.0, 0.0, f64::INFINITY), at(0.0, 0.0, 2.0)]),
+            Err(PlacementError::NotFinite { entity: 0 })
+        ));
+        assert!(matches!(
+            world.rest_state_at(&[at(0.0, 0.0, 1.0), [0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0]]),
+            Err(PlacementError::NonUnitQuaternion { entity: 1, .. })
+        ));
+        // A quaternion scaled by 1 + 1e-6 is a mistake; one off by 1e-12 is
+        // arithmetic.
+        assert!(matches!(
+            world.rest_state_at(&[
+                at(0.0, 0.0, 1.0),
+                [0.0, 0.0, 2.0, 1.0 + 1e-6, 0.0, 0.0, 0.0]
+            ]),
+            Err(PlacementError::NonUnitQuaternion { entity: 1, .. })
+        ));
+        assert!(world
+            .rest_state_at(&[
+                at(0.0, 0.0, 1.0),
+                [0.0, 0.0, 2.0, 1.0 + 1e-12, 0.0, 0.0, 0.0]
+            ])
+            .is_ok());
+    }
+
+    #[test]
+    fn an_entity_with_no_free_root_cannot_be_placed_and_says_so() {
+        // A fixed-base entity's pose is the model's, not a caller's. Resolving
+        // the placement by ignoring it would be the silent resolution 13.1
+        // item 3 forbids, in the other direction.
+        let fixed = unitree_g1_29dof().expect("the vendored fixture loads");
+        let world = World::from_profiles(&[&fixed], SimOptions::default());
+        assert!(matches!(
+            world.rest_state_at(&[at(0.0, 0.0, 1.0)]),
+            Err(PlacementError::NoFreeRoot { entity: 0 })
+        ));
+    }
+
+    #[test]
+    fn an_entity_placed_below_the_ground_collider_is_refused_by_name() {
+        let ball = free_sphere(0.2, "ball");
+        // A declared margin, because `SimOptions::default().margin` is zero
+        // and the boundary of the refusal is what this test is about.
+        let options = SimOptions {
+            margin: 0.01,
+            ..SimOptions::default()
+        };
+        let world = World::from_profiles(&[&ball, &ball], options).with_ground(Ground {
+            height: 0.0,
+            friction: 0.5,
+        });
+        // Resting on the plane is satisfiable; sunk a quarter of a radius into
+        // it is not.
+        let margin = world.pair_contact(PairClass::EntityEnvironment).margin;
+        assert!(world
+            .rest_state_at(&[at(-1.0, 0.0, 0.2), at(1.0, 0.0, 0.2)])
+            .is_ok());
+        match world.rest_state_at(&[at(-1.0, 0.0, 0.2), at(1.0, 0.0, 0.15)]) {
+            Err(PlacementError::BelowGround {
+                entity,
+                lowest,
+                height,
+            }) => {
+                assert_eq!(entity, 1);
+                assert!((lowest + 0.05).abs() < 1e-12, "lowest {lowest}");
+                assert_eq!(height, 0.0);
+            }
+            other => panic!("expected a BelowGround refusal, got {other:?}"),
+        }
+        // Within the environment class's margin the placement stands: the
+        // refusal is "below the collider beyond the margin", which is the same
+        // margin the first step's contact detection uses.
+        assert!(world
+            .rest_state_at(&[at(-1.0, 0.0, 0.2), at(1.0, 0.0, 0.2 - 0.5 * margin)])
+            .is_ok());
+        // With no ground there is nothing to be below.
+        let airborne = World::from_profiles(&[&ball, &ball], options);
+        assert!(airborne
+            .rest_state_at(&[at(-1.0, 0.0, -5.0), at(1.0, 0.0, -9.0)])
+            .is_ok());
+    }
+
+    #[test]
+    fn two_entities_placed_in_overlap_are_refused_by_name() {
+        // The case the old `rest_state` produced for *every* two-entity world:
+        // both roots at the origin, fully interpenetrating, with nothing
+        // checking it.
+        let ball = free_sphere(0.3, "ball");
+        let options = SimOptions {
+            margin: 0.01,
+            ..SimOptions::default()
+        };
+        let world = World::from_profiles(&[&ball, &ball], options);
+        let margin = world.pair_contact(PairClass::CrossEntity).margin;
+        assert_eq!(margin, 0.01);
+        // Centres 0.1 m apart, radii 0.3: 0.5 m of penetration.
+        match world.rest_state_at(&[at(0.0, 0.0, 1.0), at(0.1, 0.0, 1.0)]) {
+            Err(PlacementError::EntitiesOverlap {
+                entity_a,
+                entity_b,
+                depth,
+                margin: reported,
+                ..
+            }) => {
+                assert_eq!((entity_a, entity_b), (0, 1));
+                assert!((depth - 0.5).abs() < 1e-9, "depth {depth}");
+                assert_eq!(reported, margin);
+            }
+            other => panic!("expected an EntitiesOverlap refusal, got {other:?}"),
+        }
+        // Coincident placements -- what `rest_state` wrote for both entities --
+        // are refused too.
+        assert!(matches!(
+            world.rest_state_at(&[at(0.0, 0.0, 1.0), at(0.0, 0.0, 1.0)]),
+            Err(PlacementError::EntitiesOverlap { .. })
+        ));
+        // Touching within the margin is allowed: that is a contact for the
+        // solver to carry, not an unsatisfiable scene.
+        assert!(world
+            .rest_state_at(&[at(0.0, 0.0, 1.0), at(0.6 - 0.5 * margin, 0.0, 1.0)])
+            .is_ok());
+        assert!(world
+            .rest_state_at(&[at(0.0, 0.0, 1.0), at(0.9, 0.0, 1.0)])
+            .is_ok());
+        // And a one-entity world has no cross-entity pair to overlap.
+        let alone = World::from_profiles(&[&ball], options);
+        assert!(alone.rest_state_at(&[at(0.0, 0.0, 0.0)]).is_ok());
+    }
+
+    #[test]
+    fn two_g1_entities_are_placed_side_by_side_and_step_together() {
+        // The fixture that matters, rather than a two-sphere toy: two
+        // floating-base G1s, 1 m apart on the ground, stepped for 100 ms.
+        // `specs/13` item 1 of "Done when" asks that a two-entity G1 scene
+        // compile, step and report per-entity spans.
+        let profile = g1();
+        let options = SimOptions {
+            timestep: Duration::from_micros(500),
+            condim: 3,
+            ..SimOptions::default()
+        };
+        let mut world = World::from_profiles(&[&profile, &profile], options).with_ground(Ground {
+            height: 0.0,
+            friction: 0.8,
+        });
+        // Stand each one 5 mm above the plane, as the single-entity stance run
+        // does, using that entity's own lowest shape.
+        let probe = world.rest_state().q;
+        let lowest = world
+            .lowest_contact_height_of(0, &probe)
+            .unwrap()
+            .expect("the G1 has contact shapes");
+        let z = 0.005 - lowest;
+        let mut state = world
+            .rest_state_at(&[at(-0.5, 0.0, z), at(0.5, 0.0, z)])
+            .expect("two G1s a metre apart are satisfiable");
+        let tau = vec![0.0; world.nv()];
+        let mut dropped = 0usize;
+        // The cost, reported as a number rather than an estimate. This is not
+        // item 6 of `specs/13`'s "Done when" -- that is a per-tier measurement
+        // on the benchmark host and is `TODO(ME-19)`, unclaimed here -- but a
+        // two-entity step should not be reported as free either.
+        let clock = std::time::Instant::now();
+        for step in 0..200 {
+            let report = world.step(&mut state, &tau).unwrap();
+            assert!(
+                state.q.iter().chain(&state.qd).all(|v| v.is_finite()),
+                "step {step} diverged"
+            );
+            assert_eq!(
+                report.dropped_contacts,
+                report.dropped_intra_entity_contacts
+                    + report.dropped_cross_entity_contacts
+                    + report.dropped_environment_contacts
+            );
+            dropped += report.dropped_contacts;
+        }
+        let elapsed = clock.elapsed();
+        println!(
+            "TWOG1 0.100 s simulated at dt = 500 us, semi-implicit Euler, Newton, \
+             two floating-base G1s (nv = {}, nq = {}): {:.3} s wall clock, \
+             {:.3} ms per step",
+            world.nv(),
+            world.nq(),
+            elapsed.as_secs_f64(),
+            elapsed.as_secs_f64() * 1e3 / 200.0
+        );
+        assert_eq!(dropped, 0, "the default budget drops nothing");
+        // Both are still standing on their own feet, a metre apart, and each
+        // entity's state is readable on its own.
+        for entity in 0..2 {
+            let q = world.entity_q(entity, &state.q).unwrap();
+            assert!(q[2] > 0.3, "entity {entity} pelvis at {}", q[2]);
+            assert!(
+                world
+                    .lowest_contact_height_of(entity, &state.q)
+                    .unwrap()
+                    .unwrap()
+                    > -0.06
+            );
+        }
+        let x0 = world.entity_q(0, &state.q).unwrap()[0];
+        let x1 = world.entity_q(1, &state.q).unwrap()[0];
+        assert!((x1 - x0) > 0.5, "they stayed apart: {x0} and {x1}");
+    }
+
+    #[test]
+    fn the_pair_filter_names_the_three_classes_of_13_2_item_1() {
+        let ball = free_sphere(0.2, "ball");
+        let world = World::from_profiles(&[&ball, &ball], SimOptions::default());
+        let (a, b) = (world.shapes[0], world.shapes[1]);
+        assert_eq!(a.entity, Some(0));
+        assert_eq!(b.entity, Some(1));
+        assert_eq!(world.pair_can_collide(&a, &b), Some(PairClass::CrossEntity));
+        // Intra-entity: a shape against itself is filtered by the weld rule,
+        // so the class is read off a pair that passes the filter. The G1 has
+        // shapes on different weld bodies of one entity.
+        let g1_world = World::from_profile(&g1(), SimOptions::default());
+        let intra = g1_world
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| {
+                g1_world.shapes[i + 1..]
+                    .iter()
+                    .find(|t| g1_world.pair_can_collide(s, t).is_some())
+                    .map(|t| (s, t))
+            })
+            .expect("the G1 has two shapes that may collide");
+        assert_eq!(
+            g1_world.pair_can_collide(intra.0, intra.1),
+            Some(PairClass::IntraEntity)
+        );
+        // Entity-against-environment, and environment-against-environment. No
+        // `World` has a scene collider yet, so the two are constructed here
+        // directly: the classification is what is under test, and it is the
+        // whole of what keeps a future scene collider from inheriting the
+        // intra-entity parameters.
+        let mut scenery = b;
+        scenery.entity = None;
+        assert_eq!(
+            world.pair_can_collide(&a, &scenery),
+            Some(PairClass::EntityEnvironment)
+        );
+        let mut more_scenery = a;
+        more_scenery.entity = None;
+        assert_eq!(world.pair_can_collide(&more_scenery, &scenery), None);
+    }
+
+    #[test]
+    fn cross_entity_friction_is_its_own_declared_value_and_not_the_intra_entity_one() {
+        // 13.2 item 2 in its own words: "The present
+        // `World::with_pair_friction` is a single intra-entity scalar and MUST
+        // NOT silently become the cross-entity value." Two robots striking
+        // each other frictionlessly while the intra-entity scalar is 0.9 is
+        // the behaviour that must *not* happen quietly -- so the rows are
+        // counted: a frictionless contact is one normal row, a frictional one
+        // is a pyramid of several.
+        let ball = free_sphere(0.3, "ball");
+        let rows_for = |build: fn(World) -> World| -> usize {
+            let world = build(World::from_profiles(
+                &[&ball, &ball],
+                SimOptions {
+                    condim: 3,
+                    ..SimOptions::default()
+                },
+            ));
+            let mut state = world.rest_state();
+            // Touching, with a relative sliding velocity for friction to act
+            // on.
+            state.q[0] = -0.29;
+            state.q[7] = 0.29;
+            state.qd[1] = 1.0;
+            let pos = composite::position(world.model(), &state.q).unwrap();
+            let (cvel, cdof_dot) = composite::com_vel(world.model(), &pos, &state.qd).unwrap();
+            let (rows, _identity, dropped) = world
+                .build_rows(&state.q, &pos, &cvel, &cdof_dot, &state.qd)
+                .unwrap();
+            assert_eq!(dropped, DroppedContacts::default());
+            rows.len()
+        };
+        let bare = rows_for(|w| w);
+        let intra = rows_for(|w| w.with_pair_friction(0.9));
+        let cross = rows_for(|w| w.with_cross_entity_friction(0.9));
+        assert!(bare > 0, "the two entities are in contact");
+        assert_eq!(
+            intra, bare,
+            "the intra-entity scalar must not reach a cross-entity pair"
+        );
+        assert!(
+            cross > bare,
+            "a declared cross-entity friction must build the friction rows: \
+             {cross} against {bare}"
+        );
+        // And the knobs are resolvable per class, not just the friction.
+        let world = World::from_profiles(&[&ball, &ball], SimOptions::default()).with_pair_contact(
+            PairClass::CrossEntity,
+            PairContact {
+                friction: 0.4,
+                condim: 1,
+                solref: [0.01, 1.0],
+                solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
+                margin: 0.01,
+            },
+        );
+        assert_eq!(world.pair_contact(PairClass::CrossEntity).friction, 0.4);
+        assert_eq!(world.pair_contact(PairClass::CrossEntity).margin, 0.01);
+        // Untouched classes keep the run options' values.
+        assert_eq!(
+            world.pair_contact(PairClass::IntraEntity),
+            PairContact::from_options(world.options())
+        );
+        assert_eq!(
+            world.pair_contact(PairClass::EntityEnvironment),
+            PairContact::from_options(world.options())
+        );
+    }
+
+    #[test]
+    fn a_dropped_contact_is_counted_against_its_own_class_and_the_sum_is_kept() {
+        // 13.2 item 5: the slot budget is shared between entities, so a drop
+        // must say which class it dropped. Three mutually touching entities
+        // and no ground give three cross-entity pairs and nothing else; a
+        // one-slot budget must drop two of them, as cross-entity.
+        let ball = free_sphere(0.3, "ball");
+        let world = World::from_profiles(
+            &[&ball, &ball, &ball],
+            SimOptions {
+                contact_slots: Some(1),
+                ..SimOptions::default()
+            },
+        );
+        let mut state = world.rest_state();
+        // An equilateral triangle of centres 0.5 m apart: every pair overlaps
+        // by 0.1 m and none is further than a diameter from another.
+        for (entity, (x, y)) in [(0.0, 0.0), (0.5, 0.0), (0.25, 0.433)]
+            .into_iter()
+            .enumerate()
+        {
+            let adr = world.entity_span(entity).unwrap().q_adr;
+            state.q[adr] = x;
+            state.q[adr + 1] = y;
+        }
+        let pos = composite::position(world.model(), &state.q).unwrap();
+        let (cvel, cdof_dot) = composite::com_vel(world.model(), &pos, &state.qd).unwrap();
+        let (_, _, dropped) = world
+            .build_rows(&state.q, &pos, &cvel, &cdof_dot, &state.qd)
+            .unwrap();
+        assert_eq!(
+            dropped,
+            DroppedContacts {
+                intra_entity: 0,
+                cross_entity: 2,
+                environment: 0
+            }
+        );
+        assert_eq!(dropped.total(), 2);
+        // Through a step, the report's present field is their sum.
+        let mut world = world;
+        let tau = vec![0.0; world.nv()];
+        let report = world.step(&mut state, &tau).unwrap();
+        assert_eq!(report.dropped_cross_entity_contacts, 2);
+        assert_eq!(report.dropped_intra_entity_contacts, 0);
+        assert_eq!(report.dropped_environment_contacts, 0);
+        assert_eq!(report.dropped_contacts, 2);
+    }
+
+    #[test]
+    fn a_ground_drop_is_an_environment_drop() {
+        // The plane is scenery, so its drops belong to the environment class
+        // and the existing single-entity budget test's count is unchanged in
+        // total.
+        let options = SimOptions {
+            timestep: Duration::from_micros(500),
+            contact_slots: Some(2),
+            ..SimOptions::default()
+        };
+        let world = World::from_profile(&g1(), options).with_ground(Ground {
+            height: 0.0,
+            friction: 0.8,
+        });
+        let (_, mut state) = standing_world();
+        let mut world = world;
+        let tau = vec![0.0; world.nv()];
+        let mut environment = 0usize;
+        let mut other = 0usize;
+        for _ in 0..200 {
+            let report = world.step(&mut state, &tau).unwrap();
+            environment += report.dropped_environment_contacts;
+            other += report.dropped_intra_entity_contacts + report.dropped_cross_entity_contacts;
+        }
+        assert!(environment > 0, "a two-slot G1 on the plane drops contacts");
+        assert_eq!(other, 0, "there is no second entity and no self-contact");
+    }
+
+    #[test]
+    fn the_legacy_velocity_conversion_refuses_rather_than_substituting_an_identity() {
+        // The silent failure: `rotation.get(i).unwrap_or(IDENTITY)` gave an
+        // under-supplied call a vector of the right width whose free-joint
+        // entries were in the wrong frame. 13.1 item 4 also keeps this a
+        // single-entity boundary.
+        let ball = free_sphere(0.2, "ball");
+        let one = World::from_profile(&ball, SimOptions::default());
+        let legacy = vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+        // A quarter turn about +z, row-major: body +x is world +y.
+        let r = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let converted = one.from_articulated_velocity(&legacy, &[r]).unwrap();
+        assert!(
+            (converted[0]).abs() < 1e-15 && (converted[1] - 1.0).abs() < 1e-15,
+            "{converted:?}"
+        );
+        assert_eq!(&converted[3..6], &[0.0, 0.0, 1.0]);
+        assert!(matches!(
+            one.from_articulated_velocity(&legacy, &[]),
+            Err(VelocityConversionError::MissingRotations {
+                expected: 1,
+                found: 0
+            })
+        ));
+        assert!(matches!(
+            one.from_articulated_velocity(&legacy[..5], &[r]),
+            Err(VelocityConversionError::WidthMismatch {
+                expected: 6,
+                found: 5
+            })
+        ));
+        let two = World::from_profiles(&[&ball, &ball], SimOptions::default());
+        assert!(matches!(
+            two.from_articulated_velocity(&[0.0; 12], &[r, r]),
+            Err(VelocityConversionError::MultipleEntities { entities: 2 })
+        ));
+    }
+
+    #[test]
+    fn a_push_reaches_every_entity_or_reports_nothing() {
+        // `push_base` took the first free body and returned `true`, so a
+        // two-entity perturbation reported success having pushed only entity 0.
+        let ball = free_sphere(0.2, "ball");
+        let world = World::from_profiles(&[&ball, &ball], SimOptions::default());
+        let q_home = world
+            .rest_state_at(&[at(-1.0, 0.0, 1.0), at(1.0, 0.0, 1.0)])
+            .unwrap()
+            .q;
+        let mut env = WorldEnv::new(world, q_home.clone(), 0.0, SeedStream::new(5, 0)).unwrap();
+        assert!(env.push_base(Vec3::new(0.3, 0.0, 0.0)));
+        for entity in 0..2 {
+            let qd = env.world().entity_qd(entity, &env.state().qd).unwrap();
+            assert_eq!(qd[0], 0.3, "entity {entity} was not pushed");
+        }
+        // One named entity only.
+        assert!(env.push_base_of(1, Vec3::new(0.0, 0.5, 0.0)));
+        assert_eq!(env.world().entity_qd(0, &env.state().qd).unwrap()[1], 0.0);
+        assert_eq!(env.world().entity_qd(1, &env.state().qd).unwrap()[1], 0.5);
+        assert!(!env.push_base_of(2, Vec3::new(0.0, 0.0, 1.0)));
+        // An entity with no free root makes the whole push report nothing, and
+        // change nothing.
+        let fixed = unitree_g1_29dof().expect("the vendored fixture loads");
+        let mixed = World::from_profiles(&[&ball, &fixed], SimOptions::default());
+        let home = mixed.rest_state().q;
+        let mut env = WorldEnv::new(mixed, home, 0.0, SeedStream::new(5, 0)).unwrap();
+        assert!(!env.push_base(Vec3::new(0.3, 0.0, 0.0)));
+        assert!(env.state().qd.iter().all(|v| *v == 0.0));
+        assert!(env.push_base_of(0, Vec3::new(0.3, 0.0, 0.0)));
+    }
+
+    /// Two balls resting on the ground and touching each other, stepped
+    /// `steps` times with the entities composed in the given order, returning
+    /// each entity's final `(q, qd)` keyed by the placement it was given.
+    ///
+    /// The two profiles are identical, so swapping the order swaps nothing
+    /// physical: entity 0 of one run is the same body as entity 1 of the
+    /// other, at the same place, with the same contacts. Anything that differs
+    /// is a dependence on iteration order.
+    fn two_ball_run(
+        swap: bool,
+        steps: usize,
+        solver: SolverAlgorithm,
+        centres: f64,
+    ) -> Vec<(Vec<f64>, Vec<f64>)> {
+        let ball = free_sphere(0.3, "ball");
+        let options = SimOptions {
+            timestep: Duration::from_millis(1),
+            condim: 3,
+            solver,
+            // A declared contact margin, so that two balls overlapping by
+            // 5 mm are a legal scene carrying a live cross-entity contact row
+            // rather than a refused placement: with the default margin of zero
+            // a placement in contact is a placement in overlap.
+            margin: 0.01,
+            ..SimOptions::default()
+        };
+        let mut world = World::from_profiles(&[&ball, &ball], options)
+            .with_ground(Ground {
+                height: 0.0,
+                friction: 0.8,
+            })
+            .with_cross_entity_friction(0.5);
+        // `centres` is the distance between the two centres: 0.595 m puts the
+        // 0.3 m balls in 5 mm of overlap, inside the 10 mm margin, and so in
+        // contact; anything above 0.62 m leaves them apart.
+        let places = [at(-0.5 * centres, 0.0, 0.3), at(0.5 * centres, 0.0, 0.3)];
+        let order = if swap { [1usize, 0] } else { [0usize, 1] };
+        let mut state = world
+            .rest_state_at(&[places[order[0]], places[order[1]]])
+            .expect("resting on the plane and touching within the margin");
+        let tau = vec![0.0; world.nv()];
+        for _ in 0..steps {
+            world.step(&mut state, &tau).unwrap();
+        }
+        // Keyed by placement, so the two runs are compared body for body.
+        let mut out = vec![(Vec::new(), Vec::new()); 2];
+        for entity in 0..2 {
+            out[order[entity]] = (
+                world.entity_q(entity, &state.q).unwrap().to_vec(),
+                world.entity_qd(entity, &state.qd).unwrap().to_vec(),
+            );
+        }
+        out
+    }
+
+    /// The worst absolute difference between two runs' final states, body for
+    /// body.
+    fn worst_difference(a: &[(Vec<f64>, Vec<f64>)], b: &[(Vec<f64>, Vec<f64>)]) -> f64 {
+        a.iter()
+            .zip(b)
+            .flat_map(|(s, w)| {
+                s.0.iter()
+                    .zip(&w.0)
+                    .chain(s.1.iter().zip(&w.1))
+                    .map(|(x, y)| (x - y).abs())
+            })
+            .fold(0.0f64, f64::max)
+    }
+
+    #[test]
+    fn permuting_entity_order_is_measured_rather_than_assumed() {
+        // `specs/13` item 4 of "Done when": "a two-entity run reproduces
+        // bitwise on one device from its seeds, placements and bindings, and
+        // permuting entity iteration order changes nothing, **or the
+        // dependency is recorded**."
+        //
+        // This is that measurement. Two identical 0.3 m balls on the plane,
+        // composed in the two possible orders with their placements swapped
+        // with them, so that entity 0 of one run is the same body in the same
+        // place with the same contacts as entity 1 of the other; the states
+        // are compared body for body. dt = 1 ms, condim 3, margin 10 mm,
+        // cross-entity friction 0.5, on this host.
+        //
+        // WHAT IT ACTUALLY DOES, measured, printed by this test:
+        //
+        // 1. A fixed order reproduces bitwise, for both solvers. (Asserted.)
+        // 2. With the two entities **not** in contact, permuting them is
+        //    bitwise over 100 steps, for both solvers, warm starting included.
+        //    Their ground rows are permuted too, and it makes no difference,
+        //    because rows on disjoint bodies are decoupled: each row's update
+        //    touches only its own entity's degrees of freedom. (Asserted.)
+        // 3. With the two entities in contact at **zero** penetration -- a
+        //    coupled cross-entity row, with both sides' contact point at the
+        //    same place -- one step differs by 9.7e-17 under Newton and by
+        //    8.4e-7 under projected Gauss-Seidel. The Newton figure is
+        //    round-off; the Gauss-Seidel figure is a real dependence on the
+        //    sweep order, which is what the audit of this file predicted
+        //    (`solver.rs` sweeps rows in index order and stops on a residual
+        //    tolerance, so a permuted problem stops at a different iterate).
+        //    (Asserted as an inequality, not hidden.)
+        // 4. With the two entities in 5 mm of penetration the difference is
+        //    3.5e-17 after one step and 1.1e-16 after 100 under Newton, and
+        //    1.4e-6 and 3.0e-7 under projected Gauss-Seidel: the same
+        //    magnitude as case 3, and **not** proportional to the penetration
+        //    depth (1 mm and 0.1 mm give 2.1e-17 and 3.5e-17 under Newton,
+        //    9.4e-7 and 8.5e-7 under Gauss-Seidel). (Asserted.)
+        //
+        // What case 4 measured *before* Appendix D **M-29** was fixed, and why
+        // this test still carries both numbers: 8.5e-4 after one step and
+        // 4.3e-3 after 100, identical to four significant figures between the
+        // two solvers and first order in the depth (1.2e-4 at 1 mm, 1.1e-5 at
+        // 0.1 mm) -- four orders of magnitude above case 3. A quantity that two
+        // different solvers agree on and that scales with the penetration depth
+        // is not made by either solver: it was made by the contact row being
+        // applied at `Contact::point_a`, the witness on the *first* shape's
+        // surface, so swapping the entities moved the row's point of
+        // application by the penetration depth and with it the Jacobian's lever
+        // arms about each body's centre of mass. The row now goes at
+        // `Contact::point`, the midpoint of the two witnesses, which is where
+        // the reference formulation puts it and which is the same place in both
+        // orders.
+        //
+        // So the clause of item 4 now holds in its first form for Newton -- a
+        // permuted two-entity run in contact differs by round-off -- and in its
+        // "or the dependency is recorded" form for projected Gauss-Seidel,
+        // where the recorded dependency is the sweep order of case 3 and
+        // nothing else. Canonicalising the row order is what would remove that
+        // one; it belongs to `solver` and to `specs/07`, it is worth about
+        // 1e-6, and it is not done here.
+        for solver in [
+            SolverAlgorithm::Newton,
+            SolverAlgorithm::ProjectedGaussSeidel,
+        ] {
+            // 1: reproducible at a fixed order.
+            assert_eq!(
+                two_ball_run(false, 100, solver, 0.595),
+                two_ball_run(false, 100, solver, 0.595),
+                "{solver:?} is not reproducible at a fixed order"
+            );
+
+            // 2: no cross-entity contact, no dependence at all.
+            assert_eq!(
+                two_ball_run(false, 100, solver, 0.8),
+                two_ball_run(true, 100, solver, 0.8),
+                "{solver:?}: with the entities apart the permutation must be bitwise"
+            );
+
+            // 3: a coupled row at zero penetration isolates the solver's own
+            // order dependence.
+            let touching = worst_difference(
+                &two_ball_run(false, 1, solver, 0.6),
+                &two_ball_run(true, 1, solver, 0.6),
+            );
+            println!("ENTITYORDER {solver:?} at zero penetration: {touching:.3e}");
+            match solver {
+                SolverAlgorithm::Newton => assert!(
+                    touching < 1e-14,
+                    "Newton's row order should cost round-off only; got {touching}"
+                ),
+                SolverAlgorithm::ProjectedGaussSeidel => assert!(
+                    (1e-12..1e-4).contains(&touching),
+                    "the Gauss-Seidel sweep order is expected to matter at about \
+                     1e-6; got {touching}"
+                ),
+            }
+
+            // 4: with penetration. Before Appendix D **M-29** this was the
+            // dominant term and it was first order in the depth: 8.546e-4
+            // (Newton) and 8.547e-4 (projected Gauss-Seidel) after one step at
+            // 5 mm, 4.298e-3 after 100, with 1 mm giving 1.247e-4 and 0.1 mm
+            // 1.144e-5 -- four orders above the sweep-order effect of case 3,
+            // agreeing between two different solvers, because the row's point
+            // of application sat on the first shape's surface and swapping the
+            // entities moved it by the penetration depth.
+            //
+            // The row now goes at the midpoint of the two witnesses, which is
+            // the same place whichever shape is called first, so the term is
+            // **gone**: what is left at 5 mm is case 3's solver-order term, at
+            // case 3's magnitude, and it no longer scales with the depth.
+            let one = worst_difference(
+                &two_ball_run(false, 1, solver, 0.595),
+                &two_ball_run(true, 1, solver, 0.595),
+            );
+            let hundred = worst_difference(
+                &two_ball_run(false, 100, solver, 0.595),
+                &two_ball_run(true, 100, solver, 0.595),
+            );
+            println!(
+                "ENTITYORDER {solver:?} at 5 mm penetration: {one:.3e} after 1 step, \
+                 {hundred:.3e} after 100"
+            );
+            // Measured after M-29 on this host, deterministic: Newton 3.469e-17
+            // after one step and 1.110e-16 after 100; projected Gauss-Seidel
+            // 1.407e-6 and 2.990e-7.
+            match solver {
+                SolverAlgorithm::Newton => {
+                    assert!(
+                        one < 1e-14 && hundred < 1e-12,
+                        "Newton's permuted run in contact should now differ by \
+                         round-off only; got {one} after one step and {hundred} \
+                         after 100"
+                    );
+                }
+                SolverAlgorithm::ProjectedGaussSeidel => {
+                    assert!(
+                        one < 1e-4 && hundred < 1e-4,
+                        "only the Gauss-Seidel sweep order should remain, at \
+                         about 1e-6; got {one} after one step and {hundred} \
+                         after 100"
+                    );
+                }
+            }
+            // And no longer first order in the penetration depth, which is the
+            // measurement that identified the contact point as the cause in the
+            // first place: ten times the overlap no longer gives ten times the
+            // difference. Measured after M-29: Newton 2.082e-17 at 1 mm and
+            // 3.469e-17 at 0.1 mm, projected Gauss-Seidel 9.437e-7 and
+            // 8.470e-7 -- in both cases the same number twice, to within the
+            // noise of the quantity itself.
+            let deep = worst_difference(
+                &two_ball_run(false, 1, solver, 0.599),
+                &two_ball_run(true, 1, solver, 0.599),
+            );
+            let shallow = worst_difference(
+                &two_ball_run(false, 1, solver, 0.5999),
+                &two_ball_run(true, 1, solver, 0.5999),
+            );
+            println!("ENTITYORDER {solver:?} 1 mm: {deep:.3e}, 0.1 mm: {shallow:.3e}");
+            let ratio = deep / shallow;
+            assert!(
+                (0.1..3.0).contains(&ratio),
+                "the difference must no longer scale with the penetration \
+                 depth; ten times the overlap gave {ratio} times the difference \
+                 ({deep} at 1 mm against {shallow} at 0.1 mm)"
+            );
+            // Stated as the thing that was wrong: at 5 mm the difference is now
+            // within an order of magnitude of what it is at zero penetration,
+            // where before it was four orders above it.
+            assert!(
+                one < 10.0 * touching.max(1e-18),
+                "the depth-proportional term is back: {one} at 5 mm against \
+                 {touching} at zero penetration"
+            );
+        }
+    }
+
     #[test]
     fn implicitfast_agrees_with_the_explicit_step_when_damping_is_negligible() {
         // The two integrators differ by `h * dF/dv`, so as the damping goes to
@@ -2827,6 +5389,534 @@ mod tests {
             assert!(
                 (a - b).abs() < 1e-12,
                 "velocity {i} differs with zero damping: {a} against {b}"
+            );
+        }
+    }
+
+    /// A contact-rich one-entity run: the floating G1 dropped onto the plane,
+    /// which reports 37 rows and 8 contact points at this margin.
+    fn g1_on_the_plane(steps: usize) -> (State, StepReport) {
+        let profile = g1();
+        let options = SimOptions {
+            timestep: Duration::from_micros(500),
+            condim: 3,
+            margin: 0.002,
+            ..SimOptions::default()
+        };
+        let mut world = World::from_profile(&profile, options).with_ground(Ground {
+            height: 0.0,
+            friction: 0.8,
+        });
+        let mut state = world.rest_state();
+        let tau = vec![0.0; world.nv()];
+        let mut report = world.step(&mut state, &tau).unwrap();
+        for _ in 1..steps {
+            report = world.step(&mut state, &tau).unwrap();
+        }
+        (state, report)
+    }
+
+    #[test]
+    fn one_entity_trajectory_is_unchanged_by_the_identity_record() {
+        // `specs/13` 13.2 item 4 adds a *record*, and a record must not be an
+        // input: the identity of a contact's two sides is reported by a step
+        // and read by nothing inside it. The guard is a golden one, stated as
+        // exact `f64` bit patterns rather than a tolerance, because "bit for
+        // bit" is the claim and a tolerance would admit a drift.
+        //
+        // **The literals below were re-derived for Appendix D M-29 and are not
+        // the ones this test shipped with.** The superseded golden was sourced
+        // from the pre-record commit `152a8b1`, which applied every ground
+        // contact row at the shape's own surface; M-29 moved the row to the
+        // midpoint of the two witnesses, which moves each row's lever arm by
+        // half the penetration depth and so moves the trajectory. The old
+        // literals encoded the defective lever arm, so reproducing them would
+        // now be the failure, not the pass. The step's row inventory moved with
+        // them: 37 rows and 5 active joint limits became 34 rows and 2, because
+        // after 40 steps the corrected run is in a slightly different posture.
+        // The 8 contact points are unchanged, as is the fact that the pyramid
+        // groups cover every contact row.
+        //
+        // Where the numbers come from, which is the only thing that makes them
+        // evidence, and which is preserved across the re-derivation: the
+        // 40-step floating-base G1 run below was executed against the
+        // repository at `152a8b1` -- the commit **before** this record existed,
+        // in a detached worktree, same fixture, same `SimOptions`, same host --
+        // with M-29's midpoint applied to that worktree's `build_rows` and
+        // nothing else, its final `q` and `qd` printed as `f64::to_bits`, and
+        // those 71 words transcribed here. The current code, which has both the
+        // record and M-29, reproduces every one of them. They are still not a
+        // snapshot of the present code taken against itself: the claim under
+        // test is "adding the record changed no number", and it is still being
+        // tested against code that does not contain the record.
+        //
+        // Why this fixture and not a toy: 35 degrees of freedom, `nq` = 36,
+        // and at this margin the step carries 32 contact rows in 8 pyramidal
+        // contact points plus the joint-limit rows that follow them -- so the
+        // golden exercises the ground path, the pyramid grouping and the limit
+        // rows, which is exactly the code both changes reached into. A two-link
+        // toy would exercise none of it.
+        const Q_BITS: [u64; 36] = [
+            0xbf5f3437bcfca4c1,
+            0xbf356dd7443766f2,
+            0x3f949621e9e38c1f,
+            0x3feffc6e5986ef30,
+            0xbf383c5fcbf1dd3b,
+            0xbf9e3709680a97d0,
+            0xbf434396981cb830,
+            0x3fb79b2c457758a4,
+            0x3fb756676763745f,
+            0x3f528399cb638743,
+            0xbf32bbe270584395,
+            0x3fb437a47add2d06,
+            0xbf9b06b58d2d64e8,
+            0xbf9b685f370f441f,
+            0x3f7ef59f3caa56ac,
+            0xbf910c01036b8aaa,
+            0x3fc95f693dfd6fcc,
+            0xbf7a1d3ef651af13,
+            0xbfcd6133c2c40584,
+            0x3f87b5a8445053b9,
+            0xbf743c359e288a44,
+            0x3f90cd30caba0fed,
+            0x3fc8fe2cfb33844c,
+            0x3f77f3e477369fbf,
+            0xbfccfc45669c1a45,
+            0xbf87324c0fb65e40,
+            0x3f6530c861110378,
+            0xbf8662f616d70805,
+            0xbfc0692b99bc06b4,
+            0xbfba7d56483be972,
+            0x3f9c06231f2a8350,
+            0x3f81e717dbbf7eca,
+            0x3f8aa939a3c98202,
+            0xbfc0a190c85a4b96,
+            0xbfba80361d1b52ca,
+            0x3f9cf3e5371241e9,
+        ];
+        const QD_BITS: [u64; 35] = [
+            0xbfd2a633ebf71f2e,
+            0xbfa254e5fc5ac9ae,
+            0x3ffe7a3fc89316ec,
+            0xbfb7c72fe74c6cc0,
+            0xc014d31ac1e171d3,
+            0xbfbc564a1b1526b2,
+            0x401b7556b5e6add9,
+            0x401b19ad018776ce,
+            0x3fbbe77e8cbdb8fe,
+            0xbf8f1de0f4d9193c,
+            0x401de482842d6ee2,
+            0xc00b481a2c0d7f1b,
+            0xc00bbe32c06f983e,
+            0x3fe658d03d1fe217,
+            0xbffee621f4dbe356,
+            0x4033579fafc69b09,
+            0xbfe4d38566b6f2d1,
+            0xc03569663caf0b2e,
+            0x3ff0617ef6da0c68,
+            0xbfdab4af15ea37f6,
+            0x3ffe3be6e125a135,
+            0x403301a713ebbfcf,
+            0x3fe2e110f948af90,
+            0xc0351786b2a2e723,
+            0xbff004b218011bbd,
+            0x3fdd6cd7d9e8d3e2,
+            0xbfd4197143d38e3e,
+            0xc02233bf9c26444b,
+            0xc0216563d5f5e4dd,
+            0x4001a2c9a40988f6,
+            0x3fe98616bead9d9f,
+            0x3fe7a0d3ddef0850,
+            0xc022738aeba1e855,
+            0xc021893eda10718c,
+            0x40014696c80c7d97,
+        ];
+        let (state, report) = g1_on_the_plane(40);
+        assert_eq!(report.rows, 34, "the golden run's row count changed");
+        assert_eq!(report.contacts, 8, "the golden run's contact count changed");
+        assert_eq!(state.q.len(), Q_BITS.len());
+        assert_eq!(state.qd.len(), QD_BITS.len());
+        for (i, (value, bits)) in state.q.iter().zip(Q_BITS).enumerate() {
+            assert_eq!(
+                value.to_bits(),
+                bits,
+                "q[{i}] = {value} is not bitwise what it was before the \
+                 contact-identity record existed (M-29 convention)"
+            );
+        }
+        for (i, (value, bits)) in state.qd.iter().zip(QD_BITS).enumerate() {
+            assert_eq!(
+                value.to_bits(),
+                bits,
+                "qd[{i}] = {value} is not bitwise what it was before the \
+                 contact-identity record existed (M-29 convention)"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ground_contact_row_is_applied_midway_between_the_surfaces() {
+        // Appendix D **M-29**, the half of it that is in every single-entity
+        // run this crate has ever measured: the ground branch applied its row
+        // at `point.z - radius`, the shape's own surface, which is `depth/2`
+        // below the example's contact position ("midway between the two
+        // surfaces", `docs/example-system-specs/04`). The plane is always the
+        // second shape, so this never showed up as an order dependence; it
+        // showed up as a lever arm biased by half the penetration depth in
+        // every ground row, about 2.2 mm at the recorded stance minimum.
+        //
+        // One 0.3 m ball placed 5 mm into the plane, one step, and the row's
+        // own point of application read off the identity record -- which
+        // reports what `solver::contact_rows` was given, not a recomputation.
+        let ball = free_sphere(0.3, "ball");
+        let options = SimOptions {
+            timestep: Duration::from_millis(1),
+            condim: 3,
+            margin: 0.01,
+            ..SimOptions::default()
+        };
+        let mut world = World::from_profile(&ball, options).with_ground(Ground {
+            height: 0.0,
+            friction: 0.8,
+        });
+        let mut state = world.rest_state();
+        // 0.295 m of centre height is 5 mm of overlap for a 0.3 m sphere. The
+        // placement is not run through `rest_state_at`, which refuses a shape
+        // below the ground collider by design.
+        state.q[2] = 0.295;
+        let tau = vec![0.0; world.nv()];
+        let report = world.step(&mut state, &tau).expect("the step succeeds");
+        assert_eq!(report.contacts, 1, "one sphere, one ground contact");
+        let r = &report.contact_identity[0];
+        assert_eq!(r.class, PairClass::EntityEnvironment);
+        assert!(
+            (r.depth - 0.005).abs() < 1e-15,
+            "not 5 mm of overlap: {}",
+            r.depth
+        );
+        // The witnesses: one on the sphere, one on the plane, `depth` apart.
+        assert!((r.witness_a[2] - -0.005).abs() < 1e-15, "{:?}", r.witness_a);
+        assert!((r.witness_b[2] - 0.0).abs() < 1e-15, "{:?}", r.witness_b);
+        // The row went between them, not on either. The old convention would
+        // put this at -0.005; the difference is `depth/2` and it is the whole
+        // of M-29's single-entity half.
+        assert!(
+            (r.point[2] - -0.0025).abs() < 1e-15,
+            "the ground row is not midway between the surfaces: {:?}",
+            r.point
+        );
+        assert!(
+            (r.point[2] - 0.5 * (r.witness_a[2] + r.witness_b[2])).abs() < 1e-18,
+            "the point is not the mean of the witnesses"
+        );
+        // A normal force was actually generated at that point, so this is the
+        // row the solver solved and not an unused record.
+        assert!(
+            report.normal_force > 0.0,
+            "the contact carried no normal force: {}",
+            report.normal_force
+        );
+    }
+
+    #[test]
+    fn the_identity_record_is_one_entry_per_contact_row_in_row_order() {
+        // The alignment `ContactIdentity` promises, on the real fixture rather
+        // than on a one-contact rig: one entry per contact row, in row order,
+        // `row` equal to its own index, the pyramid groups contiguous and
+        // partitioning the contact rows exactly, and the record's length equal
+        // to the row count less the joint-limit rows.
+        // The inventory is 34 rows, 8 contacts and 2 active limits under the
+        // M-29 midpoint convention; it was 37 and 5 when the row was applied at
+        // the shape's surface, because after 40 steps the corrected run is in a
+        // slightly different posture. The alignment this test is about does not
+        // depend on either number, but stating them keeps the test honest about
+        // which run it is reading.
+        let (_, report) = g1_on_the_plane(40);
+        let record = &report.contact_identity;
+        assert_eq!(report.rows, 34);
+        assert_eq!(report.contacts, 8);
+        assert_eq!(report.limits, 2);
+        // 8 pyramidal contacts at `condim` 3 are 32 rows, and the limit rows
+        // follow them: the record covers the contact rows and only those.
+        assert_eq!(record.len(), report.rows - report.limits);
+        assert_eq!(record.len(), 4 * report.contacts);
+        for (i, r) in record.iter().enumerate() {
+            assert_eq!(r.row, i, "record {i} does not name its own row");
+            assert_eq!(r.row_count, 4, "a condim-3 contact is four pyramid rows");
+            assert!(r.first_row <= i && i < r.first_row + r.row_count);
+            assert_eq!(r.first_row % 4, 0, "the groups are not contiguous");
+        }
+        // Every record of one group names the same contact, and the group's
+        // normal impulse is shared by its rows.
+        for group in record.chunks(4) {
+            for r in group {
+                assert_eq!(r.first_row, group[0].first_row);
+                assert_eq!(r.body_a, group[0].body_a);
+                assert_eq!(r.shape_a, group[0].shape_a);
+                assert_eq!(r.point, group[0].point);
+                assert_eq!(r.normal_impulse, group[0].normal_impulse);
+            }
+        }
+        // The impulse convention, checked against the one number the report
+        // already published in newtons: `normal_force` is the sum of every
+        // contact row's force, so `normal_force * h` is the sum of every
+        // row's own impulse. Exact to round-off over 32 rows: 1e-12 relative
+        // is four orders above `f64::EPSILON * 32` and admits no real
+        // disagreement between a force and an impulse.
+        let h = 500e-6;
+        let summed: f64 = record.iter().map(|r| r.row_impulse).sum();
+        assert!(
+            (summed - report.normal_force * h).abs() <= 1e-12 * summed.abs(),
+            "row impulses sum to {summed} N s against normal_force * h = {}",
+            report.normal_force * h
+        );
+        // And the per-contact normal impulse is that same total, counted once
+        // per contact rather than once per row.
+        let per_contact: f64 = record
+            .iter()
+            .filter(|r| r.row == r.first_row)
+            .map(|r| r.normal_impulse)
+            .sum();
+        assert!((per_contact - summed).abs() <= 1e-12 * summed.abs());
+    }
+
+    #[test]
+    fn a_ground_contact_names_the_entity_on_one_side_and_the_environment_on_the_other() {
+        // 13.2 item 4's "on both sides" where one side is scenery: the entity,
+        // the link and the shape on side A, and nothing at all on side B,
+        // because the ground plane is not an entity, not a body and not one of
+        // the world's shapes. A record that invented an entity 0 or a body 0
+        // for the plane would be worse than an absent one.
+        let ball = free_sphere(0.3, "ball");
+        let options = SimOptions {
+            timestep: Duration::from_millis(1),
+            condim: 3,
+            margin: 0.01,
+            ..SimOptions::default()
+        };
+        let mut world = World::from_profiles(&[&ball, &ball], options).with_ground(Ground {
+            height: 0.0,
+            friction: 0.8,
+        });
+        // Far apart, so the only contacts are the two ground contacts.
+        let mut state = world
+            .rest_state_at(&[at(-2.0, 0.0, 0.3), at(2.0, 0.0, 0.3)])
+            .expect("resting on the plane, well apart");
+        let tau = vec![0.0; world.nv()];
+        // Both balls moving down at 0.5 m/s, so the relative velocity at the
+        // contact point is a stated number rather than whatever one step of
+        // gravity happens to leave behind.
+        for entity in 0..2 {
+            state.qd[world.entity_span(entity).unwrap().v_adr + 2] = -0.5;
+        }
+        let report = world.step(&mut state, &tau).unwrap();
+        assert_eq!(report.contacts, 2, "one ground contact per ball");
+        let record = &report.contact_identity;
+        assert_eq!(record.len(), 4 * report.contacts);
+        let mut entities: Vec<usize> = Vec::new();
+        for r in record {
+            assert_eq!(r.class, PairClass::EntityEnvironment);
+            let entity = r.entity_a.expect("the shape's side names its entity");
+            if !entities.contains(&entity) {
+                entities.push(entity);
+            }
+            // Side B is the environment, named by its absence and not by a
+            // default index.
+            assert_eq!(r.entity_b, None, "the plane is not an entity");
+            assert_eq!(r.body_b, None, "the plane is not a body");
+            assert_eq!(r.shape_b, None, "the plane is not one of the shapes");
+            // Side A is a real body of a real shape of that entity.
+            assert_eq!(
+                world.model.entity_of_body(r.body_a),
+                Some(entity),
+                "body {} is not entity {entity}'s",
+                r.body_a
+            );
+            assert!(r.shape_a < world.shapes.len());
+            assert_eq!(r.shape_a, entity, "one shape per ball, in entity order");
+            assert_eq!(r.normal, [0.0, 0.0, 1.0], "the plane's own normal");
+            // A ball placed exactly on the plane touches at zero depth, which
+            // is inside the 10 mm margin and so is a live row.
+            assert!(
+                r.depth > -0.01 && r.depth < 0.01,
+                "a resting contact is inside the margin: {}",
+                r.depth
+            );
+            // The relative velocity at the contact point is the ball's own,
+            // because the plane is static: 0.5 m/s downward, against the
+            // normal, which is what a hit attribution would read as the
+            // closing speed.
+            assert!(
+                (r.relative_velocity[2] + 0.5).abs() < 1e-12,
+                "the contact point's velocity is not the ball's: {:?}",
+                r.relative_velocity
+            );
+            assert!(
+                r.normal_impulse > 0.0,
+                "the solver applied no impulse to a resting contact"
+            );
+        }
+        entities.sort_unstable();
+        assert_eq!(entities, vec![0, 1], "both entities are named");
+    }
+
+    #[test]
+    fn a_cross_entity_contact_names_both_sides_with_the_solver_impulse() {
+        // 13.2 item 4 in full, and the reason it exists: "a contact record
+        // without a counterparty cannot attribute anything". Two 0.3 m balls
+        // overlapping by 5 mm inside a 10 mm margin, which is the same rig the
+        // entity-order measurement above uses, so the two tests describe one
+        // scene from two sides.
+        let ball = free_sphere(0.3, "ball");
+        let options = SimOptions {
+            timestep: Duration::from_millis(1),
+            condim: 3,
+            margin: 0.01,
+            ..SimOptions::default()
+        };
+        let mut world = World::from_profiles(&[&ball, &ball], options)
+            .with_ground(Ground {
+                height: 0.0,
+                friction: 0.8,
+            })
+            .with_cross_entity_friction(0.5);
+        let mut state = world
+            .rest_state_at(&[at(-0.2975, 0.0, 0.3), at(0.2975, 0.0, 0.3)])
+            .expect("resting on the plane and touching within the margin");
+        let tau = vec![0.0; world.nv()];
+        // Push the two together along x, so the cross-entity contact carries a
+        // real approach velocity and the solver a real impulse, rather than
+        // the near-zero one a pair merely resting against each other gives.
+        state.qd[world.entity_span(0).unwrap().v_adr] = 1.0;
+        state.qd[world.entity_span(1).unwrap().v_adr] = -1.0;
+        let report = world.step(&mut state, &tau).unwrap();
+        let record = &report.contact_identity;
+        assert_eq!(record.len(), 4 * report.contacts);
+        let cross: Vec<&ContactIdentity> = record
+            .iter()
+            .filter(|r| r.class == PairClass::CrossEntity)
+            .collect();
+        assert_eq!(cross.len(), 4, "one condim-3 cross-entity contact, 4 rows");
+        for r in &cross {
+            // Both sides named: entity, link and shape, each a real index.
+            let (ea, eb) = (
+                r.entity_a.expect("side A names its entity"),
+                r.entity_b.expect("side B names its entity"),
+            );
+            assert_ne!(ea, eb, "a cross-entity pair names two different entities");
+            assert_eq!(world.model.entity_of_body(r.body_a), Some(ea));
+            let body_b = r.body_b.expect("side B names its link");
+            assert_eq!(world.model.entity_of_body(body_b), Some(eb));
+            assert_ne!(r.body_a, body_b, "both sides are the same link");
+            let shape_b = r.shape_b.expect("side B names its shape");
+            assert_ne!(r.shape_a, shape_b, "both sides are the same shape");
+            assert!(r.shape_a < world.shapes.len() && shape_b < world.shapes.len());
+            // The impulse the solver applied, not a number from the geometry.
+            assert!(
+                r.normal_impulse > 1e-6,
+                "a 2 m/s closing contact got no impulse: {}",
+                r.normal_impulse
+            );
+            assert!(r.row_impulse >= 0.0, "a pyramid edge is non-negative");
+            // The normal: unit length, and along the line of centres, which
+            // for two spheres placed on x is +/- x.
+            let n = r.normal;
+            let norm = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((norm - 1.0).abs() < 1e-12, "the normal is not unit: {n:?}");
+            assert!(n[0].abs() > 1.0 - 1e-9, "the normal is not along x: {n:?}");
+            // The relative velocity at the contact point: the two balls close
+            // at 2 m/s along x, so the component along the line of centres is
+            // that, to the accuracy of one step's gravity.
+            let along = r.relative_velocity[0] * n[0];
+            assert!(
+                (along.abs() - 2.0).abs() < 1e-6,
+                "the closing speed is not 2 m/s: {:?}",
+                r.relative_velocity
+            );
+            // The depth the narrow phase reported, which is the 5 mm the two
+            // placements declare, to the round-off of the sphere-sphere
+            // distance (a few ULP of 0.3, so 1e-15 m).
+            assert!(
+                (r.depth - 0.005).abs() < 1e-15,
+                "not 5 mm of overlap: {}",
+                r.depth
+            );
+        }
+        // The counterparty is what makes this a record and not a count: the
+        // cross-entity rows name both balls, where the ground rows name one
+        // ball and the environment.
+        let environment = record
+            .iter()
+            .filter(|r| r.class == PairClass::EntityEnvironment)
+            .count();
+        assert_eq!(environment, record.len() - 4, "the rest are ground rows");
+        // And the convention the row was built under is visible in the record
+        // itself rather than only in a permuted trajectory.
+        //
+        // This assertion changed with Appendix D **M-29**, deliberately and by
+        // name. It used to require `|point - centre_a| ~= 0.3`, the radius:
+        // the contact point sat on the **first** shape's surface, a whole
+        // penetration depth from the second's. The example's contact position
+        // is the midpoint of the two witnesses, so for two spheres of equal
+        // radius the point must now be **equidistant from both centres**, and
+        // that distance must be `radius - depth/2`. The equidistance is the
+        // load-bearing half: it is what makes the row independent of which
+        // shape the pair loop reached first, and it holds exactly rather than
+        // to a slack, because the midpoint of two witnesses on the line of
+        // centres is the centre of that line. The 2e-3 slack on the magnitude
+        // is unchanged and is there for one step of motion, not for the
+        // convention: `state` is read after the step, so the two balls have
+        // already closed by about a millimetre each.
+        let r = cross[0];
+        assert!(r.shape_a < r.shape_b.unwrap());
+        let distance_to = |entity: usize| {
+            let c = world.entity_q(entity, &state.q).unwrap();
+            ((r.point[0] - c[0]).powi(2)
+                + (r.point[1] - c[1]).powi(2)
+                + (r.point[2] - c[2]).powi(2))
+            .sqrt()
+        };
+        let (da, db) = (
+            distance_to(r.entity_a.unwrap()),
+            distance_to(r.entity_b.unwrap()),
+        );
+        assert!(
+            (da - db).abs() < 1e-12,
+            "the midpoint of two equal spheres' witnesses must be equidistant \
+             from their centres: {da} from shape {}'s and {db} from shape {}'s",
+            r.shape_a,
+            r.shape_b.unwrap()
+        );
+        // `radius - depth/2` = 0.3 - 0.0025, the midpoint of two surfaces 5 mm
+        // into each other.
+        assert!(
+            (da - 0.2975).abs() < 2e-3,
+            "the contact point is not midway between the two surfaces: {da} \
+             from each centre, expected {}",
+            0.3 - 0.5 * r.depth
+        );
+        // The witnesses are still reported, each on its own surface, so
+        // averaging them did not destroy them: each is `radius` from its own
+        // centre and they are `depth` apart.
+        let witness_gap = ((r.witness_a[0] - r.witness_b[0]).powi(2)
+            + (r.witness_a[1] - r.witness_b[1]).powi(2)
+            + (r.witness_a[2] - r.witness_b[2]).powi(2))
+        .sqrt();
+        assert!(
+            (witness_gap - r.depth).abs() < 1e-12,
+            "the two witnesses are {witness_gap} apart, not the reported depth {}",
+            r.depth
+        );
+        for (w, entity) in [
+            (r.witness_a, r.entity_a.unwrap()),
+            (r.witness_b, r.entity_b.unwrap()),
+        ] {
+            let c = world.entity_q(entity, &state.q).unwrap();
+            let radius =
+                ((w[0] - c[0]).powi(2) + (w[1] - c[1]).powi(2) + (w[2] - c[2]).powi(2)).sqrt();
+            assert!(
+                (radius - 0.3).abs() < 2e-3,
+                "witness {w:?} is {radius} from entity {entity}'s centre, not on its surface"
             );
         }
     }

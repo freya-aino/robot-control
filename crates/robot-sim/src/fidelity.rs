@@ -1393,6 +1393,19 @@ const PLANE_HORIZON_NANOS: u64 = 2_000_000_000;
 /// records that the battery had no contact, collision or constraint row at all,
 /// and that this was the region where most of the audit's findings lived; this
 /// is the force-balance half of closing that.
+///
+/// # What this row does not cover, measured
+///
+/// This check and [`friction_cone_bound`] call [`crate::solver::contact_rows`]
+/// **directly**, with a scenario of their own: a free body whose own origin is
+/// the contact point and whose penetration is `-z`. Neither goes through
+/// `World::build_rows`, so neither exercises the narrow phase's contact-point
+/// convention. Appendix D **M-29** was corrected by moving that convention from
+/// a surface witness to the midpoint of the two witnesses, and every number in
+/// this battery, at both declared tiers, was **bitwise unchanged** by it — which
+/// is a statement about this battery's coverage and not a confirmation of the
+/// change. M-20 stays open for that reason: the row that would have caught M-29
+/// is a `World`-level ground-contact check, and the battery has none.
 fn plane_normal_force_balance(dt: Duration) -> Result<Measurement, BatteryError> {
     use crate::composite::{com_vel, forward_dynamics, position, CompositeModel, CompositeState};
     use crate::solver::{contact_rows, default_solimp, default_solref, solve, SolverConfig};

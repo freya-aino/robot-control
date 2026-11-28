@@ -154,6 +154,50 @@ impl DofTree {
     }
 }
 
+/// The contiguous span one entity owns in a compiled model.
+///
+/// `SPECS.md` Section 9.8.1 item 5 (`TODO(ME-05)`) requires the world state to
+/// be entity-indexed: "a single `q`/`qd` pair partitioned into contiguous
+/// per-entity spans, with a stable entity order recorded in the compiled
+/// model". This is that record, and `specs/13-multi-entity-worlds.md`'s purity
+/// contract is why it is six offsets rather than a map: "per-entity `q`/`qd`
+/// spans are offsets, not a map", so entity partitioning stays index
+/// arithmetic over plain arrays on every algorithm path.
+///
+/// Bodies are contiguous too, which is not required by the clause but follows
+/// from how a model is composed ([`CompositeModel::from_profiles`] appends one
+/// compiled tree after another) and is what lets a contact row name the entity
+/// of a body without a search.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct EntitySpan {
+    /// First body index this entity owns.
+    pub body_adr: usize,
+    /// Number of bodies it owns.
+    pub body_num: usize,
+    /// First position coordinate it owns, in **internal** order.
+    pub q_adr: usize,
+    /// Number of position coordinates it owns.
+    pub q_num: usize,
+    /// First degree of freedom it owns, in **internal** order.
+    pub v_adr: usize,
+    /// Number of degrees of freedom it owns.
+    pub v_num: usize,
+}
+
+impl EntitySpan {
+    /// Whether this entity owns `body`.
+    #[must_use]
+    pub fn holds_body(&self, body: usize) -> bool {
+        body >= self.body_adr && body < self.body_adr + self.body_num
+    }
+
+    /// Whether this entity owns degree of freedom `dof`, in internal order.
+    #[must_use]
+    pub fn holds_dof(&self, dof: usize) -> bool {
+        dof >= self.v_adr && dof < self.v_adr + self.v_num
+    }
+}
+
 /// A profile reduced to the plain-array model this module's algorithms read.
 ///
 /// # Two degree-of-freedom orderings
@@ -195,6 +239,13 @@ pub struct CompositeModel {
     /// `qpos_ext_of_int[i]` is the external index of internal position
     /// coordinate `i`.
     pub qpos_ext_of_int: Vec<usize>,
+    /// One span per entity, in the stable entity order of the composition
+    /// this model was compiled from (`SPECS.md` Section 9.8.1 item 5).
+    ///
+    /// A model compiled from one profile has exactly one span, covering
+    /// everything, so the single-entity case is the one-entity case of the
+    /// general one rather than a different shape.
+    pub entities: Vec<EntitySpan>,
 }
 
 /// Output of the position stage (§2.1, §2.2, §2.3).
@@ -505,6 +556,14 @@ impl CompositeModel {
                 qpos_ext_of_int[body.qpos_adr + k] = body.ext_qpos_adr + k;
             }
         }
+        let entities = vec![EntitySpan {
+            body_adr: 0,
+            body_num: bodies.len(),
+            q_adr: 0,
+            q_num: next_qpos,
+            v_adr: 0,
+            v_num: next_dof,
+        }];
         Self {
             bodies,
             tree,
@@ -512,7 +571,150 @@ impl CompositeModel {
             gravity: [g.x, g.y, g.z],
             dof_ext_of_int,
             qpos_ext_of_int,
+            entities,
         }
+    }
+
+    /// Builds one model holding several entities, in the given order.
+    ///
+    /// `SPECS.md` Section 9.8.1 item 5 (`TODO(ME-05)`) requires an
+    /// entity-indexed state, and `specs/13-multi-entity-worlds.md` item 1 of
+    /// "Done when" requires that a one-entity scene still compile to the model
+    /// the single-entity path produces. Both are satisfied the same way: this
+    /// function compiles each profile with [`Self::from_profile`], unchanged,
+    /// and appends the results. One profile therefore goes through exactly the
+    /// code it went through before, and `from_profiles(&[p])` is
+    /// `from_profile(p)` in every field.
+    ///
+    /// Appending is index arithmetic and nothing else: the second tree's body
+    /// indices, `parent`, `rootid`, `dof_adr`, `qpos_adr`, `ext_dof_adr` and
+    /// `ext_qpos_adr` shift past the first's, and [`build_dof_tree`] is re-run
+    /// over the result. That this suffices is the first half of Appendix B
+    /// S-12 and it is measured, not assumed: the module's own tests show the
+    /// position stage, `crb` (`M` is exactly block diagonal), the
+    /// factorization, `rne`, `com_vel`, `forward_dynamics`, `integrate_pos`
+    /// and `kinetic_energy` agreeing bit-for-bit with the per-entity results,
+    /// on a three-link chain, two free bodies and two floating-base G1s.
+    ///
+    /// A placement is **not** applied here. Per `specs/13` item 3 of 13.1 the
+    /// compiled bodies are placement-independent and an entity's root
+    /// placement enters as its root body's initial `q`, inside that entity's
+    /// own span.
+    ///
+    /// # Panics
+    ///
+    /// If `profiles` is empty, or if two profiles declare different gravity:
+    /// one model has one gravity vector, and silently taking the first
+    /// profile's would make an entity fall at a rate its own description does
+    /// not state. A caller composing a scene is expected to have refused both
+    /// cases by name already (`robot_model::scene`).
+    #[must_use]
+    pub fn from_profiles(profiles: &[&RobotProfile]) -> Self {
+        assert!(
+            !profiles.is_empty(),
+            "a composition declares at least one entity"
+        );
+        let mut model = Self::from_profile(profiles[0]);
+        for profile in &profiles[1..] {
+            let next = Self::from_profile(profile);
+            assert!(
+                model.gravity == next.gravity,
+                "entities of one scene share one gravity vector"
+            );
+            model.append(&next);
+        }
+        model
+    }
+
+    /// Appends `other`'s tree, shifting every index past this model's own.
+    fn append(&mut self, other: &Self) {
+        let body_shift = self.bodies.len();
+        let v_shift = self.nv();
+        let q_shift = self.nq;
+        self.bodies.reserve(other.bodies.len());
+        for body in &other.bodies {
+            let mut moved = body.clone();
+            moved.parent = body.parent.map(|p| p + body_shift);
+            moved.rootid = body.rootid + body_shift;
+            moved.dof_adr += v_shift;
+            moved.qpos_adr += q_shift;
+            // The external layout is partitioned per entity as well, so an
+            // entity's external span is contiguous for the same reason its
+            // internal one is.
+            moved.ext_dof_adr += v_shift;
+            moved.ext_qpos_adr += q_shift;
+            self.bodies.push(moved);
+        }
+        let nv = v_shift + other.nv();
+        self.nq = q_shift + other.nq;
+        self.tree = build_dof_tree(&self.bodies, nv);
+        self.dof_ext_of_int = vec![0; nv];
+        self.qpos_ext_of_int = vec![0; self.nq];
+        for body in &self.bodies {
+            for k in 0..body.dof_num {
+                self.dof_ext_of_int[body.dof_adr + k] = body.ext_dof_adr + k;
+            }
+            for k in 0..body.qpos_num {
+                self.qpos_ext_of_int[body.qpos_adr + k] = body.ext_qpos_adr + k;
+            }
+        }
+        for span in &other.entities {
+            self.entities.push(EntitySpan {
+                body_adr: span.body_adr + body_shift,
+                body_num: span.body_num,
+                q_adr: span.q_adr + q_shift,
+                q_num: span.q_num,
+                v_adr: span.v_adr + v_shift,
+                v_num: span.v_num,
+            });
+        }
+    }
+
+    /// Number of entities. One for a model compiled from a single profile.
+    #[must_use]
+    pub fn entity_count(&self) -> usize {
+        self.entities.len()
+    }
+
+    /// The span of entity `entity`, or `None` if the model has no such entity.
+    #[must_use]
+    pub fn entity(&self, entity: usize) -> Option<&EntitySpan> {
+        self.entities.get(entity)
+    }
+
+    /// Which entity owns `body`, or `None` for a body index out of range.
+    ///
+    /// A linear scan over entities, which is what keeps the lookup allocation
+    /// free and map free; a scene holds a handful of entities, not a
+    /// population of them.
+    #[must_use]
+    pub fn entity_of_body(&self, body: usize) -> Option<usize> {
+        self.entities.iter().position(|s| s.holds_body(body))
+    }
+
+    /// Which entity owns internal degree of freedom `dof`, or `None` when the
+    /// index is out of range.
+    #[must_use]
+    pub fn entity_of_dof(&self, dof: usize) -> Option<usize> {
+        self.entities.iter().position(|s| s.holds_dof(dof))
+    }
+
+    /// The slice of a full-width position vector that belongs to `entity`.
+    ///
+    /// This is the entity-indexed accessor 13.1 item 2 of
+    /// `specs/13-multi-entity-worlds.md` requires, in its simplest form: the
+    /// caller keeps one `q` and reads one entity's part of it.
+    #[must_use]
+    pub fn entity_q<'a>(&self, entity: usize, q: &'a [f64]) -> Option<&'a [f64]> {
+        let span = self.entity(entity)?;
+        q.get(span.q_adr..span.q_adr + span.q_num)
+    }
+
+    /// The slice of a full-width velocity vector that belongs to `entity`.
+    #[must_use]
+    pub fn entity_qd<'a>(&self, entity: usize, qd: &'a [f64]) -> Option<&'a [f64]> {
+        let span = self.entity(entity)?;
+        qd.get(span.v_adr..span.v_adr + span.v_num)
     }
 
     /// Number of degrees of freedom.
@@ -2690,5 +2892,324 @@ mod tests {
         let r = [0.0, 0.0, 0.4];
         let along = [0.0, 0.0, 2.0];
         assert_close(&deriv_expmap(r, along), &along, 1e-15, "parallel");
+    }
+
+    // ---------------------------------------------------------------------
+    // Multi-entity compilation (`SPECS.md` Section 9.8.1 item 5,
+    // `TODO(ME-05)`; `specs/13-multi-entity-worlds.md` 13.1).
+    //
+    // Appendix B S-12 asks whether the reading that this module needs no
+    // change for a second kinematic tree — it already carries a per-tree
+    // `rootid` and one reference point per tree — is actually true of its
+    // recursions, its factorization and the rows built over them, and it fixes
+    // the order: build the two-entity model and step it before choosing where
+    // the description lives. These tests are that measurement. Each one
+    // compares a two-entity model against the two single-entity models it was
+    // composed from with `assert_eq!` on `f64`, not a tolerance: the claim is
+    // bit-for-bit agreement, because index arithmetic cannot change an
+    // arithmetic result, and a tolerance would hide it if it did.
+    // ---------------------------------------------------------------------
+
+    /// `q` or `qd` for a two-entity model from the two single-entity vectors,
+    /// which is the span arithmetic a caller does.
+    fn join(a: &[f64], b: &[f64]) -> Vec<f64> {
+        let mut out = a.to_vec();
+        out.extend_from_slice(b);
+        out
+    }
+
+    #[test]
+    fn one_profile_compiles_to_the_present_single_entity_model() {
+        // The constraint on the description form C-31 picks, and the reason
+        // `from_profiles` is a fold over the unchanged `from_profile`.
+        let profile = three_link_chain();
+        let one = CompositeModel::from_profile(&profile);
+        let composed = CompositeModel::from_profiles(&[&profile]);
+        assert_eq!(composed.nq, one.nq);
+        assert_eq!(composed.nv(), one.nv());
+        assert_eq!(composed.gravity, one.gravity);
+        assert_eq!(composed.dof_ext_of_int, one.dof_ext_of_int);
+        assert_eq!(composed.qpos_ext_of_int, one.qpos_ext_of_int);
+        assert_eq!(composed.tree.dof_parentid, one.tree.dof_parentid);
+        assert_eq!(composed.tree.dof_bodyid, one.tree.dof_bodyid);
+        assert_eq!(composed.tree.rownnz, one.tree.rownnz);
+        assert_eq!(composed.tree.rowadr, one.tree.rowadr);
+        assert_eq!(composed.tree.colind, one.tree.colind);
+        assert_eq!(composed.tree.nc, one.tree.nc);
+        assert_eq!(composed.bodies.len(), one.bodies.len());
+        for (b, (got, want)) in composed.bodies.iter().zip(&one.bodies).enumerate() {
+            assert_eq!(got.parent, want.parent, "parent of body {b}");
+            assert_eq!(got.rootid, want.rootid, "rootid of body {b}");
+            assert_eq!(got.dof_adr, want.dof_adr, "dof_adr of body {b}");
+            assert_eq!(got.qpos_adr, want.qpos_adr, "qpos_adr of body {b}");
+            assert_eq!(got.ext_dof_adr, want.ext_dof_adr, "ext_dof_adr of body {b}");
+            assert_eq!(
+                got.ext_qpos_adr, want.ext_qpos_adr,
+                "ext_qpos_adr of body {b}"
+            );
+        }
+        // One entity, one span, covering everything.
+        assert_eq!(one.entity_count(), 1);
+        assert_eq!(composed.entities, one.entities);
+        assert_eq!(
+            composed.entities[0],
+            EntitySpan {
+                body_adr: 0,
+                body_num: one.bodies.len(),
+                q_adr: 0,
+                q_num: one.nq,
+                v_adr: 0,
+                v_num: one.nv(),
+            }
+        );
+    }
+
+    #[test]
+    fn two_entities_own_contiguous_spans_in_a_stable_order() {
+        let profile = three_link_chain();
+        let one = CompositeModel::from_profile(&profile);
+        let two = CompositeModel::from_profiles(&[&profile, &profile]);
+        assert_eq!(two.entity_count(), 2);
+        assert_eq!(two.nq, 2 * one.nq);
+        assert_eq!(two.nv(), 2 * one.nv());
+
+        let a = *two.entity(0).expect("entity 0");
+        let b = *two.entity(1).expect("entity 1");
+        assert_eq!(a.q_adr, 0);
+        assert_eq!(a.v_adr, 0);
+        // Contiguous and exhaustive: the second span starts where the first
+        // ends, and together they cover the state.
+        assert_eq!(b.q_adr, a.q_adr + a.q_num);
+        assert_eq!(b.v_adr, a.v_adr + a.v_num);
+        assert_eq!(b.body_adr, a.body_adr + a.body_num);
+        assert_eq!(a.q_num + b.q_num, two.nq);
+        assert_eq!(a.v_num + b.v_num, two.nv());
+        assert_eq!(a.body_num + b.body_num, two.bodies.len());
+        assert!(two.entity(2).is_none());
+
+        for body in 0..two.bodies.len() {
+            let expected = usize::from(body >= a.body_num);
+            assert_eq!(
+                two.entity_of_body(body),
+                Some(expected),
+                "entity of body {body}"
+            );
+        }
+        for dof in 0..two.nv() {
+            let expected = usize::from(dof >= a.v_num);
+            assert_eq!(
+                two.entity_of_dof(dof),
+                Some(expected),
+                "entity of dof {dof}"
+            );
+        }
+        assert_eq!(two.entity_of_body(two.bodies.len()), None);
+        assert_eq!(two.entity_of_dof(two.nv()), None);
+
+        // The entity-indexed accessor of 13.1 item 2: one state vector, read
+        // one entity at a time.
+        let qa = vec![0.3, -0.7, 1.1];
+        let qb = vec![-0.2, 0.5, 0.9];
+        let q = join(&qa, &qb);
+        assert_eq!(two.entity_q(0, &q), Some(&qa[..]));
+        assert_eq!(two.entity_q(1, &q), Some(&qb[..]));
+        assert_eq!(two.entity_qd(1, &q), Some(&qb[..]));
+        assert_eq!(two.entity_q(2, &q), None);
+    }
+
+    #[test]
+    fn two_entities_make_the_mass_matrix_block_diagonal() {
+        let profile = three_link_chain();
+        let one = CompositeModel::from_profile(&profile);
+        let two = CompositeModel::from_profiles(&[&profile, &profile]);
+
+        let qa = [0.3, -0.7, 1.1];
+        let qb = [-0.2, 0.5, 0.9];
+        let pos_a = position(&one, &qa).expect("first entity");
+        let pos_b = position(&one, &qb).expect("second entity");
+        let pos = position(&two, &join(&qa, &qb)).expect("two entities");
+
+        let n = one.nv();
+        let m = full_m(&two.tree, &crb(&two, &pos));
+        let ma = full_m(&one.tree, &crb(&one, &pos_a));
+        let mb = full_m(&one.tree, &crb(&one, &pos_b));
+        for i in 0..2 * n {
+            for j in 0..2 * n {
+                let got = m[i * 2 * n + j];
+                let want = if i < n && j < n {
+                    ma[i * n + j]
+                } else if i >= n && j >= n {
+                    mb[(i - n) * n + (j - n)]
+                } else {
+                    // Two entities not in contact are dynamically
+                    // independent, so the off-diagonal blocks are not
+                    // small — they are zero.
+                    0.0
+                };
+                assert_eq!(
+                    got, want,
+                    "M[{i}][{j}] of the two-entity model is {got}, expected {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_entities_step_exactly_as_two_separate_models_do() {
+        let profile = three_link_chain();
+        let one = CompositeModel::from_profile(&profile);
+        let two = CompositeModel::from_profiles(&[&profile, &profile]);
+
+        let qa = vec![0.3, -0.7, 1.1];
+        let qb = vec![-0.2, 0.5, 0.9];
+        let qda = vec![0.1, 0.2, -0.3];
+        let qdb = vec![-0.4, 0.05, 0.6];
+        let taua = vec![1.0, -2.0, 0.5];
+        let taub = vec![-0.25, 0.75, 3.0];
+
+        let pos_a = position(&one, &qa).expect("first entity");
+        let pos_b = position(&one, &qb).expect("second entity");
+        let pos = position(&two, &join(&qa, &qb)).expect("two entities");
+
+        // The position stage is per body, so the second entity's entries must
+        // be what the single-entity model computes, to the bit.
+        let shift = one.bodies.len();
+        for b in 0..shift {
+            assert_eq!(pos.xpos[b], pos_a.xpos[b], "xpos of entity 0 body {b}");
+            assert_eq!(pos.xmat[b], pos_a.xmat[b], "xmat of entity 0 body {b}");
+            assert_eq!(
+                pos.subtree_com[b], pos_a.subtree_com[b],
+                "subtree_com of entity 0 body {b}"
+            );
+            assert_eq!(
+                pos.cinert[b], pos_a.cinert[b],
+                "cinert of entity 0 body {b}"
+            );
+            assert_eq!(
+                pos.xpos[b + shift],
+                pos_b.xpos[b],
+                "xpos of entity 1 body {b}"
+            );
+            assert_eq!(
+                pos.xmat[b + shift],
+                pos_b.xmat[b],
+                "xmat of entity 1 body {b}"
+            );
+            assert_eq!(
+                pos.subtree_com[b + shift],
+                pos_b.subtree_com[b],
+                "subtree_com of entity 1 body {b}"
+            );
+        }
+
+        let bias = rne(&two, &pos, &join(&qda, &qdb), None).expect("two-entity bias");
+        let bias_a = rne(&one, &pos_a, &qda, None).expect("entity 0 bias");
+        let bias_b = rne(&one, &pos_b, &qdb, None).expect("entity 1 bias");
+        assert_eq!(bias, join(&bias_a, &bias_b), "qfrc_bias");
+
+        let acc =
+            forward_dynamics(&two, &pos, &join(&qda, &qdb), &join(&taua, &taub)).expect("two");
+        let acc_a = forward_dynamics(&one, &pos_a, &qda, &taua).expect("entity 0");
+        let acc_b = forward_dynamics(&one, &pos_b, &qdb, &taub).expect("entity 1");
+        assert_eq!(acc, join(&acc_a, &acc_b), "qacc");
+
+        let diag = inverse_inertia_diagonal(&two, &pos).expect("two-entity inverse inertia");
+        let diag_a = inverse_inertia_diagonal(&one, &pos_a).expect("entity 0");
+        let diag_b = inverse_inertia_diagonal(&one, &pos_b).expect("entity 1");
+        assert_eq!(diag, join(&diag_a, &diag_b), "M^-1 diagonal");
+    }
+
+    #[test]
+    fn two_free_entities_keep_the_free_joint_convention_per_entity() {
+        // 13.1 item 4: the `Free`-joint convention applies per entity,
+        // unchanged and without exception — two root velocity spans are the
+        // same layout at different offsets.
+        let profile = free_body(2.0, (0.1, 0.2, 0.3));
+        let one = CompositeModel::from_profile(&profile);
+        let two = CompositeModel::from_profiles(&[&profile, &profile]);
+        assert_eq!(one.nq, 7);
+        assert_eq!(two.nq, 14);
+        assert_eq!(two.nv(), 12);
+
+        // 13.1 item 3: the placement enters as the root body's initial `q`,
+        // inside that entity's own span. Nothing else distinguishes them.
+        let qa = vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+        let qb = vec![0.6, -0.3, 2.0, 1.0, 0.0, 0.0, 0.0];
+        let qda = vec![0.2, 0.0, 0.0, 0.0, 0.0, 0.5];
+        let qdb = vec![0.0, -0.1, 0.0, 0.3, 0.0, 0.0];
+
+        let mut state = CompositeState::at_rest(join(&qa, &qb), two.nv());
+        state.qd = join(&qda, &qdb);
+        let mut state_a = CompositeState::at_rest(qa.clone(), one.nv());
+        state_a.qd = qda.clone();
+        let mut state_b = CompositeState::at_rest(qb.clone(), one.nv());
+        state_b.qd = qdb.clone();
+
+        let dt = 1e-3;
+        let tau = vec![0.0; two.nv()];
+        let tau_one = vec![0.0; one.nv()];
+        for _ in 0..50 {
+            state.step(&two, &tau, dt).expect("two-entity step");
+            state_a.step(&one, &tau_one, dt).expect("entity 0 step");
+            state_b.step(&one, &tau_one, dt).expect("entity 1 step");
+        }
+        assert_eq!(state.q, join(&state_a.q, &state_b.q), "q after 50 steps");
+        assert_eq!(
+            state.qd,
+            join(&state_a.qd, &state_b.qd),
+            "qd after 50 steps"
+        );
+
+        let ke = state
+            .kinetic_energy(&two)
+            .expect("two-entity kinetic energy");
+        let ke_a = state_a.kinetic_energy(&one).expect("entity 0");
+        let ke_b = state_b.kinetic_energy(&one).expect("entity 1");
+        assert!(
+            (ke - (ke_a + ke_b)).abs() <= 1e-15 * (1.0 + ke.abs()),
+            "kinetic energy {ke} is not the sum {ke_a} + {ke_b}"
+        );
+    }
+
+    #[test]
+    fn two_g1_entities_compile_and_step_through_the_composite_path() {
+        // The fixture C-31 closes on: two floating-base G1s, 35 degrees of
+        // freedom each, in one state vector.
+        let profile =
+            robot_model::fixtures::unitree_g1_29dof_floating_base().expect("the G1 fixture");
+        let one = CompositeModel::from_profile(&profile);
+        let two = CompositeModel::from_profiles(&[&profile, &profile]);
+        assert_eq!(two.entity_count(), 2);
+        assert_eq!(two.nv(), 2 * one.nv());
+        assert_eq!(two.nq, 2 * one.nq);
+
+        let mut qa = vec![0.0; one.nq];
+        qa[2] = 0.8;
+        qa[3] = 1.0;
+        let mut qb = qa.clone();
+        // The second entity's root placement: 1.5 m away, turned to face it.
+        qb[0] = 1.5;
+        qb[3] = 0.0;
+        qb[6] = 1.0;
+
+        let pos_a = position(&one, &qa).expect("entity 0");
+        let pos_b = position(&one, &qb).expect("entity 1");
+        let pos = position(&two, &join(&qa, &qb)).expect("two entities");
+        let shift = one.bodies.len();
+        for b in 0..shift {
+            assert_eq!(pos.xpos[b], pos_a.xpos[b], "xpos of entity 0 body {b}");
+            assert_eq!(
+                pos.xpos[b + shift],
+                pos_b.xpos[b],
+                "xpos of entity 1 body {b}"
+            );
+        }
+
+        let zeros_one = vec![0.0; one.nv()];
+        let zeros_two = vec![0.0; two.nv()];
+        let acc = forward_dynamics(&two, &pos, &zeros_two, &zeros_two).expect("two entities");
+        let acc_a = forward_dynamics(&one, &pos_a, &zeros_one, &zeros_one).expect("entity 0");
+        let acc_b = forward_dynamics(&one, &pos_b, &zeros_one, &zeros_one).expect("entity 1");
+        assert_eq!(acc, join(&acc_a, &acc_b), "qacc on the two-entity G1");
     }
 }
