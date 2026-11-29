@@ -30,6 +30,7 @@
 
 pub mod agent;
 pub mod bundle;
+pub mod capability;
 pub mod episode;
 pub mod evidence;
 pub mod frames;
@@ -61,6 +62,9 @@ pub mod versions {
     pub const BUNDLE: SchemaVersion = crate::bundle::BUNDLE_SCHEMA_VERSION;
     /// Transition record, SPECS.md Section 7.6.
     pub const TRANSITION: SchemaVersion = crate::transition::TRANSITION_SCHEMA_VERSION;
+    /// Algorithm capability manifest, SPECS.md Section 9.3.
+    pub const CAPABILITY_MANIFEST: SchemaVersion =
+        crate::capability::CAPABILITY_MANIFEST_SCHEMA_VERSION;
 }
 
 /// Convenience re-exports for the types that appear in nearly every crate.

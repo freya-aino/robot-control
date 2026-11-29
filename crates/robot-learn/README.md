@@ -19,6 +19,7 @@ dev-dependency, for the test suite only).
 | `sampler` | `Sampler` over any store, `SumTree`, `UniformSampler` and `PrioritizedSampler` (proportional variant), with probabilities, importance weights and source generations on every batch — §7.6 item 2 |
 | `ppo` | `PpoAgent`: ties everything above into one trainable agent against any `robot_sim::env::Environment`, plus `RolloutReport`/`RolloutStop`, which say why a collection stopped |
 | `batch_rollout` | Collection from a CPU batch (`robot_sim::batch::BatchEnv`, SPECS.md §9.1's first deliverable): `PpoAgent::collect_batched_rollout`, one task closure and one policy RNG per instance, independent resets, and `BatchRolloutReport`/`BatchRolloutStop`/`BatchRolloutError` |
+| `capability` | PPO's SPECS.md §9.3 capability manifest: `ppo_manifest`, `ppo_determinism_limits`, `PpoAgent::capability_manifest` and `DECLARED_FEATURES` — what the method is, what it reads, what it requires, what gates it and what it does and does not promise about reproducibility |
 | `throughput` | Measured environment steps per second and the §9.1 training-duration estimate derived from it: `measure_batch_stepping` (physics alone), `measure_batched_collection` (a whole PPO phase) and `ThroughputRun`, which renders a `docs/benchmarks/` record through `robot-artifacts` |
 
 ## Storage and sampling are separate, and PPO still does not sample
@@ -407,9 +408,53 @@ moment unchanged on every update, so momentum cannot move it; frozen `log_std`
 entries are skipped bit for bit. Tables are stored in the `param-groups` chunk,
 checked again on save, and re-validated on load.
 
+## PPO's capability manifest
+
+SPECS.md §9.3: "Every algorithm supplies a capability manifest … The manifest
+MUST declare stable method ID and version, supported interfaces/capabilities,
+observation and action schema versions, required data, feature gate,
+determinism limits, and artifact compatibility." The type is
+`robot_types::capability::CapabilityManifest`; `capability::ppo_manifest` is
+the first implementation that publishes one, and the honest parts of it are the
+ones that say *less* than the specification lists:
+
+| Field | What PPO declares | Why |
+| --- | --- | --- |
+| Method ID / version | `robot-learn/ppo`, implementation `1.0` | The crate half of the ID is the crate whose Cargo features the gate is checked against |
+| Capabilities | initialization, observation requirements, action contract, experience collection, update, checkpoint | **Not** export and **not** evaluation. §9.3 lists both, and this crate has neither: bundle export is `robot-artifacts`/`robot-cli`, evaluation is `robot-eval`. Declaring them because the specification lists them is the defect the manifest exists to catch |
+| Observation / action | `transition.observation@1.0`, `transition.action@1.0`, both `DeclaredWidth::FromEnvironment` | The widths are not PPO's to declare: it trains against any `robot_sim::env::Environment`. `PpoAgent::capability_manifest` resolves them to one constructed agent's network widths, and a test asserts those equal the `TransitionSchema` the same agent writes |
+| Required data | collected through `Environment`/`BatchEnv`; `StoredData::None` with its reason | On-policy, so there is no corpus — recorded as a reason, never as an empty list |
+| Feature gate | `FeatureGate::Baseline` | §9.6 item 3 keeps the default feature set the qualified baseline, and §9.2's PPO *is* that baseline. `DECLARED_FEATURES` is empty, and `the_declared_feature_list_matches_this_crates_cargo_manifest` reads this crate's own `Cargo.toml` at compile time rather than trusting the constant |
+| Artifacts | `checkpoint@2.0`, `transition@1.0` | The checkpoint major is the integer `checkpoint.rs` actually writes, read back out of the source by a test so the two cannot drift |
+
+### What is asserted and what is only declared
+
+The six determinism scopes are declared in full, because an omitted scope would
+be read as whichever answer suited the claim:
+
+- **Same build, same device** and **across resume** — asserted by
+  `resumed_training_matches_an_uninterrupted_run_bit_for_bit`.
+- **Across batch shape** — asserted by
+  `a_batched_rollout_is_bit_identical_to_single_instance_rollouts`, *within one
+  collection phase only*. Across phases the runs diverge, because a batch of
+  eight has fed the normalizer eight times as many observations; the
+  qualification says so in the manifest, not only here.
+- **Across thread counts** — **declared, not asserted**: this crate spawns no
+  thread, holds no shared mutable state and uses no atomics, so there is no
+  thread count for a result to depend on. The claim expires the moment a
+  parallel runner exists.
+- **Across builds** and **across devices** — **not claimed**. Nothing here has
+  been compared across toolchains, optimization levels or hosts, and C-08 has
+  named no benchmark host. A limit nothing measured is not a limit.
+
+`every_asserted_determinism_claim_names_a_test_this_crate_contains` reads the
+crate's own sources and fails if a claim cites a test that does not exist.
+Nothing in this crate consults a manifest at run time: it is a declaration a
+run record and a registry read before work begins (§9.6 item 4).
+
 ## Testing
 
-`cargo test -p robot-learn`: 112 library tests plus the two
+`cargo test -p robot-learn`: 122 library tests plus the two
 `humanoid_training_path` integration tests and the three
 `batch_throughput_run` ones — the smoke-scale PPO path and
 the §9.2 privileged-input audit over the actor it builds (one of the 94, `child_process_reads_checkpoint`, is a helper that only does work when spawned by `checkpoint_is_loaded_by_a_separate_process`). They cover: every gradient (backprop through `Mlp`, the Gaussian policy's log-probability with respect to both mean and log-std) checked against central finite differences; Adam checked against a convex quadratic; GAE checked against a hand-computed trajectory, the truncation/termination distinction, and the cross-episode bootstrap case above; the rollout buffer's capacity-exhaustion and schema-rejection paths; the
@@ -440,4 +485,13 @@ refusals) plus a TOML round trip. The measurement runs themselves are
 one record check), which also reads the
 committed `docs/benchmarks/` record back and recomputes every rate in it
 from the step count and elapsed time beside it — so a hand-edited figure
-fails the gate. `GaussianPolicy`'s deterministic trait action and allocation-free sampled action are checked against their existing reference paths. `robot-nn` adds mask tests for `Mlp::frozen_mask`.
+fails the gate. `capability` adds ten: that PPO's manifest validates against this crate's own
+feature list, that the list equals the `[features]` table of `Cargo.toml`
+(empty), that a gate on a feature this crate does not declare is refused by
+name, that export and evaluation are not declared, that the stored-data absence
+carries its reason, that exactly the three measured determinism scopes are
+asserted while the thread-count one is only declared and the build and device
+ones are not claimed, that every asserted claim names a test this crate
+defines, that the checkpoint artifact version is the one `checkpoint.rs`
+writes, and the two width tests above.
+`GaussianPolicy`'s deterministic trait action and allocation-free sampled action are checked against their existing reference paths. `robot-nn` adds mask tests for `Mlp::frozen_mask`.

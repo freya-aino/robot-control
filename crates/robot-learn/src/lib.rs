@@ -17,7 +17,11 @@
 //! closure and one policy stream per instance, and [`throughput`] measures
 //! the environment steps per second that section's training-duration
 //! estimate is derived from — a measurement, never a verdict, because the
-//! benchmark host of open question C-08 does not exist yet.
+//! benchmark host of open question C-08 does not exist yet. [`capability`] is
+//! the Section 9.3 capability manifest PPO publishes about itself: its method
+//! ID and version, the schemas it reads, the data it requires, its feature
+//! gate (none — PPO is the qualified baseline) and the determinism limits it
+//! can and cannot support.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -25,6 +29,7 @@
 
 pub mod backprop;
 pub mod batch_rollout;
+pub mod capability;
 pub mod checkpoint;
 pub mod gae;
 pub mod gaussian_policy;

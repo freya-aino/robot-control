@@ -25,7 +25,23 @@ and everything else in the workspace depends on it, directly or transitively.
 | `episode` | §7.3 | The robot episode record: raw vs. applied commands, torque provenance, supervisor interventions |
 | `transition` | §7.6, §9.8.2 | The shared on-policy/off-policy transition schema, latent-vs-joint-space rejection, `Termination`; and the multi-entity identity of §9.8.2 — the producing agent, the entity it acted through, and each opposing side's origin with its snapshot identity, which `TransitionSchema::accepts` refuses when it is unnamed, self-opposing or repeated |
 | `agent` | §9.8.2 | `AgentBinding` and `BindingSet`: which agent drives which actuators of which entity, at which rate, in which action space. Several agents may share an entity when their actuator sets are disjoint; two agents writing one actuator with no declared resolution are refused at binding time rather than reconciled per step |
+| `capability` | §9.3, §9.6 | `CapabilityManifest`: the manifest every algorithm supplies — `MethodId`, implementation version, the Section 9.3 capabilities it actually has, observation/action `VectorSchema`s, `RequiredData`, `FeatureGate`, `DeterminismLimits` and artifact compatibility — plus `validate_unique`, the uniqueness check §9.6 item 2 requires before a run starts |
 | `bundle` | §7.4 | The policy bundle manifest and `check_activatable`, which is the "wrong artifact deployed" hazard control of §12.2 |
+
+### What the capability manifest deliberately does not do
+
+It does not serialize. §9.6 item 2's "machine-readable" manifest on disk is a
+serialization of this type and belongs with the other stored records in
+`robot-artifacts`; nothing needs it written yet, and a format written before a
+reader exists is a format nobody has read back. It also does not dispatch,
+register or load: a name-keyed registry over manifests is built once before an
+offline run (§9.6 item 4) and is never consulted from a control tick. And it
+cannot read another crate's `Cargo.toml` — §2.1's dependency closure admits no
+build script or process launch for it — so `validate` takes the declaring
+crate's feature list from the caller, exactly as a source revision arrives from
+the caller under ADR 0036. `robot-learn`'s
+`the_declared_feature_list_matches_this_crates_cargo_manifest` is the pattern
+for keeping such a list equal to the file.
 
 ## Why no dependencies
 
@@ -50,6 +66,16 @@ record, not an oversight: see `docs/decisions/0003-std-only-default-closure.md`.
   `TierSchedule::validate` enforces the Section 5.1 invariants mechanically.
 - **Evidence does not transfer between artifacts.** `Claim::promote` takes the
   admitting artifact's own subject and rejects a mismatch.
+- **A determinism limit nothing tested is not a determinism limit.**
+  `capability::DeterminismEvidence` separates a claim a named test asserts from
+  one its implementor merely declared from one the method does not claim at
+  all, and `DeterminismClaim::new` refuses the combinations that contradict
+  themselves. A manifest declares all six `DeterminismScope`s or it is refused:
+  an omitted scope would be read as whichever answer suited the claim.
+- **An absence is a state with a reason.** Per ADR 0036,
+  `capability::StoredData::None` carries why a method reads no dataset and
+  `DeclaredWidth::FromEnvironment` says a width is not the method's to declare,
+  so neither reads as an unfilled field.
 
 ## Testing
 
