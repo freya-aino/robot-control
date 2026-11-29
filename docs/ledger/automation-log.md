@@ -2066,3 +2066,136 @@ Specs at 0.1.9-draft. Gate: 1085 tests, fmt and clippy clean.
   canonical row order) is not taken. The identity record's cost, Appendix D
   1.7.5 and `specs/09`'s `implicitfast`/RK4 cells were not re-measured.
   `TODO(ME-05)`, `ME-07` and `ME-18` stay. C-35, C-36 and C-37 are open.
+
+## Entry 2026-11-29 — the delegated spec-closure run, and six stale records it turned up (six units, one orchestrating session)
+
+- **The previous entry's working tree is now committed.** That entry opens
+  "Nothing in this entry is committed" and notes that a later checkout,
+  stash or `git clean` could destroy it. It is committed here as
+  `3415d6f`, `7c3dbef`, `3efa6ce` and `5d7ce16` on `main`, in four
+  groups — the `robot-perception` Jacobian work, the §7.1 tolerance
+  contract with ADR 0035, the `SourceRevision` record with ADR 0036, and
+  the four re-audited checklists. As that entry asked: **those four
+  commits are not the point at which its measurements were taken.** The
+  figures it reports were measured on the uncommitted tree before this
+  session existed, and the full gate was green on that tree
+  (1768 passed, 0 failed, 64 binaries) before any of it was committed.
+- **Tool / model:** Claude Code (CLI) with Anthropic Claude Opus 5, model
+  id `claude-opus-5`. One orchestrating session delegated to six
+  subagents from `.claude/agents/` — `sim-physicist` once and
+  `crate-implementer` five times — each in its own `git worktree`.
+- **A coordination defect in the orchestration, found and corrected
+  mid-run.** Every worktree was created at `152a8b1`, which is
+  `origin/main` and was sixteen commits behind local `main`. Two of the
+  six would have worked against files that had changed substantially
+  underneath them. All six were messaged and rebased onto local `main`
+  before doing significant work. Nothing was lost, but the default
+  worktree base is the remote branch, not local `HEAD`, and an
+  orchestrator that does not check this will silently hand out stale
+  trees.
+- **Verdicts moved.** 9.1.5 `[ ]` to `[x]` (a CPU batch runner exists and
+  PPO collects from it). 9.1.6, 10.1.4, 13.10, 7.7 and 12.2.5 `[ ]` to
+  `[~]`, each with the residue named rather than closed over. 12.5.3
+  `[ ]` to `[x]`. 5.9 stays `[~]` with its watchdog clause rewritten. No
+  acceptance row is closed.
+- **Six stale records, which is the more useful finding.** Three were
+  false absence claims: 13.10 ("no `std::net` use in `crates/`" — false
+  from 2026-11-13, sixteen days, through two re-audits), 12.5.3 ("no
+  opponent store exists" — `robot-persona/src/memory.rs` had been one all
+  along) and 7.7 ("grep finds nothing" — `robot-model/src/discovery.rs`
+  had existed since 2026-11-15). Two more repeated 13.10's claim inside
+  otherwise-correct verdicts (13.9, 13.11). The sixth is arithmetic:
+  checklist 07's Summary line claimed 19 items and 7 `[x]` while the file
+  held 20 and 8, at `b4fe9bc` and before, and a verdict change passed
+  straight over the error. Stale *quoted measurements* were found in the
+  same sweep: `robot-artifacts` 63 against a measured 94,
+  `robot-model` 79 against 149, and ADR 0029's 153/143 against 149/139
+  after `discovery` moved. The mechanism is recorded in ADR 0037: an
+  absence asserted from a grep is evidence with an expiry date, and the
+  checklist format records neither the date nor forces the re-run. A
+  positive claim rots loudly, because the path stops resolving; a negative
+  claim rots silently, and in the direction that closes an item.
+- **A policy violation underneath one of them.** Auditing 7.7 found that
+  `robot_model::discovery` was compiled into and callable from the control
+  path, because `robot-control`, `robot-hardware` and `robot-supervisor`
+  all depend on `robot-model`, while §7.7 confines the method to U1
+  tooling and forbids it from the control path. The exclusion gate did not
+  catch it: the gate compares crate edges and this was a forbidden module
+  inside a permitted crate, one level below its resolution. The method
+  moved to `robot-devtools`, which no shipping crate reaches, and the
+  gate now reports "none reach robot-devtools" over it. A gate that
+  resolved module paths would have caught this; one that compares
+  manifests cannot.
+- **A latent defect found by new code, not by a test.** The CPU batch
+  exposed that a timestep-major buffer would carry one instance's GAE
+  chain into another's — the cross-environment form of the cross-episode
+  bug `compute_gae`'s own signature already guarded against.
+  `compute_gae_by_env` fixes it; for a single-`env_id` buffer the gather
+  is the identity and the output is bit-identical on `to_bits()`, so no
+  existing PPO result moved.
+- **Two units stopped short, deliberately, and said why.** `Ball` joints
+  need a new `robot_model::joint::JointKind` variant that breaks
+  exhaustive matches across eleven crates and wait on Appendix B S-04,
+  with C-25 recording `Ball` as deferrable; the quaternion algebra such a
+  joint needs landed as a tested `robot_sim::joint` instead, and the
+  negative result is in `specs/01`. `robot-wire/1` message authentication
+  cannot be satisfied: std has no MAC, ADR 0003 admits no crypto crate,
+  the protocol has no authenticator field, and an HMAC over the project's
+  own authored SHA-256 was considered and declined because key
+  distribution, rotation, a replay window and a protocol bump for
+  firmware that does not exist are all undesigned. A containment
+  attestation a named person signs stands in its place, refusing every
+  mode it does not name.
+- **Measured on `6733589`, development host `no0`, `CARGO_TARGET_DIR`
+  outside the repository.** `cargo fmt --all -- --check`, `cargo clippy
+  --workspace --all-targets -- -D warnings`, the same for `robot-model`
+  and `robot-adapt` with `--no-default-features`, and the exclusion gate:
+  all clean. `cargo test --workspace --offline` = **1910 passed, 0
+  failed**, against 1768 on the tree this run started from.
+  `robot-model --no-default-features` 139, `robot-adapt
+  --no-default-features` 23. Crate counts where they moved: `robot-sim`
+  lib 359 to 370 plus a new 12-test integration file, `robot-learn` lib
+  94 to 112 and integration 2 to 5, `robot-supervisor` 43 to 64 lib plus
+  7 process tests, `robot-control` 66 to 70, `robot-hardware` 26 to 36,
+  `motion-io` 40 to 41, `robot-skills` 48 to 53, `robot-devtools` 50 to
+  96, `robot-model` 153 to 149 and `robot-artifacts` 79 to 94 (the last
+  two are the `discovery` move and a count nobody had re-run).
+- **Two benchmark artifacts, neither licensing anything.**
+  `docs/benchmarks/exact-search-2026-11-29.toml`: exact search at 0.6 to
+  2 us per query at the bank sizes §10.1 is written for, its p99 first
+  crossing the §5 8 ms tick budget at 65536 descriptors of width 256.
+  `docs/benchmarks/batch-throughput-2026-11-29.toml`: the G1 standing at
+  75.894 env steps/s through a PPO collection phase, which puts 1e8 env
+  steps at about 366 hours on one core excluding optimizer cost. Both
+  carry `host_designated = false`: C-08 has named no benchmark host, so
+  neither is a verdict. The throughput record is re-derived from its own
+  step counts by a test, so a hand-edited figure fails the gate — which
+  is the remedy this entry's stale-measurement findings argue for, and
+  the other records do not yet have it.
+- **The unhooked-commit gap recurred, as recorded on 2026-11-28.**
+  `.pre-commit-config.yaml` is an untracked symlink into the Nix store
+  that exists only in the main checkout, so `prek` aborts from every
+  worktree and all six units committed with `PREK_ALLOW_NO_CONFIG=1`.
+  Each ran the gate by hand, and the orchestrating session re-ran the full
+  gate on `main` after every merge, which is where the figures above come
+  from. The escape hatch still leaves no trace in the commit.
+- **A pre-existing flaky test, not weakened.**
+  `robot_control::qualification::tests::a_host_clock_run_measures_the_three_quantities_and_resolves_p999`
+  failed twice at load average 12 to 16 with p99.9 = 24.1 ms against its
+  8 ms assertion. The unit that saw it reproduced the baseline behaviour
+  from `git archive HEAD` in a scratch directory, confirmed its own change
+  adds nothing to that path, and left the test alone. It is a wall-clock
+  tail assertion on a shared machine; six concurrent agents are the load
+  that triggers it. Whether it should be `#[ignore]`-by-default or
+  load-gated is the project owner's call and was not taken here.
+- **Deliberately not done.** Nothing is pushed to `origin`; `main` is
+  twenty-one commits ahead of it and the owner has not reviewed them. No
+  acceptance row is closed and the evidence ledger's "Acceptance rows"
+  table still has no data rows. No evidence state is promoted: every
+  figure here is a development-host measurement. ADR 0037 recommends open
+  question **C-38** and does not open it, Appendix C being the owner's
+  file; C-01 to C-37 are taken, which an agent's first attempt at the
+  number got wrong. The §14 audit of A-40 to A-50 was not run, so those
+  eleven rows remain never audited. The 183 `[~]` items were not swept for
+  the same staleness the `[ ]` items were, and on this run's hit rate that
+  sweep is the highest-value work outstanding.
