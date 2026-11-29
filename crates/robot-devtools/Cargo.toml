@@ -18,6 +18,12 @@ discovery-simulated-sampling = []
 discovery-hardware-probe = []
 discovery-web-research = []
 discovery-model-extraction = []
+# SPECS.md Section 9.5 item 2 requires assisted sampling to enter "with a
+# manifest, an ablation and a separate feature flag", and Section 2.3 item 1
+# keeps such a feature out of `default` and out of the default CI job. It is
+# separate from every `discovery-*` feature above because Section 2.3.1 item 3
+# decides U1, U2 and U3 separately; see `sampling::ASSISTED_SAMPLING_FEATURE`.
+assisted-sampling = []
 
 [dependencies]
 robot-types = { path = "../robot-types" }
