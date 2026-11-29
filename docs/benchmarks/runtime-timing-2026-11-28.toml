@@ -25,6 +25,23 @@
 #      feedback is older than the tick that polls it. It is recorded because
 #      omitting a measured quantity is worse than recording it with its
 #      caveat, not because it says anything about a sensing path.
+#   3a. ADDED 2026-11-29, and it goes further than item 3 did. The same cause
+#      inflates the COMPUTE DURATION below, which item 3 did not claim.
+#      `LoopbackDevice::poll_feedback` pops one entry while two are pushed per
+#      tick, so the pending `Vec` grows by one every tick and the loop pays an
+#      O(n) `Vec::remove` inside the measured call. The growth, not the
+#      runtime, is what the tail is measuring. Measured the same day on the
+#      same `tick` with no injection (`delay_ticks = 0`, the loop fed by its
+#      own transmission): p50 183 ns, against 4.6 us and visibly bimodal with
+#      injection over 5000 ticks. So the p999_us = 55.641 recorded below, and
+#      the 10.864 us p50, are very likely dominated by queue growth rather
+#      than by the loop. This record is left as it was measured -- rewriting a
+#      figure after the fact would destroy its provenance -- but the figure
+#      should not be cited as the runtime's cost per tick, and A-15 was
+#      already undischarged for the reasons in item 1 regardless.
+#      Found while measuring Appendix D.1-c; see
+#      `docs/benchmarks/dispatch-static-vs-dyn-2026-11-29.toml`, whose own
+#      tick numbers come from the no-injection configuration.
 #   4. No decision age. No upper tier ran, and the report carries no
 #      `decision_age` table rather than a zero, which would be a claim about
 #      a tier that did not exist.
