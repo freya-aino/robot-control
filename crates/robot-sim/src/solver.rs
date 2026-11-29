@@ -39,23 +39,27 @@
 //!
 //! # What is implemented and what is not
 //!
-//! Implemented: equality rows, limit rows, contact rows at `condim` 1
-//! (frictionless) and 3 (normal plus two tangents) with a **pyramidal** friction
-//! cone, per-row `solref`/`solimp` impedance, the exact `A_ii`, warm starting,
-//! and a projected Gauss-Seidel sweep over the dual problem of section 2.3.
+//! Implemented: limit rows; contact rows at every `condim` the example has,
+//! with the **pyramidal** friction cone; the two equality kinds that need body
+//! kinematics — **connect** ([`connect_rows`], three rows, 07 section 6.2) and
+//! **weld** ([`weld_rows`], six rows with the exponential-map orientation
+//! residual, 07 section 6.3) — including their `Jdot v` term, which 07 section
+//! 13.3 computes for these rows and for no others; per-row `solref`/`solimp`
+//! impedance with one impedance per equality group; the exact `A_ii`; warm
+//! starting; and a projected Gauss-Seidel sweep over the dual problem of
+//! section 2.3. [`crate::newton`] is the primal Newton solver over the same
+//! rows and is the default.
 //!
 //! Not implemented, and each is a named gap rather than an omission:
 //! - The **elliptic** cone. Step 06 item 4 asks for both and records that a
 //!   pyramid with more edges does not converge to the elliptic solution, so
 //!   these are different soft-contact dynamics rather than two approximations
 //!   of one thing. Only the pyramid is here.
-//! - `condim` 4 and 6 (torsional and rolling friction).
-//! - The Newton and conjugate-gradient algorithms of `08`. Step 06 item 5 asks
-//!   for a Newton-style method alongside a Gauss-Seidel one; this supplies the
-//!   latter. Projected Gauss-Seidel is also the one the example drops for its
-//!   GPU backend because a strictly sequential per-row update does not
-//!   vectorise, so the batched backend will need the Newton path
-//!   (`specs/11-gpu-batched-backend.md`).
+//! - The remaining equality kinds: `mjEQ_JOINT`'s polynomial joint coupling,
+//!   which [`crate::constraint`] solves as an oracle but which no row here
+//!   carries, and `mjEQ_TENDON`, which has no tendons to act on.
+//! - The conjugate-gradient algorithm of `08`, which step 06 records as
+//!   optional once a Newton-style and a Gauss-Seidel-style solver both exist.
 //! - Islands, adhesion, and friction-loss (`frictionloss`) rows.
 //!
 //! Purity contract (FR-6): `std` and plain `f64` slices and `Vec<f64>` only.
@@ -114,8 +118,26 @@ pub struct Row {
     /// penetration depth, so that a deeper contact has a more negative
     /// residual; for a limit, the signed distance to the bound.
     pub pos: f64,
+    /// The residual the **impedance** is evaluated at, the example's `pos_imp`
+    /// (07 section 4).
+    ///
+    /// Equal to [`Self::pos`] for every scalar row kind, and that is the only
+    /// case this field existed for until connect and weld rows arrived. A
+    /// connect or weld equality is a *group* of rows describing one vector
+    /// residual, and the example is explicit that "all rows of such a group
+    /// share one impedance", evaluated at the group's Euclidean norm:
+    /// `||cpos[0..3]||` for a connect, `sqrt(||cpos_t||^2 + ||cpos_r||^2)` for
+    /// a weld. Without it each component of one constraint would get its own
+    /// stiffness, so a weld half-satisfied in `x` and violated in `y` would
+    /// pull with two different impedances along one residual.
+    pub pos_imp: f64,
     /// Time derivative of the Jacobian row contracted with the velocity,
     /// `(Jdot v)_i`. Appendix D M-11: this term was missing entirely.
+    ///
+    /// Non-zero for a contact and for a connect or weld equality; identically
+    /// zero for a joint limit, whose Jacobian is a constant unit vector. The
+    /// example computes it for exactly these kinds and no others (07 section
+    /// 13.3).
     pub jdot_v: f64,
     /// `solref` as given by the model, before the timestep clamp.
     pub solref: [f64; 2],
@@ -401,7 +423,10 @@ pub(crate) fn row_impedance(rows: &[Row], qd: &[f64], timestep: f64, diag_a: &[f
             out.clamped.push(i);
         }
         let solref = [tc, row.solref[1]];
-        let imp = impedance(row.solimp, row.pos, row.margin);
+        // 07 section 4: the impedance is evaluated at `pos_imp`, which equals
+        // the row's own residual for every scalar row and the group norm for a
+        // connect or weld group.
+        let imp = impedance(row.solimp, row.pos_imp, row.margin);
         // Section 2.4: R_ii = (1 - d)/d * A_ii, with the exact diagonal.
         // Appendix D M-09 records the constant that stood here before.
         let mut r_i = (((1.0 - imp) / imp.max(MINVAL)) * diag_a[i]).max(MINVAL);
@@ -416,7 +441,7 @@ pub(crate) fn row_impedance(rows: &[Row], qd: &[f64], timestep: f64, diag_a: &[f
         // regularises exactly that direction.
         if let RowKind::ContactPyramid { first_edge, mu } = row.kind {
             let first = &rows[first_edge];
-            let d0 = impedance(first.solimp, first.pos, first.margin);
+            let d0 = impedance(first.solimp, first.pos_imp, first.margin);
             let r0 = ((1.0 - d0) / d0.max(MINVAL)) * diag_a[first_edge];
             r_i = (2.0 * mu * mu * r0).max(MINVAL);
         }
@@ -747,6 +772,7 @@ pub fn contact_rows(
             jdot_v: dot(&jd, qd),
             jacobian: j,
             pos: -depth,
+            pos_imp: -depth,
             solref,
             solimp,
             margin,
@@ -783,6 +809,7 @@ pub fn contact_rows(
                 jdot_v: dot(&jd, qd),
                 jacobian: j,
                 pos: -depth,
+                pos_imp: -depth,
                 solref,
                 solimp,
                 margin,
@@ -807,6 +834,322 @@ pub fn contact_rows(
 #[must_use]
 pub fn sliding_friction(mu: f64) -> [f64; 5] {
     [mu, mu, 0.0, 0.0, 0.0]
+}
+
+/// The world position of an anchor given in a body's own frame, or taken as a
+/// world point when the anchor is on the static environment.
+fn world_anchor(pos: &Position, body: Option<usize>, local: [f64; 3]) -> [f64; 3] {
+    match body {
+        Some(b) => {
+            let m = pos.xmat[b];
+            let t = pos.xpos[b];
+            [
+                m[0] * local[0] + m[1] * local[1] + m[2] * local[2] + t[0],
+                m[3] * local[0] + m[4] * local[1] + m[5] * local[2] + t[1],
+                m[6] * local[0] + m[7] * local[1] + m[8] * local[2] + t[2],
+            ]
+        }
+        None => local,
+    }
+}
+
+/// Shared validation for the two equality row builders.
+fn check_equality_inputs(
+    model: &CompositeModel,
+    qd: &[f64],
+    body_a: usize,
+    body_b: Option<usize>,
+    anchor_a: [f64; 3],
+    anchor_b: [f64; 3],
+) -> Result<(), CompositeError> {
+    let nv = model.tree.nv;
+    if qd.len() != nv {
+        return Err(CompositeError::WidthMismatch {
+            what: "qd",
+            expected: nv,
+            found: qd.len(),
+        });
+    }
+    let n = model.bodies.len();
+    for b in [Some(body_a), body_b].into_iter().flatten() {
+        if b >= n {
+            return Err(CompositeError::WidthMismatch {
+                what: "equality body index",
+                expected: n,
+                found: b,
+            });
+        }
+    }
+    if anchor_a.iter().chain(&anchor_b).any(|x| !x.is_finite()) {
+        return Err(CompositeError::NotFinite {
+            what: "equality anchor",
+        });
+    }
+    Ok(())
+}
+
+/// The relative translational point Jacobian of two anchors and its time
+/// derivative, `J(b1, p1) - J(b2, p2)`, each `3 x nv` row-major, together with
+/// the rotational pair when `rotational` is set.
+///
+/// This is `mj_jacDifPair` of 07 section 6.2, called as the example calls it —
+/// with the bodies in the order `(b2, b1)`, so the result is the Jacobian of
+/// `pos1 - pos2` and not its negative. The example notes this is "the opposite
+/// of contact", where the difference runs the other way, and getting it
+/// backwards would flip every equality force.
+struct JacDif {
+    /// `3 x nv`, translational.
+    p: Vec<f64>,
+    /// `3 x nv`, translational time derivative.
+    dp: Vec<f64>,
+    /// `3 x nv`, rotational; all zero when it was not requested.
+    r: Vec<f64>,
+    /// `3 x nv`, rotational time derivative; all zero when not requested.
+    dr: Vec<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn jac_dif_pair(
+    model: &CompositeModel,
+    pos: &Position,
+    cvel: &[[f64; 6]],
+    cdof_dot: &[[f64; 6]],
+    body_a: usize,
+    p1: [f64; 3],
+    body_b: Option<usize>,
+    p2: [f64; 3],
+) -> JacDif {
+    let nv = model.tree.nv;
+    let (j1p, j1r) = point_jacobian(model, pos, p1, body_a);
+    let (jd1p, jd1r) = point_jacobian_dot(model, pos, cvel, cdof_dot, p1, body_a);
+    let zeros = || vec![0.0; 3 * nv];
+    let (j2p, j2r, jd2p, jd2r) = match body_b {
+        Some(b) => {
+            let (p, r) = point_jacobian(model, pos, p2, b);
+            let (dp, dr) = point_jacobian_dot(model, pos, cvel, cdof_dot, p2, b);
+            (p, r, dp, dr)
+        }
+        None => (zeros(), zeros(), zeros(), zeros()),
+    };
+    let dif = |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(x, y)| x - y).collect() };
+    JacDif {
+        p: dif(&j1p, &j2p),
+        dp: dif(&jd1p, &jd2p),
+        r: dif(&j1r, &j2r),
+        dr: dif(&jd1r, &jd2r),
+    }
+}
+
+/// Row `r` of a `3 x nv` block contracted with the velocity.
+fn row_dot(block: &[f64], nv: usize, r: usize, qd: &[f64]) -> f64 {
+    (0..nv).map(|i| block[r * nv + i] * qd[i]).sum()
+}
+
+/// The three rows of a **connect** equality: a point of one body and a point of
+/// another (or of the static world) are held together (07 section 6.2,
+/// `mjEQ_CONNECT`).
+///
+/// `anchor_a` is in body `a`'s own frame. `body_b = None` anchors the
+/// constraint to the static environment, and then `anchor_b` is a world point;
+/// otherwise `anchor_b` is in body `b`'s frame. The residual is
+/// `cpos = p1 - p2` and the Jacobian is `J(a, p1) - J(a's partner, p2)`, one
+/// row per world axis, each an unbounded [`RowKind::Equality`] row of the same
+/// problem contact and limit rows live in — which is what
+/// `specs/06-equality-constraints-and-solver.md` old Section 7 item 2
+/// MUST-requires.
+///
+/// Three rows always, whatever the residual: an equality is not an active-set
+/// constraint and has no inactive state, which is why the example allocates its
+/// rows unconditionally.
+///
+/// All three rows share one impedance, evaluated at `||cpos||` (07 section 4),
+/// which is what [`Row::pos_imp`] carries.
+///
+/// # Deviation from the example's data layout, stated
+///
+/// The example packs both anchors into one twelve-number `eq_data` array and
+/// reads a connect's anchors from `data[0:3]` and `data[3:6]` while a weld
+/// reads the same two slots **swapped**. That swap is a property of its packed
+/// array, not of the mathematics; this signature names the two anchors, so
+/// `anchor_a` is always body `a`'s and the swap has nothing to apply to.
+///
+/// # Errors
+///
+/// [`CompositeError::WidthMismatch`] if `qd` is not `nv` wide or a body index
+/// is out of range, [`CompositeError::NotFinite`] for a non-finite anchor.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_rows(
+    model: &CompositeModel,
+    pos: &Position,
+    cvel: &[[f64; 6]],
+    cdof_dot: &[[f64; 6]],
+    qd: &[f64],
+    body_a: usize,
+    anchor_a: [f64; 3],
+    body_b: Option<usize>,
+    anchor_b: [f64; 3],
+    solref: [f64; 2],
+    solimp: [f64; 5],
+    out: &mut Vec<Row>,
+) -> Result<(), CompositeError> {
+    check_equality_inputs(model, qd, body_a, body_b, anchor_a, anchor_b)?;
+    let nv = model.tree.nv;
+    let p1 = world_anchor(pos, Some(body_a), anchor_a);
+    let p2 = world_anchor(pos, body_b, anchor_b);
+    let jac = jac_dif_pair(model, pos, cvel, cdof_dot, body_a, p1, body_b, p2);
+    let cpos = sub3(p1, p2);
+    let pos_imp = dot3(cpos, cpos).sqrt();
+    for (r, residual) in cpos.iter().enumerate() {
+        out.push(Row {
+            jacobian: jac.p[r * nv..(r + 1) * nv].to_vec(),
+            pos: *residual,
+            pos_imp,
+            jdot_v: row_dot(&jac.dp, nv, r, qd),
+            solref,
+            solimp,
+            margin: 0.0,
+            kind: RowKind::Equality,
+        });
+    }
+    Ok(())
+}
+
+/// The six rows of a **weld** equality: two bodies are locked rigidly, in
+/// position and in orientation (07 section 6.3, `mjEQ_WELD`).
+///
+/// Rows 0 to 2 are the connect residual `p1 - p2`. Rows 3 to 5 are the
+/// orientation residual `torquescale * vec(q_b^-1 q_a q_rel)`, the **vector
+/// part** of the relative rotation quaternion, which is `sin(theta/2) * axis`.
+/// `specs/06` old Section 7 item 3 MUST-requires exactly that encoding "rather
+/// than a naive Euler-angle or raw-quaternion-difference residual, specifically
+/// to avoid wrap-around error at large angles"; `crate::joint` carries the
+/// quaternion algebra and records the one weakness this encoding has, at a
+/// half-turn, where the residual's derivative vanishes.
+///
+/// `relpose` is the target orientation of body `b`'s frame relative to body
+/// `a`'s, as a unit quaternion `[w, x, y, z]`; the identity welds the two frames
+/// as they are declared. `torquescale` scales the three rotational rows, which
+/// is how the example trades position error against orientation error within
+/// one constraint (its `data[10]`); it must be positive.
+///
+/// All six rows share one impedance, evaluated at
+/// `sqrt(||cpos_t||^2 + ||cpos_r||^2)` (07 section 4).
+///
+/// # Errors
+///
+/// As [`connect_rows`], plus [`CompositeError::NotFinite`] if `relpose` is not
+/// finite or `torquescale` is not positive and finite.
+#[allow(clippy::too_many_arguments)]
+pub fn weld_rows(
+    model: &CompositeModel,
+    pos: &Position,
+    cvel: &[[f64; 6]],
+    cdof_dot: &[[f64; 6]],
+    qd: &[f64],
+    body_a: usize,
+    anchor_a: [f64; 3],
+    body_b: Option<usize>,
+    anchor_b: [f64; 3],
+    relpose: [f64; 4],
+    torquescale: f64,
+    solref: [f64; 2],
+    solimp: [f64; 5],
+    out: &mut Vec<Row>,
+) -> Result<(), CompositeError> {
+    check_equality_inputs(model, qd, body_a, body_b, anchor_a, anchor_b)?;
+    if !crate::joint::is_unit_quat(relpose, 1e-9) {
+        return Err(CompositeError::NotFinite {
+            what: "weld relative pose (not a unit quaternion)",
+        });
+    }
+    if !torquescale.is_finite() || torquescale <= 0.0 {
+        return Err(CompositeError::NotFinite {
+            what: "weld torquescale",
+        });
+    }
+    let nv = model.tree.nv;
+    let p1 = world_anchor(pos, Some(body_a), anchor_a);
+    let p2 = world_anchor(pos, body_b, anchor_b);
+    let jac = jac_dif_pair(model, pos, cvel, cdof_dot, body_a, p1, body_b, p2);
+    let cpos = sub3(p1, p2);
+
+    // Orientation. `q0` is where body `a` says body `b`'s frame should be,
+    // `neg_q1` inverts where it actually is, and the vector part of their
+    // product is the residual.
+    let qa = crate::joint::quat_from_mat3(pos.xmat[body_a]);
+    let qb = body_b.map_or([1.0, 0.0, 0.0, 0.0], |b| {
+        crate::joint::quat_from_mat3(pos.xmat[b])
+    });
+    let q0 = crate::joint::mul_quat(qa, relpose);
+    let neg_q1 = crate::joint::neg_quat(qb);
+    let qres = crate::joint::mul_quat(neg_q1, q0);
+    let crot = [
+        torquescale * qres[1],
+        torquescale * qres[2],
+        torquescale * qres[3],
+    ];
+    let pos_imp = (dot3(cpos, cpos) + dot3(crot, crot)).sqrt();
+
+    for (r, residual) in cpos.iter().enumerate() {
+        out.push(Row {
+            jacobian: jac.p[r * nv..(r + 1) * nv].to_vec(),
+            pos: *residual,
+            pos_imp,
+            jdot_v: row_dot(&jac.dp, nv, r, qd),
+            solref,
+            solimp,
+            margin: 0.0,
+            kind: RowKind::Equality,
+        });
+    }
+
+    // The rotational Jacobian, column by column: the angular-velocity
+    // difference column `axis` enters the residual through the same quaternion
+    // product the residual itself is, differentiated — 07 section 6.3's
+    // `0.5 * vec(neg(q1) (x) (0, axis) (x) q0)`.
+    let mut jrot = vec![0.0; 3 * nv];
+    for i in 0..nv {
+        let axis = [jac.r[i], jac.r[nv + i], jac.r[2 * nv + i]];
+        if axis == [0.0, 0.0, 0.0] {
+            continue;
+        }
+        let t = crate::joint::mul_quat(crate::joint::mul_quat_axis(neg_q1, axis), q0);
+        for r in 0..3 {
+            jrot[r * nv + i] = 0.5 * torquescale * t[r + 1];
+        }
+    }
+
+    // The Coriolis term of the rotational rows (07 section 13.3): three
+    // products, because each of the three factors of the residual's derivative
+    // has its own derivative.
+    let omega_a = [cvel[body_a][0], cvel[body_a][1], cvel[body_a][2]];
+    let omega_b = body_b.map_or([0.0; 3], |b| [cvel[b][0], cvel[b][1], cvel[b][2]]);
+    let d_omega = sub3(omega_a, omega_b);
+    let qdot0 = crate::joint::deriv_quat(qa, omega_a);
+    let qdot0r = crate::joint::mul_quat(qdot0, relpose);
+    let neg_qdot1 = crate::joint::neg_quat(crate::joint::deriv_quat(qb, omega_b));
+    let djrdv = [
+        row_dot(&jac.dr, nv, 0, qd),
+        row_dot(&jac.dr, nv, 1, qd),
+        row_dot(&jac.dr, nv, 2, qd),
+    ];
+    let t1 = crate::joint::mul_quat(crate::joint::mul_quat_axis(neg_qdot1, d_omega), q0);
+    let t2 = crate::joint::mul_quat(crate::joint::mul_quat_axis(neg_q1, djrdv), q0);
+    let t3 = crate::joint::mul_quat(crate::joint::mul_quat_axis(neg_q1, d_omega), qdot0r);
+
+    for (r, residual) in crot.iter().enumerate() {
+        out.push(Row {
+            jacobian: jrot[r * nv..(r + 1) * nv].to_vec(),
+            pos: *residual,
+            pos_imp,
+            jdot_v: 0.5 * torquescale * (t1[r + 1] + t2[r + 1] + t3[r + 1]),
+            solref,
+            solimp,
+            margin: 0.0,
+            kind: RowKind::Equality,
+        });
+    }
+    Ok(())
 }
 
 /// `mju_decodePyramid`: the contact-frame force of a pyramidal contact, from
@@ -1444,6 +1787,7 @@ mod tests {
         let rows = vec![Row {
             jacobian: jac,
             pos: -0.001,
+            pos_imp: -0.001,
             jdot_v: 0.0,
             // A time constant far below 2 * dt.
             solref: [1e-6, 1.0],

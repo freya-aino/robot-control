@@ -28,12 +28,13 @@ what it's becoming.
 | `oracle` | Pure `std` oracle module, no `robot_types`, `robot-model` or `HashMap` types: `pendulum_closed_form` (exact pendulum angle for any release angle, Landen/AGM `sn`, domain `\|theta0\| < pi`, complementary modulus from `cos`), `pendulum_period`, `energy_drift` (zero and non-finite `E(0)` guarded only), `compare_series` (explicit `LengthMismatch`, `EmptySeries`, `InvalidTolerance` errors; pass per sample `\|r - c\| <= abs + rel*\|r\|`) returning `OracleReport` |
 | `integrators` | Pure `std` integrators implemented from the standard formulation: `semi_implicit_euler_step` (`mj_advance` order), `implicit_damping_euler_step` (`mj_EulerSkip` damping branch, Cholesky solve, `None` and unchanged state on a non-SPD system or non-finite inputs), `rk4_step` (`mj_RungeKutta`, N=4). Scalar joints only; `World::step` selects semi-implicit Euler, `implicitfast`, full `implicit` or RK4 per run through `SimOptions::integrator`, while `MultibodyState` remains the legacy semi-implicit stepper |
 | `passive` | Pure `std` passive and actuator forces from the standard formulation: `joint_spring_force` and `joint_damper_force` (`mj_springdamper`, linear case), `affine_actuator_force` (`mj_fwdActuation`, `GAIN_AFFINE`/`BIAS_AFFINE`). Polynomial, muscle, tendon, flex and gravity-compensation terms are not ported |
-| `constraint` | Pure `std` equality-constraint subset implemented from the standard formulation: `joint_equality_row` (`mjEQ_JOINT`, one or two scalar joints with the quartic coupling), `impedance`, `stiffness_damping`, `effective_timeconst` (`2*dt` clamp, mixed-format refusal), and `solve_equality`, a closed-form solve of an equality-only problem returning forces, `qacc` and clamped rows. Kept as the CPU oracle for the GPU equality kernel; simulation uses `solver`/`newton`, which carry contact, friction, limit and equality rows together. Not ported: connect, weld and tendon rows |
+| `constraint` | Pure `std` equality-constraint subset implemented from the standard formulation: `joint_equality_row` (`mjEQ_JOINT`, one or two scalar joints with the quartic coupling), `impedance`, `stiffness_damping`, `effective_timeconst` (`2*dt` clamp, mixed-format refusal), and `solve_equality`, a closed-form solve of an equality-only problem returning forces, `qacc` and clamped rows. Kept as the CPU oracle for the GPU equality kernel; simulation uses `solver`/`newton`, which carry contact, friction, limit and equality rows together. Not ported here: connect, weld and tendon rows — connect and weld now live in `solver` as rows of the one problem, which is where the specification asks for them, so what remains unported in this module is the tendon row |
 | `articulated` | `ArticulatedBody`: multi-body forward (Articulated-Body Algorithm) and inverse (Recursive Newton-Euler) dynamics over any `robot_model::RobotProfile`, including a floating base. Sphere ground contact (`forward_dynamics_with_ground`, `step_with_ground`, `lowest_contact_height`), a clamped PD `stance_torques` hold, plus `MultibodyState`, a semi-implicit-Euler stepper. Legacy path: its ABA/RNE recursions are the oracle the `composite` path is validated against, and its sphere-penalty contact is retired and reached by no command |
 | `derivative` | The analytic RNE velocity derivative (`rne_vel`, example 11's dense variant) and the 6x6 spatial-derivative blocks it is built from — the term that turns `implicitfast` into full `implicit`, held to finite differences of the bias on the floating G1. Every slice argument is validated against the model and a non-finite `qd` refused by name, as `composite::com_vel` and `composite::rne` refuse it |
 | `composite` | Example `02`'s dynamics on plain arrays: `crb` (composite-rigid-body mass matrix), `factor_m`/`solve_ld` (`L' D L`), `rne` bias forces, `forward_dynamics`, `integrate_pos` with the `Free`-joint quaternion path, and `rk_correct_free_velocity` (Munthe-Kaas correction for RK4) |
 | `collision` | Broad-phase rejection (`spheres_apart`, `aabbs_apart`) and pair filters, `Contact::point` — the contact position of the reference formulation, the midpoint of the two witnesses, with `point_a`/`point_b` kept as the per-surface witnesses — and `plane_sample_contact`, which turns one `plane_contact_points` sample into that same `Contact` so the ground branch and the pair branch share one convention (Appendix D M-29), signed-volume GJK with EPA (`CcdConfig` budget), exact plane manifolds for sphere, box, cylinder and convex hull, and box-box SAT with face clipping. `HullTopology` (adjacency graph, coplanar-merged face polygons, 27-direction seed grid, built once per hull; `try_build` returns no topology for a triangulation that does not address its own vertices, the state a hull with no triangulation is already in) gives a hull the hill-climbing support walk of `mjc_hillclimbSupport` at ten vertices and above and the up-to-four-point plane manifold of `mjc_PlaneConvex` through `hull4` |
-| `solver` | The unified constraint problem of examples `07` and `08`: contact rows as the generator-direction pyramid (`contact_rows`, all four `condim` values, `sliding_friction`, `decode_pyramid`), limit and equality rows, `solref`/`solimp` impedance (`row_impedance`) and the projected Gauss-Seidel `solve` used as the cross-check |
+| `solver` | The unified constraint problem of examples `07` and `08`: contact rows as the generator-direction pyramid (`contact_rows`, all four `condim` values, `sliding_friction`, `decode_pyramid`), limit rows, the connect and weld equality rows (`connect_rows`, `weld_rows`, with the `mj_jacDifPair` difference, the exponential-map orientation residual and the `mj_Jdotv` term), `solref`/`solimp` impedance (`row_impedance`, one impedance per equality group through `Row::pos_imp`) and the projected Gauss-Seidel `solve` used as the cross-check |
+| `joint` | Quaternion algebra for joint and equality residuals on plain arrays: `mul_quat`, `neg_quat`, `mul_quat_axis` (`q (x) (0, a)`), `deriv_quat` (`0.5 (0, omega) (x) q`, world-frame) and `quat_from_mat3` (Shepperd's branch, so a half-turn keeps its precision). What the weld residual is built from, and what a `Ball` joint would be built from; each function is held to a rotation-matrix identity or a central finite difference |
 | `newton` | `solve_newton`: the primal Newton solver of example `08` section 6, the default algorithm (Gauss-Seidel needs about a thousand sweeps where Newton needs one on sixteen pyramidal rows) |
 | `options` | `SimOptions` (every Section 12.1 knob plus `limit_margin`, `warm_start`, `solref`, `solimp` and `CcdConfig`), `Integrator` (`SemiImplicitEuler`, `ImplicitFast`, `Implicit`, `Rk4`), `SolverAlgorithm`, and `Tier` — the named fidelity bundles `rollout`/`reference`/`acceptance` of S-03, grounded in the measured stance sweep; validated rather than clamped, and `record()` emits them so a run carries its configuration |
 | `sensors` | `SensorSuite`: noise-free joint encoders and an IMU at a link site (specific force `R'(a - g)` and angular velocity from finite differences of the site pose); noise is `robot-perception`'s, per specs Appendix B S-06. One suite reads one entity — `new` reads entity 0 and is unchanged for a one-entity world, `new_for_entity` names another, and an entity the world does not hold is refused by name (`specs/13` 13.1 item 2) |
@@ -47,10 +48,23 @@ limit and equality solver with primal Newton as default, the model's
 declared actuators, and semi-implicit Euler, `implicitfast`, full
 `implicit` or RK4 per run. Every one of the G1's 33 declared colliders
 is contacted (10 spheres, 2 boxes, 6 cylinders and 15 meshes reduced to
-convex hulls at import). Not yet implemented: `Ball` joints; polynomial,
-muscle, DC-motor, PID, tendon, flex, gravity-compensation and fluid
-passive terms; connect, weld and tendon equality rows; the elliptic
-friction cone and constraint islands; a mid-phase BVH; and
+convex hulls at import). **Connect and weld equality constraints are
+solved by that same problem** (`World::with_connect`,
+`World::with_weld`): three rows for a connect, six for a weld with the
+`sin(theta/2) * axis` orientation residual, their `Jdot v` term, and one
+impedance per constraint group. They are declared on the simulation, not
+read from a profile, because `robot-model` has no field that describes
+one; a declaration whose rows would have an identically zero Jacobian is
+refused by a named variant rather than solved. They are **soft**, like
+every other row here: a connect-pinned free body tracks the ABA/RNE
+revolute-joint oracle to 6.9e-2 relative at the default impedance of 0.9
+and to 6.2e-5 at 0.9999, falling one decade per decade of hardness, so a
+connect is a compliant pin and not a joint. Not yet implemented: `Ball`
+joints; polynomial, muscle, DC-motor, PID, tendon, flex,
+gravity-compensation and fluid passive terms; `mjEQ_JOINT`'s polynomial
+coupling as a solver row (the `constraint` oracle solves it) and tendon
+equality rows; the elliptic friction cone and constraint islands; a
+mid-phase BVH; and
 `mjd_freeMhat`'s standalone-free-body special case under `implicitfast`
 (full `implicit` covers that body through the global derivative). Closed
 in 0.1.10-draft: hull support hill-climbs the vertex adjacency graph of
@@ -65,6 +79,30 @@ ms, the only integrator that passes the stance battery there),
 at 100 µs) — grounded in the measured stance sweep recorded in
 `specs/09-fidelity-tiers.md`, and reachable per run as `robot sim
 multibody --tier`.
+
+**What the equality rows are held to, and what `Ball` would need.** The
+connect and weld Jacobians and their `Jdot v` terms are checked against
+central finite differences of their own residuals over every one of the
+floating G1's 35 degrees of freedom (worst disagreement 2.3e-10 absolute
+against entries of order 0.9; 3e-10 relative on `Jdot v`), the weld
+residual against the closed-form half-angle sine at five angles (1e-14),
+and a loop welded between two real G1 links at their measured relative
+pose stays closed to 5.3e-9 over 0.5 s of free fall at `dt = 0.5` ms,
+while a violated weld pulls the links from 0.943 m to 0.019 m over the
+same half second. Cost, release build on one host: 1.0 s of the floating
+G1 on the plane at `dt = 0.5` ms runs in 0.33 s of wall clock with a weld
+declared and 0.34 s without — different trajectories, so that bounds the
+cost of six equality rows rather than isolating it. `Ball` joints stayed
+out, and `specs/01-state-and-coordinates.md` records why as a surveyed
+negative result: nothing can describe a spherical joint until
+`robot_model::joint::JointKind` gains a variant, which breaks exhaustive
+matches in `robot-model`, `robot-sim`, `motion-retarget`,
+`motion-validate`, `robot-cli`, `robot-control` and `robot-supervisor`,
+so landing it is a scope decision across six crates plus Appendix B S-04
+rather than a physics question — `composite` already runs the ball
+formula for a `Free` joint's three rotational degrees of freedom. The
+quaternion algebra such a joint needs is now factored out and tested as
+`robot_sim::joint`, which is the part of that work this pass could do.
 
 **Multi-entity worlds, the `World` half of `TODO(ME-05)`
 (`specs/13-multi-entity-worlds.md` 13.1 and 13.2).** What is implemented:

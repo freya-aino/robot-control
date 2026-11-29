@@ -37,10 +37,14 @@
 //!   the force clamp, target clamp and transmission), or a generalized force
 //!   the caller supplies. Activation dynamics and the non-affine gain/bias
 //!   types of `specs/05` are not applied.
-//! - Equality constraints are not built from a profile, because `robot-model`
-//!   has nothing to declare one with. The solver accepts them and
-//!   `crate::constraint` builds a scalar joint coupling, so the gap is in the
-//!   model layer.
+//! - Equality constraints are declared **on the world**, by
+//!   [`World::with_connect`] and [`World::with_weld`], and not read from a
+//!   profile: `robot-model` has no field that describes one, so the remaining
+//!   gap is in the model layer and not in the solver. Connect (three rows) and
+//!   weld (six rows, with the exponential-map orientation residual) are built;
+//!   the polynomial joint coupling of `mjEQ_JOINT` is solved only by the
+//!   `crate::constraint` oracle and is not among the rows `World` builds, and
+//!   there are no tendons to constrain.
 //! - Only the ground plane and shape-pair contacts are detected. Mesh
 //!   colliders take part as the convex hulls `robot_model::usd` builds at
 //!   import; a raw `Mesh` reference (a degenerate hull) is counted and not
@@ -216,10 +220,15 @@ impl DroppedContacts {
 ///
 /// # Alignment with the solved forces
 ///
-/// [`World::build_rows`] emits every contact row before any joint-limit row and
-/// builds no equality rows, so the contact rows occupy `0..n` of both
-/// [`crate::solver::Row`] slice and [`crate::solver::Solution::force`], and
-/// entry `i` of [`StepReport::contact_identity`] describes row `i` of both.
+/// [`World::build_rows`] emits every declared equality row first, then every
+/// contact row, then every joint-limit row, so the contact rows occupy one
+/// contiguous span of both the [`crate::solver::Row`] slice and
+/// [`crate::solver::Solution::force`], starting at
+/// [`StepReport::equalities`]. Entry `i` of [`StepReport::contact_identity`]
+/// still describes the row its own [`Self::row`] names, which is the absolute
+/// index into both — so the record stays aligned with the forces when a world
+/// declares an equality, and the two coincide with the record's own position
+/// only when none is declared.
 /// [`Self::row`] states that index rather than leaving it implicit, so a
 /// consumer that filters or reorders the records keeps the link to the force
 /// vector.
@@ -719,6 +728,141 @@ pub struct ActuatorSpan {
     pub drive_num: usize,
 }
 
+/// An equality constraint held by the same solver that holds contact and joint
+/// limits (`specs/06-equality-constraints-and-solver.md` old Section 7 item 2).
+///
+/// A side with `body: None` is the static environment: its Jacobian is zero and
+/// its anchor is a world point, which is how a body is pinned or welded to the
+/// scene rather than to another body. `body_a` is always a real body, because a
+/// constraint between two static sides constrains nothing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum EqualityConstraint {
+    /// A point of one body held against a point of another body or of the
+    /// world: three rows, `mjEQ_CONNECT` (07 section 6.2).
+    Connect {
+        /// Body whose anchor is `anchor_a`.
+        body_a: usize,
+        /// Anchor in body `a`'s own frame.
+        anchor_a: [f64; 3],
+        /// The other body, or `None` for the static environment.
+        body_b: Option<usize>,
+        /// Anchor in body `b`'s own frame, or a world point when `body_b` is
+        /// `None`.
+        anchor_b: [f64; 3],
+    },
+    /// Two bodies locked rigidly in position and orientation: six rows,
+    /// `mjEQ_WELD` (07 section 6.3).
+    Weld {
+        /// Body whose anchor is `anchor_a`.
+        body_a: usize,
+        /// Anchor in body `a`'s own frame.
+        anchor_a: [f64; 3],
+        /// The other body, or `None` for the static environment.
+        body_b: Option<usize>,
+        /// Anchor in body `b`'s own frame, or a world point when `body_b` is
+        /// `None`.
+        anchor_b: [f64; 3],
+        /// Target orientation of body `b`'s frame in body `a`'s, as a unit
+        /// quaternion `[w, x, y, z]`.
+        relpose: [f64; 4],
+        /// Scale on the three rotational rows (the example's `data[10]`).
+        torquescale: f64,
+    },
+}
+
+/// Why an equality-constraint declaration was refused.
+///
+/// Every variant is a refusal rather than a repair. Three of them exist because
+/// the row set the declaration would build is **degenerate** — an all-zero
+/// Jacobian whose regularisation falls to `MINVAL`, so `D = 1/R` reaches 1e15
+/// and the Newton Hessian loses pivots to cancellation. `specs/06` records that
+/// four degenerate rows once hid behind a solver that did not converge, so
+/// these are refused at declaration time, where the cause is still visible.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum EqualityDeclarationError {
+    /// A body index was not a body of this world.
+    UnknownBody {
+        /// The index given.
+        body: usize,
+        /// How many bodies the world has.
+        bodies: usize,
+    },
+    /// Both sides named the same body, so the relative Jacobian is identically
+    /// zero.
+    SameBody {
+        /// The body named twice.
+        body: usize,
+    },
+    /// The two sides are rigidly connected already — the same weld group, that
+    /// is, joined through joints carrying no degree of freedom — so no
+    /// generalized velocity changes the residual.
+    RigidlyConnected {
+        /// First body.
+        body_a: usize,
+        /// Second body.
+        body_b: usize,
+    },
+    /// Neither side has a degree of freedom anywhere above it, so no
+    /// generalized velocity changes the residual.
+    NoDegreesOfFreedom {
+        /// First body.
+        body_a: usize,
+        /// Second body, or `None` for the static environment.
+        body_b: Option<usize>,
+    },
+    /// An anchor coordinate was not finite.
+    AnchorNotFinite,
+    /// A weld's relative pose was not a unit quaternion.
+    RelativePoseNotARotation {
+        /// The quaternion given.
+        relpose: [f64; 4],
+    },
+    /// A weld's `torquescale` was not positive and finite.
+    TorqueScaleNotPositive {
+        /// The value given.
+        torquescale: f64,
+    },
+}
+
+impl core::fmt::Display for EqualityDeclarationError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnknownBody { body, bodies } => {
+                write!(
+                    f,
+                    "body {body} is not a body of this world ({bodies} bodies)"
+                )
+            }
+            Self::SameBody { body } => write!(
+                f,
+                "an equality constraint between body {body} and itself has an \
+                 identically zero Jacobian"
+            ),
+            Self::RigidlyConnected { body_a, body_b } => write!(
+                f,
+                "bodies {body_a} and {body_b} are already rigidly connected \
+                 (one weld group), so the constraint has an identically zero Jacobian"
+            ),
+            Self::NoDegreesOfFreedom { body_a, body_b } => write!(
+                f,
+                "neither body {body_a} nor {body_b:?} has a degree of freedom, \
+                 so no velocity changes the constraint residual"
+            ),
+            Self::AnchorNotFinite => write!(f, "an equality anchor coordinate is not finite"),
+            Self::RelativePoseNotARotation { relpose } => write!(
+                f,
+                "a weld's relative pose {relpose:?} is not a unit quaternion"
+            ),
+            Self::TorqueScaleNotPositive { torquescale } => write!(
+                f,
+                "a weld's torquescale {torquescale} is not positive and finite"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for EqualityDeclarationError {}
+
 /// One simulation instance.
 pub struct World {
     model: CompositeModel,
@@ -762,6 +906,16 @@ pub struct World {
     /// meaning; the remaining knobs of a ground contact come from here.
     entity_environment_contact: PairContact,
     options: SimOptions,
+    /// Equality constraints declared on this world, in declaration order.
+    ///
+    /// Declared here and not read from a profile, because `robot-model` has no
+    /// field that describes one: a profile's joint tree is a tree, and
+    /// `specs/01-state-and-coordinates.md` item 4 keeps it that way — a closed
+    /// loop "MUST be modeled as an equality constraint (Section 7), never as an
+    /// extra tree edge". Until a profile can declare one, the simulation is
+    /// where it is declared, and [`World::with_connect`] and
+    /// [`World::with_weld`] are the only way in.
+    equalities: Vec<EqualityConstraint>,
     /// Previous step's constraint forces, for warm starting.
     warm: Vec<f64>,
     /// Collision shapes that could not be modelled (raw, unreduced meshes).
@@ -793,6 +947,10 @@ pub struct StepReport {
     pub contacts: usize,
     /// Of those, joint-limit rows.
     pub limits: usize,
+    /// Of those, equality rows: three per declared connect constraint and six
+    /// per declared weld, every step, because an equality has no inactive
+    /// state the way a contact or a limit does.
+    pub equalities: usize,
     /// Solver sweeps taken.
     pub solver_iterations: usize,
     /// Largest force change in the final sweep.
@@ -834,9 +992,10 @@ pub struct StepReport {
     /// in row order, with the impulse the solver applied to that row
     /// (`specs/13-multi-entity-worlds.md` 13.2 item 4).
     ///
-    /// Entry `i` describes row `i` of the step's constraint problem, because
-    /// [`World::build_rows`] emits every contact row before any limit row and
-    /// no equality row exists; its length is therefore the number of contact
+    /// Entry `i` describes the row [`ContactIdentity::row`] names, which is
+    /// `i` exactly when no equality is declared: [`World::build_rows`] emits
+    /// equality rows, then contact rows, then limit rows, so the contact span
+    /// starts at [`Self::equalities`]. Its length is the number of contact
     /// rows, which is **not** [`Self::contacts`] — that counts contact
     /// *points*, and a `condim` 3 point is four rows. [`ContactIdentity::
     /// first_row`] and [`ContactIdentity::row_count`] group the rows of one
@@ -1102,6 +1261,7 @@ impl World {
             cross_entity_contact: class,
             entity_environment_contact: class,
             options,
+            equalities: Vec::new(),
             warm: Vec::new(),
             unmodelled,
         }
@@ -1112,6 +1272,238 @@ impl World {
     pub fn with_ground(mut self, ground: Ground) -> Self {
         self.ground = Some(ground);
         self
+    }
+
+    /// Declares a **connect** equality: a point of `body_a` is held against a
+    /// point of `body_b`, or against a world point when `body_b` is `None`.
+    ///
+    /// Anchors are in each body's own frame (a world point for the static
+    /// side). The constraint enters the same convex problem as contact and
+    /// limit rows, as three unbounded rows per step, and is soft in exactly the
+    /// sense the rest of that problem is: how hard it pulls is the per-run
+    /// `solref`/`solimp` impedance of [`crate::options::SimOptions`], not a
+    /// hard algebraic elimination. A loop closed this way therefore carries a
+    /// residual, and [`World::equality_residual`] is how a caller reads it
+    /// rather than assuming it is zero.
+    ///
+    /// # Errors
+    ///
+    /// [`EqualityDeclarationError`], by name, for a body that is not this
+    /// world's, for the same body on both sides, for two bodies already rigidly
+    /// connected, for a pair with no degree of freedom between them and for a
+    /// non-finite anchor. Each of those would build rows with an identically
+    /// zero Jacobian.
+    pub fn with_connect(
+        mut self,
+        body_a: usize,
+        anchor_a: [f64; 3],
+        body_b: Option<usize>,
+        anchor_b: [f64; 3],
+    ) -> Result<Self, EqualityDeclarationError> {
+        self.check_equality_sides(body_a, body_b, anchor_a, anchor_b)?;
+        self.equalities.push(EqualityConstraint::Connect {
+            body_a,
+            anchor_a,
+            body_b,
+            anchor_b,
+        });
+        Ok(self)
+    }
+
+    /// Declares a **weld** equality: `body_a` and `body_b` are locked rigidly,
+    /// in position and in orientation.
+    ///
+    /// `relpose` is the target orientation of body `b`'s frame expressed in
+    /// body `a`'s, as a unit quaternion `[w, x, y, z]`; the identity holds the
+    /// two frames at the relative orientation the declaration's own convention
+    /// implies rather than at the one they currently have, so a caller welding
+    /// two bodies *as they stand* passes the relative rotation it measures.
+    /// `torquescale` weights the three rotational rows against the three
+    /// translational ones (the example's `data[10]`) and must be positive.
+    ///
+    /// The orientation residual is the exponential-map encoding
+    /// `sin(theta/2) * axis` the specification requires rather than an
+    /// Euler-angle or raw-quaternion difference; see [`crate::solver::weld_rows`]
+    /// and [`crate::joint`], including the one configuration where it is weak.
+    ///
+    /// # Errors
+    ///
+    /// As [`World::with_connect`], plus a non-unit `relpose` and a
+    /// non-positive `torquescale`.
+    pub fn with_weld(
+        mut self,
+        body_a: usize,
+        anchor_a: [f64; 3],
+        body_b: Option<usize>,
+        anchor_b: [f64; 3],
+        relpose: [f64; 4],
+        torquescale: f64,
+    ) -> Result<Self, EqualityDeclarationError> {
+        self.check_equality_sides(body_a, body_b, anchor_a, anchor_b)?;
+        if !crate::joint::is_unit_quat(relpose, 1e-9) {
+            return Err(EqualityDeclarationError::RelativePoseNotARotation { relpose });
+        }
+        if !torquescale.is_finite() || torquescale <= 0.0 {
+            return Err(EqualityDeclarationError::TorqueScaleNotPositive { torquescale });
+        }
+        self.equalities.push(EqualityConstraint::Weld {
+            body_a,
+            anchor_a,
+            body_b,
+            anchor_b,
+            relpose,
+            torquescale,
+        });
+        Ok(self)
+    }
+
+    /// The equality constraints declared on this world, in declaration order.
+    #[must_use]
+    pub fn equalities(&self) -> &[EqualityConstraint] {
+        &self.equalities
+    }
+
+    /// Constraint rows the declared equalities contribute to every step: three
+    /// per connect, six per weld.
+    #[must_use]
+    pub fn equality_row_count(&self) -> usize {
+        self.equalities
+            .iter()
+            .map(|e| match e {
+                EqualityConstraint::Connect { .. } => 3,
+                EqualityConstraint::Weld { .. } => 6,
+            })
+            .sum()
+    }
+
+    /// The residual of every declared equality at `q`, row by row, in the row
+    /// order [`World::build_rows`] emits them.
+    ///
+    /// This is the honest measure of how well a soft equality is satisfied: a
+    /// connect's three entries are the metres by which its two anchors differ,
+    /// and a weld's last three are `torquescale * sin(theta/2) * axis` of the
+    /// orientation error. Reported rather than asserted to be zero, because a
+    /// soft constraint's residual is never exactly zero.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the position kinematics report.
+    pub fn equality_residual(&self, q: &[f64]) -> Result<Vec<f64>, CompositeError> {
+        let pos = composite::position(&self.model, q)?;
+        let nv = self.model.nv();
+        let zero_vel = vec![0.0; nv];
+        let (cvel, cdof_dot) = composite::com_vel(&self.model, &pos, &zero_vel)?;
+        let mut rows = Vec::new();
+        self.push_equality_rows(&pos, &cvel, &cdof_dot, &zero_vel, &mut rows)?;
+        Ok(rows.iter().map(|r| r.pos).collect())
+    }
+
+    /// Whether a side of an equality has any degree of freedom above it.
+    fn side_moves(&self, body: Option<usize>) -> bool {
+        let mut b = body;
+        while let Some(i) = b {
+            if self.model.bodies[i].dof_num > 0 {
+                return true;
+            }
+            b = self.model.bodies[i].parent;
+        }
+        false
+    }
+
+    /// The declaration-time checks both equality kinds share.
+    fn check_equality_sides(
+        &self,
+        body_a: usize,
+        body_b: Option<usize>,
+        anchor_a: [f64; 3],
+        anchor_b: [f64; 3],
+    ) -> Result<(), EqualityDeclarationError> {
+        let bodies = self.model.bodies.len();
+        for b in [Some(body_a), body_b].into_iter().flatten() {
+            if b >= bodies {
+                return Err(EqualityDeclarationError::UnknownBody { body: b, bodies });
+            }
+        }
+        if anchor_a.iter().chain(&anchor_b).any(|x| !x.is_finite()) {
+            return Err(EqualityDeclarationError::AnchorNotFinite);
+        }
+        if let Some(b) = body_b {
+            if b == body_a {
+                return Err(EqualityDeclarationError::SameBody { body: b });
+            }
+            if self.weld[b] == self.weld[body_a] {
+                return Err(EqualityDeclarationError::RigidlyConnected { body_a, body_b: b });
+            }
+        }
+        if !self.side_moves(Some(body_a)) && !self.side_moves(body_b) {
+            return Err(EqualityDeclarationError::NoDegreesOfFreedom { body_a, body_b });
+        }
+        Ok(())
+    }
+
+    /// Appends the rows of every declared equality, in declaration order.
+    ///
+    /// Equality rows come **first** in the step's row list, which is the
+    /// example's own fixed order (07 section 1: "equality, friction loss,
+    /// limit, contact"). Nothing in either solver depends on the order — both
+    /// form a dense problem over all rows — but the grouping is what lets a
+    /// reader of [`StepReport::equalities`] know which rows those are.
+    fn push_equality_rows(
+        &self,
+        pos: &Position,
+        cvel: &[[f64; 6]],
+        cdof_dot: &[[f64; 6]],
+        qd: &[f64],
+        rows: &mut Vec<Row>,
+    ) -> Result<(), CompositeError> {
+        let o = &self.options;
+        for eq in &self.equalities {
+            match *eq {
+                EqualityConstraint::Connect {
+                    body_a,
+                    anchor_a,
+                    body_b,
+                    anchor_b,
+                } => solver::connect_rows(
+                    &self.model,
+                    pos,
+                    cvel,
+                    cdof_dot,
+                    qd,
+                    body_a,
+                    anchor_a,
+                    body_b,
+                    anchor_b,
+                    o.solref,
+                    o.solimp,
+                    rows,
+                )?,
+                EqualityConstraint::Weld {
+                    body_a,
+                    anchor_a,
+                    body_b,
+                    anchor_b,
+                    relpose,
+                    torquescale,
+                } => solver::weld_rows(
+                    &self.model,
+                    pos,
+                    cvel,
+                    cdof_dot,
+                    qd,
+                    body_a,
+                    anchor_a,
+                    body_b,
+                    anchor_b,
+                    relpose,
+                    torquescale,
+                    o.solref,
+                    o.solimp,
+                    rows,
+                )?,
+            }
+        }
+        Ok(())
     }
 
     /// Sets the friction coefficient between two of the robot's own shapes.
@@ -1541,9 +1933,11 @@ impl World {
     /// `specs/13` 13.2 item 4 requires and what no [`Row`] can carry under
     /// FR-6. Its impulse fields are left at zero and filled by
     /// [`Self::accel_at`] once the solver has run, because the impulse is the
-    /// solver's own and cannot be known here. Every contact row precedes every
-    /// limit row, and no equality row is built, so record `i` describes row `i`
-    /// of the returned [`Row`] list.
+    /// solver's own and cannot be known here. Every declared equality row
+    /// precedes every contact row and every contact row precedes every limit
+    /// row (07 section 1's fixed order), so record `i` describes row
+    /// `i + equality rows` of the returned [`Row`] list, which is the index
+    /// [`ContactIdentity::row`] carries.
     fn build_rows(
         &self,
         q: &[f64],
@@ -1558,6 +1952,10 @@ impl World {
         let slot_budget = o.contact_slots.unwrap_or(usize::MAX);
         let mut slots_used = 0usize;
         let mut dropped = DroppedContacts::default();
+
+        // Equality rows first, as 07 section 1 orders them. They are
+        // unconditional: an equality has no active set.
+        self.push_equality_rows(pos, cvel, cdof_dot, qd, &mut rows)?;
 
         // Ground contacts. The plane is scenery, so a shape against it is the
         // entity-against-environment class; its friction is the plane's own
@@ -1732,6 +2130,7 @@ impl World {
                 rows.push(Row {
                     jacobian: jac,
                     pos: dist,
+                    pos_imp: dist,
                     jdot_v: 0.0,
                     solref: o.solref,
                     solimp: o.solimp,
@@ -2029,6 +2428,7 @@ impl World {
             }
         }
         let limits = rows.iter().filter(|r| r.kind == RowKind::Limit).count();
+        let equalities = rows.iter().filter(|r| r.kind == RowKind::Equality).count();
         let mut limit_torque = vec![0.0; nv];
         for (row, f) in rows.iter().zip(&solution.force) {
             if row.kind == RowKind::Limit && *f != 0.0 {
@@ -2041,6 +2441,7 @@ impl World {
             rows: rows.len(),
             contacts,
             limits,
+            equalities,
             solver_iterations: solution.iterations,
             solver_residual: solution.residual,
             normal_force,
