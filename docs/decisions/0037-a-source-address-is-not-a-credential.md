@@ -5,7 +5,7 @@
   authenticate remote control"), which this record corrects from a stale
   `[ ]` to `[~]`, and the "Uncommanded motion" and "Loss of transport" rows
   of SPECS.md Section 12.2. Recommends one new Appendix C open question
-  (proposed C-35, stated in section 5 below) and **does not open it**:
+  (proposed C-38, stated in section 5 below) and **does not open it**:
   Appendix C is edited by the project owner, and the question is a
   dependency-policy decision, not an implementation choice.
 - Touches: `crates/robot-hardware/src/access.rs` (new: `AccessError`,
@@ -211,7 +211,7 @@ and not authentication of one.
 
 ### 5. The open question this leaves, stated for the project owner
 
-Recommended as Appendix C **C-35**, "Authentication of the `robot-wire/1`
+Recommended as Appendix C **C-38**, "Authentication of the `robot-wire/1`
 command link": *does the project admit a cryptographic authenticator on the
 command link, and by which route — (a) an Appendix B.6 qualification of a
 Rust-native MAC crate under Section 2.1's runtime-exception burden, (b)
