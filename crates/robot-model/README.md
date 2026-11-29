@@ -15,7 +15,6 @@ profile of SPECS.md Section 7.1. Depends on `robot-types` and `robot-usd`
 | `sensor` | §7.1 | `SensorKind`, `DiagonalCovariance`, `MissingDataBehavior` as an explicit per-sensor declaration |
 | `profile` | §7.1 | `RobotProfile`: identity uniqueness, dangling-reference checks, joint-graph-is-a-tree validation, and the stricter `activate()` gate (extension strictness + independent e-stop) required before a control path |
 | `kinematics` | §6 | `forward_kinematics`: one unambiguous computation over the validated tree; `forward_kinematics_floating` for a floating-base profile, taking the free joint's pose explicitly |
-| `discovery` | §7.7 | The offline core of attached-agent discovery: ranked `Claim` sources (description, device, measurement, web), `resolve` (highest rank used, every disagreement listed, nothing averaged, web-only values marked as proposals with URL, date, version, hash, model and query), seeded `sample_workspace` within declared limits, classified tests passed only with an artifact, `check_probe` (no dry run or past the margin aborts), and a `DiscoveryReport` that renders deterministically and blocks activation without a human decision record |
 | `eig` | — | `eig3`/`eig3_tol`: symmetric 3×3 Jacobi eigendecomposition (`Eig3`), used by `InertiaTensor::is_physically_plausible` for the principal-moment triangle inequality |
 | `hull` | robot-sim spec 08 item 3 | `hull_vertices`: incremental convex hull of a point cloud, returning the hull's vertex indices; reduces mesh colliders at import, with coplanar and collinear input handled by dimension. `hull_faces`: the same construction's outward-wound triangles, for the consumer that needs the surface (robot-sim's hull topology for hill-climbing support and the plane-hull contact manifold); `None` for a cloud with no solid hull |
 | `urdf` | §7.1 | A minimal authored XML reader plus the URDF kinematic/mass subset this project supports |
@@ -24,6 +23,23 @@ profile of SPECS.md Section 7.1. Depends on `robot-types` and `robot-usd`
 | `scene` | §9.8.1 | `SceneComposition`: the entities a scene declares, in a stable declared order (`EntityId` is the index), each an `EntityDecl` of a `Name`, an untouched `RobotProfile` and a `RootPlacement` — "a named instance of a robot profile with a root placement and nothing else". The scene owns the placements, so one profile placed twice gives two entities differing only in identity and placement, and nothing couples a profile to a scene or a placement to a profile. Behind the default-on `multi-entity` feature (§9.8.6 item 3). Declaration only: applying a placement is `robot-sim`'s, as the root body's initial `q` |
 | `volume` | §9.8.4 | `InteractionVolume`: a named region over the same collision primitives as a collider, with a kind (region, zone, boundary) and an attachment (a link, or the scene). It produces signals and never forces — no mass, no inertia, no contact law — and `contains_point` answers the three bounded primitives while returning `None` for a hull or mesh rather than guessing, because those are robot-sim's proximity queries to answer |
 | `fixtures` | §3 | Vendored real-robot descriptions built into validated `RobotProfile`s: Unitree's G1 humanoid, 29-DOF rev 1.0, from the URDF (`unitree_g1_29dof`), from the URDF with a floating base (`unitree_g1_29dof_floating_base`), and from the official OpenUSD layers, fixed-base and floating-base (`unitree_g1_29dof_usd`, `unitree_g1_29dof_usd_floating_base`); Unitree's Go2 quadruped (`unitree_go2_12dof_usd`) and H1 humanoid (`unitree_h1_19dof_usd`) from their official OpenUSD layers at the same pinned commit, each with a `_floating_base` variant |
+
+## Why attached-agent discovery is not here
+
+The offline part of SPECS.md §7.7 lived in this crate as `discovery` from
+2026-11-15 to 2026-11-29 and now lives in
+`robot_devtools::discovery`. §7.7 says its offline, simulated and web parts
+"are development tooling under U1 of Section 2.3.1" and that "no part of the
+method runs in the control path, in the supervisor of Section 12.1, or on a
+robot host outside commissioning"; §2.3 places U1 in `robot-devtools` and
+calls an edge from `robot-control`, `robot-hardware` or `robot-skills` to U1
+tooling "a policy violation". `robot-control`, `robot-hardware` and
+`robot-supervisor` all depend on this crate, so a discovery module here was
+compiled into the control path and callable from it — below the resolution of
+the exclusion gate, which checks crate edges, not modules. Moving it makes
+the containment structural and is the structural half of row A-50. Nothing
+was lost: `robot-devtools` depends on this crate, so discovery still reads
+profiles, fixtures and `forward_kinematics` from here.
 
 ## Why `RigidPose` instead of `robot_types::frames::Transform`
 
@@ -240,7 +256,7 @@ nothing else changed, which is measured: 153 tests with the feature, the same
 
 ## Testing
 
-`cargo test -p robot-model` — 153 tests (143 with `--no-default-features`): joint/link/actuator/sensor validation
+`cargo test -p robot-model` — 149 tests (139 with `--no-default-features`): joint/link/actuator/sensor validation
 boundaries (including `Free`'s own degenerate-axis exemption, its rejection
 of position limits, and `transform_at`'s documented panic), profile graph
 checks (dangling references, non-tree in-degrees, a
