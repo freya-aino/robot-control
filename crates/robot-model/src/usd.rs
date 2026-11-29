@@ -1355,35 +1355,141 @@ mod g1 {
     fn joint_limits_and_effort_agree_with_the_urdf_of_the_same_revision() {
         let usd = fixtures::unitree_g1_29dof_usd().unwrap();
         let urdf = fixtures::unitree_g1_29dof().unwrap();
-        for joint in usd.joints.iter().filter(|j| j.kind.is_actuated()) {
-            let reference = urdf
-                .joint_by_name(joint.name.as_str())
-                .unwrap_or_else(|| panic!("URDF has no {}", joint.name));
-            let (a, b) = (
-                joint.limits.position.unwrap(),
-                reference.limits.position.unwrap(),
-            );
-            assert!(
-                (a.lo.value() - b.lo.value()).abs() < 1e-4,
-                "{} lo",
-                joint.name
-            );
-            assert!(
-                (a.hi.value() - b.hi.value()).abs() < 1e-4,
-                "{} hi",
-                joint.name
-            );
-            assert!(
-                (joint.limits.effort.value() - reference.limits.effort.value()).abs() < 1e-9,
-                "{} effort",
-                joint.name
-            );
-            assert!(
-                (joint.limits.velocity.value() - reference.limits.velocity.value()).abs() < 1e-3,
-                "{} velocity",
-                joint.name
-            );
+        let actuated = |p: &RobotProfile| -> Vec<String> {
+            p.joints
+                .iter()
+                .filter(|j| j.kind.is_actuated())
+                .map(|j| j.name.to_string())
+                .collect()
+        };
+        let (from_usd, from_urdf) = (actuated(&usd), actuated(&urdf));
+        // A-40 compares two descriptions of one robot, so a joint named by
+        // only one of them is a disagreement to report by name, not a
+        // comparison to skip: the previous one-sided loop passed a joint that
+        // only the URDF declared without ever looking at it.
+        let only_in_usd: Vec<&String> = from_usd
+            .iter()
+            .filter(|n| !from_urdf.contains(*n))
+            .collect();
+        let only_in_urdf: Vec<&String> = from_urdf
+            .iter()
+            .filter(|n| !from_usd.contains(*n))
+            .collect();
+        assert!(
+            only_in_usd.is_empty() && only_in_urdf.is_empty(),
+            "actuated joints differ: only in the USD {only_in_usd:?}, \
+             only in the URDF {only_in_urdf:?}"
+        );
+        assert_eq!(
+            from_usd.len(),
+            29,
+            "the 29-DOF revision declares 29 actuated joints"
+        );
+        // The worst difference of each quantity is printed with the joint it
+        // came from, as the zero-pose comparison prints `WORST_FK`: row A-40
+        // closes on a recorded worst case, and a number nobody can read in the
+        // test output is a number that gets quoted wrong later.
+        let mut worst_position: (f64, String) = (0.0, String::new());
+        let mut worst_effort: (f64, String) = (0.0, String::new());
+        let mut worst_velocity: (f64, String) = (0.0, String::new());
+        for name in &from_usd {
+            let joint = usd
+                .joint_by_name(name)
+                .expect("just enumerated from the USD");
+            let reference = urdf.joint_by_name(name).expect("the name sets agree");
+            let a = joint
+                .limits
+                .position
+                .unwrap_or_else(|| panic!("the USD states no position limits for {name}"));
+            let b = reference
+                .limits
+                .position
+                .unwrap_or_else(|| panic!("the URDF states no position limits for {name}"));
+            for d in [
+                (a.lo.value() - b.lo.value()).abs(),
+                (a.hi.value() - b.hi.value()).abs(),
+            ] {
+                if d > worst_position.0 {
+                    worst_position = (d, name.clone());
+                }
+            }
+            let d = (joint.limits.effort.value() - reference.limits.effort.value()).abs();
+            if d > worst_effort.0 {
+                worst_effort = (d, name.clone());
+            }
+            let d = (joint.limits.velocity.value() - reference.limits.velocity.value()).abs();
+            if d > worst_velocity.0 {
+                worst_velocity = (d, name.clone());
+            }
         }
+        println!("WORST_POSITION_LIMIT {worst_position:?}");
+        println!("WORST_EFFORT_LIMIT {worst_effort:?}");
+        println!("WORST_VELOCITY_LIMIT {worst_velocity:?}");
+        // SPECS.md Section 7.1 states the position-limit tolerance as 1e-5 rad
+        // and Section 14 row A-40 requires that number; the assert states it
+        // rather than the 1e-4 rad it asserted before, which was ten times
+        // looser than the clause it stood for. Measured 2026-11-29 over all 29
+        // actuated joints, both ends of each limit: the worst difference is
+        // 3.24193288214758e-7 rad at `left_hip_roll_joint`, about 31 times
+        // inside the stated tolerance and consistent with the layer storing
+        // the limit as single-precision degrees.
+        assert!(
+            worst_position.0 < 1e-5,
+            "largest position-limit difference {worst_position:?}"
+        );
+        // §7.1 states 1e-3 N m; this assert is deliberately tighter, because
+        // the two descriptions agree on effort exactly — the worst difference
+        // is 0 N m, measured 2026-11-29 — and a test stricter than its clause
+        // still establishes the clause.
+        assert!(
+            worst_effort.0 < 1e-9,
+            "largest effort-limit difference {worst_effort:?}"
+        );
+        // §7.1 states the velocity-limit tolerance as 1e-4 rad s⁻¹ and row
+        // A-40 requires it; the assert was 1e-3 rad s⁻¹, ten times looser.
+        // Measured 2026-11-29: the worst difference is 1.7569991221932924e-6
+        // rad s⁻¹ at `left_hip_pitch_joint`, about 57 times inside the
+        // tolerance.
+        assert!(
+            worst_velocity.0 < 1e-4,
+            "largest velocity-limit difference {worst_velocity:?}"
+        );
+
+        // The joints with no limits to compare are accounted for too, so that
+        // no joint in either model goes unexamined: the USD layer declares no
+        // fixed joint at all, and the URDF's nine are exactly the fixed
+        // attachments of the nine links the layer merged into their parent
+        // bodies (see `zero_pose_link_positions_...`).
+        let unactuated = |p: &RobotProfile| -> Vec<String> {
+            let mut names: Vec<String> = p
+                .joints
+                .iter()
+                .filter(|j| !j.kind.is_actuated())
+                .map(|j| j.name.to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        assert!(
+            unactuated(&usd).is_empty(),
+            "the USD layer gained an unactuated joint: {:?}",
+            unactuated(&usd)
+        );
+        assert_eq!(
+            unactuated(&urdf),
+            vec![
+                "d435_joint",
+                "head_joint",
+                "imu_in_pelvis_joint",
+                "imu_in_torso_joint",
+                "left_hand_palm_joint",
+                "logo_joint",
+                "mid360_joint",
+                "pelvis_contour_joint",
+                "right_hand_palm_joint",
+            ]
+        );
+        assert_eq!((usd.joints.len(), urdf.joints.len()), (29, 38));
     }
 
     #[test]
@@ -1493,19 +1599,92 @@ mod g1 {
                 .collect()
         };
         let (a, b) = (positions(&usd), positions(&urdf));
+        // Both directions, by name. The previous `if let Some(got)` compared
+        // only the names the USD happens to share with the URDF, so a link in
+        // one model and not the other was skipped in silence -- and nine of
+        // them were. The two descriptions genuinely declare different link
+        // sets: the URDF names 39 links, the vendored USD layer carries 30
+        // rigid bodies, and the nine it does not carry are each attached in
+        // the URDF by a *fixed* joint (two IMU frames, the RealSense and
+        // Livox sensor frames, the head, the logo, the pelvis contour shell
+        // and the two rubber hands). They are absent from the layer -- the
+        // exporter merged each into its parent body -- not dropped by this
+        // importer. So every name must be accounted for: a USD link the URDF
+        // does not name is a failure, and a URDF link the USD does not name
+        // is a failure unless it is one of these nine, each of which the
+        // assert below re-derives as fixed-jointed, so no actuated link can
+        // ever hide in this list.
+        const MERGED_INTO_PARENT: [&str; 9] = [
+            "d435_link",
+            "head_link",
+            "imu_in_pelvis",
+            "imu_in_torso",
+            "left_rubber_hand",
+            "logo_link",
+            "mid360_link",
+            "pelvis_contour_link",
+            "right_rubber_hand",
+        ];
+        let only_in_usd: Vec<&String> = a.keys().filter(|n| !b.contains_key(*n)).collect();
+        assert!(
+            only_in_usd.is_empty(),
+            "the USD declares links the URDF does not name: {only_in_usd:?}"
+        );
+        let unaccounted: Vec<&String> = b
+            .keys()
+            .filter(|n| !a.contains_key(*n) && !MERGED_INTO_PARENT.contains(&n.as_str()))
+            .collect();
+        assert!(
+            unaccounted.is_empty(),
+            "the URDF declares links the USD does not name and nothing accounts for: \
+             {unaccounted:?}"
+        );
+        for name in MERGED_INTO_PARENT {
+            assert!(
+                !a.contains_key(name),
+                "{name} is in the USD import now; take it out of the merged list \
+                 and compare it like any other link"
+            );
+            let link = urdf
+                .links
+                .iter()
+                .find(|l| l.name.as_str() == name)
+                .unwrap_or_else(|| panic!("the URDF no longer declares {name}"));
+            let joint = urdf
+                .parent_joint_of(link.id)
+                .unwrap_or_else(|| panic!("{name} has no parent joint in the URDF"));
+            assert_eq!(
+                joint.kind,
+                JointKind::Fixed,
+                "{name} is {:?} in the URDF, not a fixed attachment: a link with a \
+                 degree of freedom may not be excused as merged",
+                joint.kind
+            );
+        }
+        assert_eq!(a.len(), 30, "the USD layer's rigid bodies");
+        assert_eq!(b.len(), 39, "the URDF's links");
         let mut worst: (f64, String) = (0.0, String::new());
-        for (name, expected) in &b {
-            if let Some(got) = a.get(name) {
-                for axis in 0..3 {
-                    let d = (got[axis] - expected[axis]).abs();
-                    if d > worst.0 {
-                        worst = (d, name.clone());
-                    }
+        // Every link the USD declares, which the checks above showed the URDF
+        // also declares.
+        for (name, got) in &a {
+            let expected = b.get(name).expect("every USD link is named by the URDF");
+            for axis in 0..3 {
+                let d = (got[axis] - expected[axis]).abs();
+                if d > worst.0 {
+                    worst = (d, name.clone());
                 }
             }
         }
-        println!("WORST_FK {:?}", worst);
-        assert!(worst.0 < 1e-4, "largest zero-pose difference {worst:?}");
+        println!("WORST_FK {worst:?}");
+        // SPECS.md Section 14 row A-40 states the tolerance as 1e-6 m, and the
+        // assert now states that number rather than a looser one. Measured
+        // 2026-11-29 over all 30 links: the worst single-axis difference is
+        // 1.481766681576957e-8 m at `left_wrist_yaw_link`, about 67 times
+        // inside the row. The residual's size is consistent with the layer
+        // storing joint frames in single precision (a relative 1e-7 over the
+        // wrist's distance from the pelvis) rather than with the two models
+        // disagreeing about the kinematics.
+        assert!(worst.0 < 1e-6, "largest zero-pose difference {worst:?}");
     }
 
     #[test]

@@ -294,10 +294,33 @@ spheres, 2 boxes, 6 cylinders and 15 collision meshes, reduced to 27,061 hull
 vertices in total with none degenerate, plus 35 visual meshes that are counted
 and not used.
 
-Measured against the URDF of the same revision: joint limits agree to 1e-4 rad,
-effort and velocity limits agree, and zero-pose link positions relative to the
-pelvis agree to 1.5e-8 m (the test asserts 1e-4). The MJCF-era disagreements are gone with its import
-path (ADR 0014 is withdrawn).
+Measured against the URDF of the same revision (`cargo test -p robot-model`,
+2026-11-29), worst case over all 29 actuated joints and all 30 shared links,
+each assert stating the tolerance SPECS.md Section 7.1 and Section 14 row A-40
+state rather than the measurement:
+
+| Quantity | Worst difference | At | Asserted |
+| --- | --- | --- | --- |
+| Joint position limit | 3.24193288214758e-7 rad | `left_hip_roll_joint` | 1e-5 rad |
+| Drive effort limit | 0 N m | — | 1e-9 N m (§7.1 states 1e-3) |
+| Joint velocity limit | 1.7569991221932924e-6 rad s⁻¹ | `left_hip_pitch_joint` | 1e-4 rad s⁻¹ |
+| Zero-pose link position | 1.481766681576957e-8 m | `left_wrist_yaw_link` | 1e-6 m |
+
+The position and velocity residuals are consistent with the layer storing
+angles and angular rates as single-precision degrees, not with the two
+descriptions disagreeing. The effort assert is tighter than the stated
+tolerance because the two files agree exactly. The MJCF-era disagreements are
+gone with its import path (ADR 0014 is withdrawn).
+
+The two descriptions do not declare the same links, and both comparisons now
+fail by name rather than skipping a one-sided one. The URDF has 39 links and 38
+joints; the USD layer has 30 rigid bodies and 29 joints, all revolute. The nine
+links and nine joints the layer does not carry are exactly the URDF's
+fixed attachments — `imu_in_pelvis`, `imu_in_torso`, `d435_link`, `mid360_link`,
+`head_link`, `logo_link`, `pelvis_contour_link` and the two `*_rubber_hand`
+links — which the vendored layer carries merged into their parent bodies. The
+tests list those nine and re-derive each as fixed-jointed in the URDF, so a
+link or joint with a degree of freedom can never be excused as merged.
 
 Not in the model: the actuator thermal and latency values are placeholders
 from `urdf::placeholder_actuator`, and the firmware contract declares no
