@@ -26,6 +26,31 @@ and the position map cannot disagree — Appendix D M-02 closed.
 
 `Ball` is not implemented and is deferred (see Appendix B, S-04).
 
+**What implementing `Ball` costs, surveyed 2026-11-29 and recorded as a negative
+result rather than attempted.** It is not a `robot-sim` change. `Ball` has no
+representation at all until `robot_model::joint::JointKind` gains a variant
+(4 position values, 3 degrees of freedom, quaternion-valued, no translation),
+and that variant breaks every exhaustive `match` on the enum across the
+workspace: in `robot-model` (`joint`, `profile`, `kinematics`, `urdf`, `usd`,
+`fixtures`), in `robot-sim` (`composite`, `articulated`, `derivative`, `newton`,
+`solver`, `world`, `fidelity`), and in `motion-retarget`, `motion-validate`,
+`robot-cli`, `robot-control` and `robot-supervisor`. The mathematics itself is
+the smallest part of it: `composite` already states in its own module
+documentation that "the three rotational degrees of freedom of a `Free` joint
+use the ball formula, so the code path is present and exercised; only the
+standalone joint type is missing", so what `composite` needs is a `qpos_num` of
+4, a `dof_num` of 3, the quaternion branch of `joint_transform`, the three
+rotational `cdof` columns and the exponential-map position update — each an arm
+added to a `match` that already has the `Free` case beside it. The decision this
+needs is therefore a **scope** decision across six crates plus an answer to
+S-04, not a physics one, and the honest consequence is that a pass which can
+only touch `robot-sim`'s solver and joint modules cannot land it. What such a
+pass *can* contribute is already here: the quaternion algebra a spherical joint
+and a weld residual share is factored out as `robot_sim::joint`
+(`mul_quat`, `neg_quat`, `mul_quat_axis`, `deriv_quat`, `quat_from_mat3`), each
+held to a rotation-matrix or finite-difference check, so the `Ball` change does
+not have to introduce it.
+
 **Goal**: Track generalized coordinates with distinct position (`nq`) and velocity (`nv`) widths, including a floating base (`Free`) and, later, spherical joints (`Ball`). Covers old §3.
 
 **Depends on**: [00](00-target-and-constraints.md).

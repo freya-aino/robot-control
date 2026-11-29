@@ -70,6 +70,7 @@ pub mod derivative;
 pub mod env;
 pub mod fidelity;
 pub mod integrators;
+pub mod joint;
 pub mod multibody_env;
 pub mod newton;
 pub mod options;
