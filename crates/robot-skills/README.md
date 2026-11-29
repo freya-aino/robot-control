@@ -23,10 +23,30 @@ checksum-verified blob).
 ## Why exact search, and why it's zero-allocation on R2
 
 SPECS.md §10.1: "For small libraries, benchmark exact vector search in Rust
-before adopting approximate nearest-neighbor indexing." No such benchmark
-has been run, so `ExactIndex` is a plain linear scan — the honest default,
-not a placeholder for something better left unbuilt. §10.6 item 1 is
-stricter for the R2 tier specifically: "An R2 lookup MUST... NOT read a
+before adopting approximate nearest-neighbor indexing." That benchmark has
+now been run — `tests/exact_search_benchmark.rs`, recorded as
+`docs/benchmarks/exact-search-2026-11-29.toml` — and `ExactIndex` stays a
+plain linear scan on the strength of it rather than as an unexamined
+default. The sweep runs 16 to 65536 descriptors at embedding widths 16, 64
+and 256, k = 8, with `std::time::Instant` (no `criterion`: ADR 0003). In
+the regime §10.1 describes, exact search is not close to a deadline: 256
+descriptors of width 64 cost a p50 of 6.5 us and a p99 of 7.8 us per
+query, against §5's 8 ms tick budget. A lookup's p99 first crosses that
+budget at 65536 descriptors of width 256 (p50 9579 us, p99 10401 us); at
+width 64 the largest swept bank is still at a p99 of 2157 us, and at width
+16 at 532 us.
+
+What the run does **not** do is settle the crossover to approximate
+indexing, and the artifact says so in its own header. It ran on a developer
+laptop, not the designated benchmark host of open question C-08; the bank
+is seeded Gaussian noise, because no skill corpus exists in this
+repository; nothing measured `instant-distance` or any other approximate
+candidate, so no recall loss is on record to trade the exact scan's latency
+against; and §10.6 item 2 gives R2 a *share* of the tick that C-22 has not
+allocated, so the artifact's 800 us column is labelled illustrative. The
+`[~]` on checklist item 10.1.4 is that residue.
+
+§10.6 item 1 is stricter for the R2 tier specifically: "An R2 lookup MUST... NOT read a
 file, query a database, compute an embedding, allocate, or block."
 `ExactIndex::nearest_into` writes into a caller-supplied fixed buffer and
 is the only query path `tiers::Router` calls.
@@ -179,13 +199,14 @@ feasibility runs afterwards.
 
 ## Testing
 
-`cargo test -p robot-skills`: 48 tests (measured 2026-11-29 at 152a8b1 with `cargo test -p robot-skills`: 48 passed, 0 failed in the lib unit tests, the only test binary; 0 doc tests; no `tests/` directory; working tree carried uncommitted edits), including the manifest round trip
+`cargo test -p robot-skills`: 53 tests (measured 2026-11-29 at c03c8b0 with `cargo test -p robot-skills --offline`: 48 passed, 0 failed in the lib unit tests, plus 5 passed, 0 failed in `tests/exact_search_benchmark.rs`; 0 doc tests; working tree carried the benchmark edits), including the manifest round trip
 through a content-addressed blob and the refusal cases naming the layer
-that saw them (missing blob, non-text blob, wrong format). The tests are distributed over the source files as below, counted 2026-11-29 with `grep -c '#\[test\]' crates/robot-skills/src/*.rs` at 152a8b1 (working tree dirty, so the revision alone does not identify the code counted); the counts sum to 48 (11+16+8+5+4+3+1), matching the measured total. The earlier "8 are the original ones" split was removed: it could not be checked against the code, and the file already had 18 tests by its second commit (7ed2390), so it did not describe any state the file can be compared with.
+that saw them (missing blob, non-text blob, wrong format). The tests are distributed over the source files as below, counted 2026-11-29 with `grep -c '#\[test\]' crates/robot-skills/src/*.rs crates/robot-skills/tests/*.rs` at c03c8b0 (working tree dirty, so the revision alone does not identify the code counted); the counts sum to 53 (11+16+8+5+4+3+1+5), matching the measured total. The earlier "8 are the original ones" split was removed: it could not be checked against the code, and the file already had 18 tests by its second commit (7ed2390), so it did not describe any state the file can be compared with.
 - `tiers.rs`: 11 (router outcome counting, decision age and expiry, generation rejection, empty working set, non-resident switch);
 - `selection.rs`: 16 (guards and missing signals, switching with a reset contract, dwell, out-of-distribution and unknown-guard rejections, recovery and the protective response, displaced-skill return, retention of an in-control skill across both gates);
 - `cache.rs`: 8 (expiry at admission and eviction, the memory budget, each activation check, off-thread staging);
 - `manifest.rs`: 5;
 - `index.rs`: 4 (nearest-neighbor ordering, dimension validation, empty-index report);
 - `catalog.rs`: 3 (TF-IDF ranking, composition that never adds a candidate, prose/typed disagreement);
-- `descriptor.rs`: 1.
+- `descriptor.rs`: 1;
+- `tests/exact_search_benchmark.rs`: 5 (the recorded sweep, exact recall against an independent full ranking, the crossover reported per dimension and absent when not reached, the rendered report parsing in the bounded TOML subset, and the committed artifact read back from disk still admitting it is not the designated benchmark host). The sweep runs in every `cargo test`: a dev-profile build sweeps to 4096 descriptors so it cannot contend with other crates' timing tests, and the recorded artifact comes from the `--release` run named in the file's module docs.

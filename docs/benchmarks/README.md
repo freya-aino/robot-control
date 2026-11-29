@@ -13,15 +13,26 @@ measurements.
 | File | What it measures | Admits |
 | --- | --- | --- |
 | `runtime-timing-2026-11-28.toml` | Control-loop tick timing on the host clock, unloaded | Nothing yet — the load is not representative (see the file) |
+| `exact-search-2026-11-29.toml` | `ExactIndex::nearest_into` query latency over 16–65536 descriptors at embedding widths 16, 64 and 256 | That exact search has now been benchmarked at all (SPECS.md Appendix B.2.5, checklist 10.1.4) — not the crossover decision to approximate indexing, which waits on the C-08 host and a real skill corpus |
 
-Reports are produced by `robot_control::qualification`, whose
-`TimingCollector` and `TimingReport` render the bounded TOML of
-`robot-artifacts`. The run that produced the current file is the
+Reports are rendered through the bounded TOML of `robot-artifacts` and
+produced by a test, because the default dependency closure admits no bench
+harness (`docs/decisions/0003-std-only-default-closure.md`). The
+control-loop file comes from `robot_control::qualification`'s
+`TimingCollector` and `TimingReport`, via the
 `a_host_clock_run_measures_the_three_quantities_and_resolves_p999` test in
 `crates/robot-control/src/qualification.rs`:
 
 ```
 HOSTNAME=$(hostname) cargo test -p robot-control a_host_clock_run -- --nocapture
+```
+
+The exact-search file comes from
+`crates/robot-skills/tests/exact_search_benchmark.rs`:
+
+```
+cargo test -p robot-skills --release --test exact_search_benchmark -- --nocapture \
+    the_exact_search_sweep_reports_tails_against_the_budget
 ```
 
 A test is not an operator command, which is the honest limitation of this
