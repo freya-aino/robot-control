@@ -5755,6 +5755,7 @@ dependencies = [
  "robot-artifacts",
  "robot-nn",
  "robot-sim",
+ "robot-skills",
  "robot-tasks",
  "robot-types",
 ]

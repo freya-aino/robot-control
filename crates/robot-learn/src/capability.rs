@@ -66,14 +66,18 @@ const CHECKPOINT_SCHEMA_MAJOR: u16 = 2;
 
 /// Every Cargo feature this crate declares.
 ///
-/// Empty, and that is the claim: PPO is the qualified baseline of SPECS.md
-/// Section 9.2 and is not optional, so this crate has no `[features]` table.
+/// One entry, and PPO is not behind it: `retrieval` gates the Section 9.7
+/// retrieval-augmented learner of [`crate::retrieval`], which Section 9.6 item
+/// 3 keeps out of the default feature set so that the baseline stays the
+/// qualified one. PPO's own gate remains
+/// `robot_types::capability::FeatureGate::Baseline`.
+///
 /// `robot_types::capability::CapabilityManifest::validate` takes this list
 /// because no crate here can read another's `Cargo.toml` (SPECS.md Section
 /// 2.1's dependency closure admits no build script or process launch for it),
 /// and the test named in this module's documentation is what keeps the list
 /// equal to the file.
-pub const DECLARED_FEATURES: &[&str] = &[];
+pub const DECLARED_FEATURES: &[&str] = &["retrieval"];
 
 /// PPO's capability manifest, with the widths the environment supplies left
 /// open.
@@ -169,6 +173,11 @@ fn manifest(observation: DeclaredWidth, action: DeclaredWidth) -> CapabilityMani
                          seeds in simulation (SPECS.md Section 14 row A-13). No hardware \
                          claim and no humanoid claim follows from it."
             .to_owned(),
+        // PPO retrieves nothing. SPECS.md Section 9.7.1's declaration is
+        // `crate::retrieval`'s, behind the `retrieval` feature; `None` here is
+        // the statement that this method reads no corpus, and it is what makes
+        // the extension removable without touching the baseline manifest.
+        retrieval: None,
     }
 }
 
@@ -341,12 +350,25 @@ mod tests {
             declared, from_file,
             "DECLARED_FEATURES must be exactly the [features] keys of robot-learn/Cargo.toml"
         );
-        assert!(
-            from_file.is_empty(),
-            "PPO is the qualified baseline of SPECS.md Section 9.2: if this crate has grown a \
-             feature table, the gate of every method it declares has to be revisited"
+        // This assertion used to be `from_file.is_empty()`, as a tripwire: "if
+        // this crate has grown a feature table, the gate of every method it
+        // declares has to be revisited". It fired when `crate::retrieval`
+        // added the Section 9.7 `retrieval` feature, and the revisit is what
+        // replaced it — the table is enumerated, and PPO's own gate is still
+        // asserted to be the baseline rather than inferred from the table
+        // being empty.
+        assert_eq!(
+            from_file,
+            ["retrieval"],
+            "the only Cargo feature this crate declares is the SPECS.md Section 9.7 retriever; \
+             a new one means a new method whose gate and manifest have to be declared"
         );
-        assert_eq!(ppo_manifest().feature_gate, FeatureGate::Baseline);
+        assert_eq!(
+            ppo_manifest().feature_gate,
+            FeatureGate::Baseline,
+            "PPO is the qualified baseline of SPECS.md Section 9.2 and stays out of every \
+             feature table, whatever else this crate gains"
+        );
     }
 
     #[test]

@@ -44,6 +44,7 @@
 //! nothing here may be consulted from a control tick.
 
 use crate::ids::Name;
+use crate::retrieval::RetrievalDeclaration;
 use crate::schema::SchemaVersion;
 use core::fmt;
 
@@ -52,7 +53,13 @@ use core::fmt;
 /// Section 9.6 item 1 requires extensions to evolve additively: a new optional
 /// field is a minor bump that an older reader refuses rather than guesses at,
 /// and a changed meaning is a major bump with a migration.
-pub const CAPABILITY_MANIFEST_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
+///
+/// `1.1` added the optional [`CapabilityManifest::retrieval`] of SPECS.md
+/// Section 9.7.1 — a minor bump, by that rule: no existing field or variant
+/// changed meaning, a method that does not retrieve carries `None`, and a
+/// reader at `1.0` refuses a `1.1` manifest rather than reading it without
+/// the field it does not know about.
+pub const CAPABILITY_MANIFEST_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 1);
 
 /// A stable method identifier: the declaring crate and the method within it.
 ///
@@ -863,6 +870,19 @@ pub struct CapabilityManifest {
     /// [`crate::evidence::Claim`] and in the ledger, because it changes after
     /// the manifest is written.
     pub expected_claim: String,
+    /// What a retrieval-augmented method declares under SPECS.md Section
+    /// 9.7.1 — corpus, query, retrieval unit, similarity and its version,
+    /// admission filter and mixing — and `None` for every method that does
+    /// not retrieve.
+    ///
+    /// The one optional field on this manifest, and optional in the schema
+    /// sense of Section 9.6 item 1 rather than in the "nobody filled it in"
+    /// sense: `None` states that the method reads no corpus, and a method
+    /// that *does* cannot carry `None`, because
+    /// [`CapabilityManifest::validate`] refuses a manifest whose declaration
+    /// and feature gate disagree. Every element inside it is already
+    /// non-defaultable: see [`crate::retrieval`].
+    pub retrieval: Option<RetrievalDeclaration>,
 }
 
 impl CapabilityManifest {
@@ -915,7 +935,65 @@ impl CapabilityManifest {
             }
         }
         self.validate_feature_gate(declared_features)?;
+        self.validate_retrieval()?;
         self.validate_determinism()
+    }
+
+    /// Whether a retrieval declaration agrees with the rest of the manifest.
+    ///
+    /// The declaration itself cannot be built incoherently — `crate::retrieval`
+    /// refuses every blank and contradictory element in its own constructors —
+    /// so what is left here is what only the whole manifest can see:
+    ///
+    /// - A retrieval-augmented method behind no Cargo feature would be part of
+    ///   the default build, which Section 9.6 item 3 keeps as "the qualified
+    ///   baseline" and Section 9.7.2 item 8 requires the retriever to be
+    ///   removable from.
+    /// - A method that reads a corpus and declares no stored data has not
+    ///   declared its required data (Section 9.3), and
+    ///   [`StoredData::None`]'s reason would be contradicted by its own
+    ///   corpus list.
+    /// - A corpus the method retrieves from and does not require as a dataset
+    ///   is a corpus no run record would name.
+    fn validate_retrieval(&self) -> Result<(), CapabilityError> {
+        let Some(retrieval) = &self.retrieval else {
+            return Ok(());
+        };
+        let refuse = |reason: String| {
+            Err(CapabilityError::IncoherentRetrievalDeclaration {
+                method: self.method.clone(),
+                reason,
+            })
+        };
+        if matches!(self.feature_gate, FeatureGate::Baseline) {
+            return refuse(
+                "it declares retrieval and no Cargo feature gate, so the retriever could not be \
+                 removed without changing the default build (Section 9.7.2 item 8)"
+                    .to_owned(),
+            );
+        }
+        if matches!(self.data.stored, StoredData::None { .. }) {
+            return refuse(
+                "it declares retrieval from a corpus and declares that it reads no stored data"
+                    .to_owned(),
+            );
+        }
+        for corpus in retrieval.corpora() {
+            if !self
+                .data
+                .stored
+                .requirements()
+                .iter()
+                .any(|requirement| requirement.dataset() == corpus.name())
+            {
+                return refuse(format!(
+                    "it retrieves from corpus {} and does not require it as a dataset in \
+                     data.stored",
+                    corpus.name()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Whether the gate names a real Cargo feature of the declaring crate.
@@ -1080,6 +1158,15 @@ pub enum CapabilityError {
         /// The capability the claim needs.
         missing_capability: AlgorithmCapability,
     },
+    /// A retrieval declaration contradicts the rest of the manifest it is
+    /// attached to. The declaration's own refusals are
+    /// [`crate::retrieval::RetrievalDeclarationError`].
+    IncoherentRetrievalDeclaration {
+        /// The method whose manifest it is.
+        method: MethodId,
+        /// What contradicts what.
+        reason: String,
+    },
     /// Two manifests claimed the same method ID.
     DuplicateMethodId {
         /// The repeated identifier.
@@ -1168,6 +1255,12 @@ impl fmt::Display for CapabilityError {
                 "determinism claim for {scope} needs capability {missing_capability}, \
                  which the manifest does not declare"
             ),
+            Self::IncoherentRetrievalDeclaration { method, reason } => {
+                write!(
+                    f,
+                    "method {method} declares retrieval incoherently: {reason}"
+                )
+            }
             Self::DuplicateMethodId { method } => {
                 write!(f, "method id {method} is claimed by two manifests")
             }
@@ -1220,6 +1313,7 @@ mod tests {
             determinism: limits(),
             artifacts: vec![SchemaRef::parse("artifacts", "checkpoint@2.0").unwrap()],
             expected_claim: "the method does what the test says".to_owned(),
+            retrieval: None,
         }
     }
 
@@ -1624,6 +1718,136 @@ mod tests {
             assert_eq!(DeterminismScope::parse(scope.id()), Some(scope));
         }
         assert_eq!(DeterminismScope::parse("across-moons"), None);
+    }
+
+    /// A minimal Section 9.7.1 declaration, built from `crate::retrieval`'s
+    /// own constructors so that this module tests only the cross-field rules.
+    fn retrieval_declaration() -> crate::retrieval::RetrievalDeclaration {
+        use crate::motion::SourceLicense;
+        use crate::retrieval::{
+            AdmissionCheck, AdmissionFilterDeclaration, Alignment, CorpusDeclaration, CorpusIndex,
+            CorpusProvenance, EmptyRetrievalBehavior, FeatureSource, MixingDeclaration, MixingRule,
+            QueryDeclaration, QueryField, QueryKind, RetrievalDeclaration, RetrievalSchedule,
+            RetrievalUnit, RetrievalUnitDeclaration, SimilarityDeclaration, SimilarityMetric,
+            TransitionField,
+        };
+        let features = FeatureSource::structured("mean-observation", "worktree").unwrap();
+        RetrievalDeclaration::new(
+            vec![CorpusDeclaration::new(
+                "fixture-corpus",
+                "rev-1",
+                SourceLicense {
+                    identifier: "repository-authored-fixture".to_owned(),
+                    training_permitted: true,
+                    redistribution_permitted: false,
+                    commercial_permitted: false,
+                    retention: None,
+                    source_reference: "capability.rs tests".to_owned(),
+                },
+                CorpusProvenance::Synthetic {
+                    generator: "tests".to_owned(),
+                    profile: "fixture-humanoid/1.0".to_owned(),
+                    is_target: true,
+                },
+                CorpusIndex::new(features.clone(), 3).unwrap(),
+            )
+            .unwrap()],
+            QueryDeclaration::new(
+                QueryKind::StateWindow,
+                vec![QueryField::Whole(TransitionField::Observation)],
+            )
+            .unwrap(),
+            RetrievalUnitDeclaration::new(
+                RetrievalUnit::SingleTransition,
+                SchemaRef::parse("retrieval.unit", "transition@1.0").unwrap(),
+            )
+            .unwrap(),
+            SimilarityDeclaration::new(
+                "mean-observation-euclidean",
+                "1.0",
+                SimilarityMetric::SquaredEuclidean,
+                features,
+                Alignment::Exact,
+            )
+            .unwrap(),
+            AdmissionFilterDeclaration::new(vec![
+                AdmissionCheck::LicensePermitsTraining,
+                AdmissionCheck::embodiment_compatible("fixture-humanoid/1.0").unwrap(),
+                AdmissionCheck::SchemaConforms,
+                AdmissionCheck::HeldOutExcluded,
+            ])
+            .unwrap(),
+            MixingDeclaration::new(
+                MixingRule::FixedFraction {
+                    retrieved_fraction: 0.25,
+                },
+                EmptyRetrievalBehavior::TargetOnlyUpdate,
+            )
+            .unwrap(),
+            RetrievalSchedule::Offline,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_manifest_without_retrieval_is_unaffected_by_the_optional_field() {
+        // Section 9.6 item 1's additive rule, as a test: the field exists and
+        // the baseline manifest neither carries nor needs it.
+        let m = manifest();
+        assert_eq!(m.retrieval, None);
+        assert_eq!(m.validate(&[]), Ok(()));
+        assert_eq!(m.schema_version, SchemaVersion::new(1, 1));
+    }
+
+    #[test]
+    fn a_retrieval_declaration_behind_no_feature_gate_is_refused() {
+        let mut m = manifest();
+        m.retrieval = Some(retrieval_declaration());
+        let error = m.validate(&[]).unwrap_err();
+        assert!(
+            matches!(&error, CapabilityError::IncoherentRetrievalDeclaration { reason, .. }
+                if reason.contains("removed")),
+            "expected the removability refusal, got {error:?}"
+        );
+        assert!(error.to_string().contains("test-crate/method"));
+    }
+
+    #[test]
+    fn a_retrieval_declaration_whose_corpus_is_not_a_required_dataset_is_refused() {
+        let mut m = manifest();
+        m.feature_gate = FeatureGate::feature("retrieval").unwrap();
+        m.retrieval = Some(retrieval_declaration());
+
+        // Stored data declared absent, while a corpus is retrieved from.
+        let error = m.validate(&["retrieval"]).unwrap_err();
+        assert!(
+            matches!(&error, CapabilityError::IncoherentRetrievalDeclaration { reason, .. }
+                if reason.contains("reads no stored data")),
+            "expected the stored-data refusal, got {error:?}"
+        );
+
+        // A dataset list that names the wrong corpus.
+        m.data.stored = StoredData::required(vec![DataRequirement::new(
+            "some-other-corpus",
+            SchemaRef::parse("data.schema", "transition@1.0").unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let error = m.validate(&["retrieval"]).unwrap_err();
+        assert!(
+            matches!(&error, CapabilityError::IncoherentRetrievalDeclaration { reason, .. }
+                if reason.contains("fixture-corpus")),
+            "expected the unnamed-corpus refusal, got {error:?}"
+        );
+
+        // And the coherent manifest validates.
+        m.data.stored = StoredData::required(vec![DataRequirement::new(
+            "fixture-corpus",
+            SchemaRef::parse("data.schema", "transition@1.0").unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        assert_eq!(m.validate(&["retrieval"]), Ok(()));
     }
 
     #[test]

@@ -15,12 +15,25 @@
 use crate::descriptor::SkillId;
 use core::fmt;
 
-/// A flat, resident array of (skill, embedding) pairs.
+/// A flat, resident array of (key, embedding) pairs.
 ///
 /// Built once (allocating freely) and then queried with
 /// [`ExactIndex::nearest_into`], which allocates nothing.
-pub struct ExactIndex {
-    ids: Vec<SkillId>,
+///
+/// The key defaults to [`SkillId`], which is what every caller in this crate
+/// and in `robot-control` uses: this is the Section 10 runtime skill index,
+/// and generalizing it changed no behaviour and no test. The parameter exists
+/// because SPECS.md Section 9.7.2 item 7 makes exact search the default
+/// implementation for the *offline* experience retrieval of Section 9.7 as
+/// well, and that retriever keys fragments of a training corpus rather than
+/// skills. One benchmarked linear scan
+/// (`docs/benchmarks/exact-search-2026-11-29.toml`) serving both is the point;
+/// a second index would be a second thing to measure. The two uses remain
+/// separate mechanisms — Section 9.7's opening paragraph forbids describing
+/// offline data selection and a runtime decision as one mechanism or sharing
+/// a measurement between them.
+pub struct ExactIndex<K = SkillId> {
+    ids: Vec<K>,
     embeddings: Vec<Vec<f64>>,
     dimension: usize,
 }
@@ -52,9 +65,9 @@ impl fmt::Display for IndexError {
 
 impl core::error::Error for IndexError {}
 
-impl ExactIndex {
-    /// Builds an index from (id, embedding) pairs, all of the same width.
-    pub fn build(dimension: usize, entries: Vec<(SkillId, Vec<f64>)>) -> Result<Self, IndexError> {
+impl<K: Copy> ExactIndex<K> {
+    /// Builds an index from (key, embedding) pairs, all of the same width.
+    pub fn build(dimension: usize, entries: Vec<(K, Vec<f64>)>) -> Result<Self, IndexError> {
         for (_, e) in &entries {
             if e.len() != dimension {
                 return Err(IndexError::DimensionMismatch {
@@ -90,7 +103,7 @@ impl ExactIndex {
     }
 
     /// Finds the `out.len()` nearest entries to `query` by squared Euclidean
-    /// distance, writing `(SkillId, distance)` pairs into `out` in
+    /// distance, writing `(key, distance)` pairs into `out` in
     /// ascending-distance order and returning how many were filled (fewer
     /// than `out.len()` only when the index itself has fewer entries).
     ///
@@ -107,11 +120,7 @@ impl ExactIndex {
     /// the designated benchmark host of open question C-08, and over
     /// synthetic embeddings rather than a skill corpus (Section 10.6
     /// item 4).
-    pub fn nearest_into(
-        &self,
-        query: &[f64],
-        out: &mut [(SkillId, f64)],
-    ) -> Result<usize, IndexError> {
+    pub fn nearest_into(&self, query: &[f64], out: &mut [(K, f64)]) -> Result<usize, IndexError> {
         if query.len() != self.dimension {
             return Err(IndexError::DimensionMismatch {
                 expected: self.dimension,
@@ -196,6 +205,39 @@ mod tests {
             ExactIndex::build(2, vec![(SkillId(1), vec![1.0])]),
             Err(IndexError::DimensionMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn the_same_scan_ranks_a_non_skill_key_identically() {
+        // The offline experience retriever of SPECS.md Section 9.7 keys
+        // corpus fragments, not skills, and reuses this scan rather than
+        // adding a second index to measure. Ranking must not depend on the
+        // key type.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        struct FragmentKey(u32, u32);
+
+        let fragments = ExactIndex::build(
+            2,
+            vec![
+                (FragmentKey(1, 0), vec![0.0, 0.0]),
+                (FragmentKey(1, 4), vec![1.0, 0.0]),
+                (FragmentKey(2, 0), vec![5.0, 5.0]),
+            ],
+        )
+        .unwrap();
+        let mut out = [(FragmentKey(0, 0), 0.0); 2];
+        assert_eq!(fragments.nearest_into(&[0.1, 0.0], &mut out).unwrap(), 2);
+        assert_eq!(out[0].0, FragmentKey(1, 0));
+        assert_eq!(out[1].0, FragmentKey(1, 4));
+
+        let skills = index();
+        let mut skill_out = [(SkillId(0), 0.0); 2];
+        skills.nearest_into(&[0.1, 0.0], &mut skill_out).unwrap();
+        assert_eq!(
+            [out[0].1, out[1].1],
+            [skill_out[0].1, skill_out[1].1],
+            "the same embeddings must yield the same distances under either key"
+        );
     }
 
     #[test]

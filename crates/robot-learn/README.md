@@ -20,6 +20,7 @@ dev-dependency, for the test suite only).
 | `ppo` | `PpoAgent`: ties everything above into one trainable agent against any `robot_sim::env::Environment`, plus `RolloutReport`/`RolloutStop`, which say why a collection stopped |
 | `batch_rollout` | Collection from a CPU batch (`robot_sim::batch::BatchEnv`, SPECS.md §9.1's first deliverable): `PpoAgent::collect_batched_rollout`, one task closure and one policy RNG per instance, independent resets, and `BatchRolloutReport`/`BatchRolloutStop`/`BatchRolloutError` |
 | `capability` | PPO's SPECS.md §9.3 capability manifest: `ppo_manifest`, `ppo_determinism_limits`, `PpoAgent::capability_manifest` and `DECLARED_FEATURES` — what the method is, what it reads, what it requires, what gates it and what it does and does not promise about reproducibility |
+| `retrieval` | **Behind the `retrieval` feature, off by default.** The SPECS.md §9.7 retrieval-augmented learner: `CorpusRetriever` (the §9.3 experience-retrieval provider), `CorpusFragment`, `HeldOutEpisodes`, `AdmissionLedger`, `declared_field_means`, `plan_batch` and `retrieval_manifest` — offline data selection that composes the batch PPO updates on, never a runtime capability |
 | `throughput` | Measured environment steps per second and the §9.1 training-duration estimate derived from it: `measure_batch_stepping` (physics alone), `measure_batched_collection` (a whole PPO phase) and `ThroughputRun`, which renders a `docs/benchmarks/` record through `robot-artifacts` |
 
 ## Storage and sampling are separate, and PPO still does not sample
@@ -452,6 +453,87 @@ crate's own sources and fails if a claim cites a test that does not exist.
 Nothing in this crate consults a manifest at run time: it is a declaration a
 run record and a registry read before work begins (§9.6 item 4).
 
+## The §9.7 retriever, and what it does not claim
+
+`retrieval` is the §9.7 retrieval-augmented learner, behind this crate's only
+Cargo feature (`retrieval`, **off by default**). What it is: a declaration and
+a data-selection stage. §9.7's own opening paragraph calls this "offline data
+selection", and §3 forbids reporting it as a runtime capability, so nothing
+here updates a network — `ppo` does, over the batch
+`CorpusRetriever::compose_batch` composes.
+
+Every element §9.7.1 requires is declared in the capability manifest, as
+`robot_types::retrieval::RetrievalDeclaration`, and none of them has a
+default:
+
+| Element | Refused by name when |
+| --- | --- |
+| Corpus | Unnamed, no revision, no licence identifier or no licence source reference, or a provenance with a blank name. There is no `Unknown` provenance variant |
+| Query | It reads no field, repeats one, names a field the §7.6 transition schema does not have, or names an observation/action component outside the width the schema declares |
+| Retrieval unit | It is a view over any record other than `transition` ("never as a new format"), over an unreadable schema version, or has a length of zero |
+| Similarity | The function is unnamed, **its version is blank or malformed**, or an approximate alignment does not name the §9.7.2 item 7 crossover measurement and the recall loss it cost |
+| Admission filter | It declares no check (it would admit everything), omits any of the four mandatory checks, repeats one, or declares a feasibility check with no name or no statement of what it rejects |
+| Mixing | The retrieved share is not finite in `[0, 1]`, exceeds `MAX_RETRIEVED_FRACTION` (0.5 — retrieved data would dominate and §9.7.2 item 4 could not attribute the result to selection rather than volume), is zero throughout, or anneals over zero updates |
+
+Beyond the declaration, this module refuses: a fragment that cannot name the
+corpus, episode and embodiment it came from (§9.7.2 item 2), a fragment whose
+transitions disagree about that, a fragment naming an undeclared corpus, a
+fragment longer than the declared retrieval unit, a declared index width that
+is not the query's field count, a declared feasibility check with no
+predicate, a query reading a task-data key a transition does not carry, and a
+batch too small for the declared share to place one sample under the cap —
+rather than rounding that share to nothing, which is the "retriever that is
+doing nothing" of §9.7.2 item 5.
+
+**Exclusion is by construction.** The admission filter runs in
+`CorpusRetriever::build`, before the index exists, so a held-out, unlicensed,
+cross-embodiment or non-conforming fragment is not in the structure ranking
+reads (§9.7.2 item 3, and the lesson `robot_adapt::retrieval` records for
+§11.3 row 8). `a_held_out_episode_cannot_be_retrieved_because_it_is_not_in_the_index`
+makes the held-out fragment the *nearest* one, so a filter applied after
+ranking would have returned it.
+
+**One index, already measured.** §9.7.2 item 7 makes exact search the default,
+per Appendix B.2.5, so the retriever keys `robot_skills::index::ExactIndex`
+(benchmarked in `docs/benchmarks/exact-search-2026-11-29.toml`) by
+`FragmentKey` rather than adding a second index. §10.1's position is unchanged
+by the reuse: approximate indexing is not adopted without the crossover
+measurement, and `Alignment::approximate` cannot be built without naming it.
+
+### What is absent, and is not papered over
+
+- **No corpus.** C-07 has licensed none. `fixture_declaration` is
+  repository-authored and classed `CorpusFidelity::Synthetic`, whose
+  `cannot_support()` says in words that a result over it is a statement about
+  the mechanism. An unaudited licence is declarable and admits nothing.
+- **No embedding model.** None exists here and this change adds none. The one
+  feature source is `FeatureSource::Structured { function, revision }` over
+  `declared_field_means`. §9.7.6's model identity and version have a field and
+  a refusal (`EmbeddingModelNotNamed`) waiting for them, so an index that
+  claims an embedding it cannot name is refused — there is simply nothing to
+  put in it yet.
+- **No comparison.** §9.7.2 item 4's target-only and whole-corpus runs at
+  equal budget are **not** here and nothing above implies them: at the
+  throughput of `docs/benchmarks/batch-throughput-2026-11-29.toml` they are
+  hundreds of core-hours, and they are a different unit of work under
+  `docs/multi-agent-integration.md` class G, where G3 is not the author of G2.
+- **No checkpoint capability.** `checkpoint` stores no retriever state — not
+  the index, not the ledger, not the retrieval generation — so the manifest
+  does not declare `Checkpoint` and does not claim `AcrossResume`. A resumed
+  run would rebuild the retriever rather than continue it.
+
+### Removability
+
+§9.7.2 item 8 and §9.6 items 3 and 6: with the feature off, nothing in the
+default build names the retriever, the shared transition schema is untouched,
+and `ppo_manifest()` is byte-identical — `retrieval: None` and
+`FeatureGate::Baseline`. With the feature *on*,
+`the_baseline_manifest_is_untouched_by_this_extension` asserts the same thing,
+and `a_manifest_that_claims_the_baseline_gate_for_retrieval_is_refused` makes
+a retrieval declaration behind no feature gate a typed refusal rather than a
+review comment. `cargo test -p robot-learn` (no features) is the baseline
+suite; `cargo test -p robot-learn --features retrieval` adds this module's.
+
 ## Testing
 
 `cargo test -p robot-learn`: 122 library tests plus the two
@@ -487,7 +569,9 @@ committed `docs/benchmarks/` record back and recomputes every rate in it
 from the step count and elapsed time beside it — so a hand-edited figure
 fails the gate. `capability` adds ten: that PPO's manifest validates against this crate's own
 feature list, that the list equals the `[features]` table of `Cargo.toml`
-(empty), that a gate on a feature this crate does not declare is refused by
+(now exactly `retrieval`, and PPO's gate is still asserted to be the baseline
+rather than inferred from that table being empty), that a gate on a feature
+this crate does not declare is refused by
 name, that export and evaluation are not declared, that the stored-data absence
 carries its reason, that exactly the three measured determinism scopes are
 asserted while the thread-count one is only declared and the build and device
@@ -495,3 +579,24 @@ ones are not claimed, that every asserted claim names a test this crate
 defines, that the checkpoint artifact version is the one `checkpoint.rs`
 writes, and the two width tests above.
 `GaussianPolicy`'s deterministic trait action and allocation-free sampled action are checked against their existing reference paths. `robot-nn` adds mask tests for `Mlp::frozen_mask`.
+
+`cargo test -p robot-learn --features retrieval`: 147 library tests — the 122
+above plus `retrieval`'s 25. Those cover the fixture declaration's
+completeness and its synthetic class; the manifest validating against this
+crate's feature list and naming its gate; the baseline manifest being
+unchanged with the feature on; the baseline-gate refusal; nearest-admissible
+ranking; bit-identical repeat retrieval (which is what the
+same-build/same-device determinism claim cites); the held-out exclusion test
+described above; an unlicensed corpus admitting nothing; the
+embodiment-compatibility and schema-conformance refusals counted under their
+own check names; a declared feasibility check with and without its predicate;
+unlabelled, empty, disagreeing, over-long and undeclared-corpus fragments; a
+missing task-data key and an out-of-range component; a wrong-width query and a
+zero-k retrieval; a declared index width that is not the query's field count;
+the mixing cap holding for every batch size from 2 to 63; the too-small-batch
+refusal; both empty-retrieval behaviours; a composed batch in which every
+retrieved transition still names its corpus, episode, embodiment and retrieval
+generation; the three "plan asks for more than was supplied" refusals; the
+held-out set's declared-absence states; the provider seam answering through
+`&dyn ExperienceRetrievalProvider`; and that every asserted determinism claim
+names a test this module defines.

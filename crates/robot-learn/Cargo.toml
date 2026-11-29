@@ -12,6 +12,17 @@ robot-types = { path = "../robot-types" }
 robot-nn = { path = "../robot-nn" }
 robot-sim = { path = "../robot-sim" }
 robot-artifacts = { path = "../robot-artifacts" }
+# The SPECS.md Section 9.7 retriever reuses robot-skills' benchmarked exact
+# search (Section 9.7.2 item 7) rather than adding a second index. Optional,
+# because the retriever is.
+robot-skills = { path = "../robot-skills", optional = true }
+
+[features]
+# SPECS.md Section 9.7's retrieval-augmented learner. Off by default: Section
+# 9.6 item 3 keeps "the default feature set … the qualified baseline", which
+# here is the PPO of Section 9.2, and Section 9.7.2 item 8 requires the
+# retriever to be removable without changing baseline acceptance.
+retrieval = ["dep:robot-skills"]
 
 [dev-dependencies]
 # Only the test suite trains against a concrete task; the PPO loop itself

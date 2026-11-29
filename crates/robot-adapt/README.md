@@ -20,7 +20,7 @@ licenses the two methods making up step 8. Depends on
 | `correction` | row 3 | `CorrectionModel` fitted only on `AlignedTransition`s (real and simulated step from the same start), with held-out error with and without correction |
 | `residual` | row 4, obligation 4 | `ResidualBound`: per-dimension authority and rate limits enforced outside the residual, NaN treated as zero, saturation counted per dimension |
 | `finetune` | rows 5, 7, obligation 5 | `fine_tune` (feature `training`): only unfrozen `ParamGroup`s train. The outcome always carries the frozen baseline (the rollback artifact) and is accepted only if held-out loss beats it. `GuidedObjective` for the simulation-derived term |
-| `retrieval` | row 8 | `retrieve`: an admission filter is required and runs before ranking. Refusals are counted |
+| `retrieval` | row 8 | `retrieve`: an admission filter is required and runs before ranking. Refusals are counted. **Not** the SPECS.md §9.7 experience-retrieval provider — that is `robot_learn::retrieval`, which declares its corpora, query, retrieval unit, similarity and mixing in a capability manifest; this selects whole prior episodes for an adaptation run with a caller's closure and declares nothing. The two are separate mechanisms and share no measurement |
 | `morphology` | row 9 | A profile-only morphology descriptor, and `TransferEvidence::claim`: one held-out robot is pretraining-set evidence, two or more distinct ones are a transfer claim |
 | `report` | obligations 5, 6 | `AdaptationReport`: baseline and adapted held-out metrics with regressions listed, rollback artifact, and cost in real minutes, real episodes, interventions, downtime and simulation steps; rendered as `adaptation-report/1` TOML |
 
