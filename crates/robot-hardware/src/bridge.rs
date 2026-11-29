@@ -311,19 +311,34 @@ impl BridgeConfig {
     }
 
     /// Builds the wire adapter this bridge configures, over any transport
-    /// and clock — the loopback and replay devices in tests, a UDP socket
-    /// on a host with a robot.
+    /// and clock — an in-process link in tests, a
+    /// [`crate::access::RestrictedUdp`] on a host with a robot — under the
+    /// access decision `access`.
+    ///
+    /// The access decision is the caller's and not the bridge file's: the
+    /// file's `endpoint` is a free-form record of where the peer lives,
+    /// while admitting a peer requires a local interface and a containment
+    /// attestation naming a person, a date and the modes they attested
+    /// (SPECS.md Section 13, [`crate::access`]). A configuration file
+    /// cannot carry a person's acceptance of a residual risk.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::access::AccessError`] when the transport's peer is not the
+    /// one `access` admits.
     pub fn adapter<T: crate::link::Transport, C: MonotonicClock>(
         &self,
         transport: T,
         clock: C,
-    ) -> crate::link::WireAdapter<T, C> {
+        access: crate::access::LinkAccess,
+    ) -> Result<crate::link::WireAdapter<T, C>, crate::access::AccessError> {
         crate::link::WireAdapter::new(
             transport,
             clock,
             self.width(),
             self.command_validity,
             self.delay_bound,
+            access,
         )
     }
 }
@@ -443,7 +458,13 @@ mod tests {
         let (host, device) = MemoryLink::pair();
         let clock = SteppedClock::new(1_000_000, ClockId::HostMonotonic);
         let now = robot_types::time::MonotonicClock::now(&clock);
-        let mut adapter = bridge.adapter(host, clock);
+        let mut adapter = bridge
+            .adapter(
+                host,
+                clock,
+                crate::access::LinkAccess::in_process(robot_types::mode::OperatingMode::SimTrain),
+            )
+            .unwrap();
         let mut peer = FirmwarePeer::new(device, vec![0.0; bridge.width()], 0.0);
         adapter.set_transmit_enabled(true);
         let command: Vec<f64> = (0..bridge.width()).map(|i| i as f64 * 0.01).collect();
