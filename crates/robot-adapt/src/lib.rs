@@ -13,6 +13,12 @@
 //! | 9. Cross-embodiment few-shot transfer | [`morphology`] |
 //! | 10. Multi-simulator randomization | refused by [`ladder`]: Section 9.1 grants no second simulator |
 //!
+//! One module here answers Section 11.1 rather than Section 11.3:
+//! [`mismatch`] is step 7 of that section's transfer path, "collect
+//! targeted evidence of model mismatch", and the class of evidence it
+//! produces is what [`ladder::AdaptationLadder`] requires before step 8's
+//! two methods may be scheduled.
+//!
 //! The table's ordering rule is enforced by [`ladder::AdaptationLadder`];
 //! obligations 5 and 6 are [`report::AdaptationReport`]. Training code
 //! (`encoder::fit`, `encoder::train`, `finetune::fine_tune`) is behind the
@@ -28,6 +34,7 @@ pub mod encoder;
 pub mod finetune;
 pub mod history;
 pub mod ladder;
+pub mod mismatch;
 pub mod morphology;
 pub mod report;
 pub mod residual;

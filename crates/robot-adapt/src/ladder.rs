@@ -13,8 +13,22 @@
 //! - [`Method::MultiSimulatorRandomization`] needs a second qualified
 //!   simulator, which Section 9.1 does not grant; it is refused outright
 //!   until a decision record grants one.
+//!
+//! A third gate comes from Section 11.1's numbered transfer path rather
+//! than from Section 11.3's table. Step 7 is "collect targeted evidence of
+//! model mismatch" and step 8 is "update the simulator or train a bounded
+//! adapter offline": the two methods that *are* step 8 —
+//! [`Method::SimulatorCorrection`] and [`Method::BoundedResidual`] — may
+//! therefore not be scheduled until step 7 has produced evidence about this
+//! robot, and evidence that is not
+//! [`crate::mismatch::EvidenceClass::AgainstHardware`] does not license
+//! them, because a residual measured against recorded simulation is model
+//! error against logged data and says nothing about the robot the method
+//! would be deployed on. See [`Method::requires_mismatch_evidence`].
 
 use core::fmt;
+
+use crate::mismatch::{EvidenceClass, MismatchEvidence};
 
 /// The rows of SPECS.md Section 11.3, in their binding order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -62,6 +76,23 @@ impl Method {
         Self::ORDER.iter().position(|m| *m == self).expect("listed")
     }
 
+    /// Whether this method is step 8 of SPECS.md Section 11.1's transfer
+    /// path, and so may only be scheduled on the evidence of step 7.
+    ///
+    /// Step 8 is "update the simulator or train a bounded adapter offline".
+    /// Simulator correction is the first branch — Section 11.3 row 3 is a
+    /// model "explaining real-vs-sim transition mismatch", which is the
+    /// step-7 evidence by definition — and the bounded robot-side residual
+    /// is the second. The rows below that (small-adapter fine-tuning,
+    /// retrieval, cross-embodiment) are not held behind this gate here:
+    /// they carry obligation 5's held-out evaluation, which is a different
+    /// requirement, and reading them into step 8 would be this module
+    /// inventing a rule the specification does not state.
+    #[must_use]
+    pub const fn requires_mismatch_evidence(self) -> bool {
+        matches!(self, Self::SimulatorCorrection | Self::BoundedResidual)
+    }
+
     /// Stable name.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -101,6 +132,27 @@ pub struct HardwareUpdateDecision {
     pub record: String,
 }
 
+/// A step-7 collection run, as the ladder keeps it.
+///
+/// The ladder stores the summary rather than the episodes: it needs the
+/// hypothesis the run tested, the model it tested, the class of evidence it
+/// produced and how many episodes the declared conditions retained. The
+/// episodes themselves belong in the run directory the
+/// [`crate::mismatch::MismatchEvidence::to_toml`] rendering goes to.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MismatchFinding {
+    /// The robot the evidence is about (profile name and version).
+    pub robot: String,
+    /// The hypothesis the run was declared against.
+    pub hypothesis: String,
+    /// `model@revision` of the model under test.
+    pub model: String,
+    /// What the run's weakest record lets it support.
+    pub class: EvidenceClass,
+    /// Episodes a declared condition retained.
+    pub triggered: usize,
+}
+
 /// Why a method may not be scheduled.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum LadderError {
@@ -111,6 +163,19 @@ pub enum LadderError {
     },
     /// A measurement had no evidence reference.
     NoEvidence,
+    /// A measurement or finding named no robot.
+    NoRobot,
+    /// Step 8 was scheduled before step 7 collected anything on this robot.
+    NoMismatchEvidence {
+        /// The method that needs it.
+        method: Method,
+    },
+    /// Step 7 collected evidence on this robot, but none of it is against
+    /// hardware, so it does not license step 8.
+    MismatchEvidenceIsNotHardware {
+        /// The strongest class recorded on this robot.
+        best: EvidenceClass,
+    },
     /// On-hardware updates need a separate decision.
     NeedsHardwareDecision,
     /// Section 9.1 grants no second simulator.
@@ -131,6 +196,17 @@ impl fmt::Display for LadderError {
                 blocking.name()
             ),
             Self::NoEvidence => f.write_str("a measurement needs an evidence reference"),
+            Self::NoRobot => f.write_str("a measurement or finding needs a robot"),
+            Self::NoMismatchEvidence { method } => write!(
+                f,
+                "{} needs targeted model-mismatch evidence on this robot first (SPECS.md 11.1 step 7)",
+                method.name()
+            ),
+            Self::MismatchEvidenceIsNotHardware { best } => write!(
+                f,
+                "the strongest mismatch evidence on this robot is {}, which is not evidence of mismatch with the robot (SPECS.md 11.1 step 7)",
+                best.name()
+            ),
             Self::NeedsHardwareDecision => f.write_str(
                 "on-hardware weight updates need a separate decision record (SPECS.md 11.3 item 7)",
             ),
@@ -150,6 +226,7 @@ impl core::error::Error for LadderError {}
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct AdaptationLadder {
     measurements: Vec<Measurement>,
+    findings: Vec<MismatchFinding>,
 }
 
 impl AdaptationLadder {
@@ -165,10 +242,59 @@ impl AdaptationLadder {
         if m.evidence.trim().is_empty() {
             return Err(LadderError::NoEvidence);
         }
+        if m.robot.trim().is_empty() {
+            return Err(LadderError::NoRobot);
+        }
         self.measurements
             .retain(|x| !(x.method == m.method && x.robot == m.robot));
         self.measurements.push(m);
         Ok(())
+    }
+
+    /// Records the outcome of one step-7 collection run against a robot.
+    ///
+    /// The run has already refused everything it can refuse —
+    /// [`crate::mismatch::MismatchCollection::declare`] and `finish` are
+    /// what guarantee a named hypothesis, a model identity, uncertainty on
+    /// every residual and a condition that actually fired — so the ladder
+    /// only needs the robot it is about.
+    pub fn record_mismatch(
+        &mut self,
+        robot: &str,
+        evidence: &MismatchEvidence,
+    ) -> Result<(), LadderError> {
+        if robot.trim().is_empty() {
+            return Err(LadderError::NoRobot);
+        }
+        self.findings.push(MismatchFinding {
+            robot: robot.trim().into(),
+            hypothesis: evidence.hypothesis.clone(),
+            model: evidence.model.label(),
+            class: evidence.class(),
+            triggered: evidence.records.len(),
+        });
+        Ok(())
+    }
+
+    /// Every step-7 finding recorded for `robot`.
+    #[must_use]
+    pub fn mismatch_findings(&self, robot: &str) -> Vec<&MismatchFinding> {
+        self.findings.iter().filter(|f| f.robot == robot).collect()
+    }
+
+    /// The strongest class of mismatch evidence recorded for `robot`.
+    ///
+    /// Strongest across runs, where [`MismatchEvidence::class`] is the
+    /// weakest within one run: a single run is worth what its weakest
+    /// record is worth, and a robot is licensed by the best run anyone
+    /// completed on it.
+    #[must_use]
+    pub fn best_mismatch_class(&self, robot: &str) -> Option<EvidenceClass> {
+        self.findings
+            .iter()
+            .filter(|f| f.robot == robot)
+            .map(|f| f.class)
+            .max()
     }
 
     /// Whether `method` may be scheduled on `robot`.
@@ -199,6 +325,15 @@ impl AdaptationLadder {
         {
             return Err(LadderError::NeedsHardwareDecision);
         }
+        if method.requires_mismatch_evidence() {
+            match self.best_mismatch_class(robot) {
+                None => return Err(LadderError::NoMismatchEvidence { method }),
+                Some(best) if !best.is_hardware() => {
+                    return Err(LadderError::MismatchEvidenceIsNotHardware { best })
+                }
+                Some(_) => {}
+            }
+        }
         Ok(())
     }
 }
@@ -206,6 +341,11 @@ impl AdaptationLadder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mismatch::{
+        Candidate, CollectionPlan, Comparison, MeasuredAgainst, MismatchCollection, ModelIdentity,
+        TriggerCondition,
+    };
+    use robot_types::mode::OperatingMode;
 
     fn insufficient(method: Method) -> Measurement {
         Measurement {
@@ -295,10 +435,115 @@ mod tests {
     }
 
     #[test]
-    fn a_measurement_without_evidence_is_refused() {
+    fn a_measurement_without_evidence_or_a_robot_is_refused() {
         let mut ladder = AdaptationLadder::new();
         let mut m = insufficient(Method::SystemIdentification);
         m.evidence = " ".into();
         assert_eq!(ladder.record(m), Err(LadderError::NoEvidence));
+        let mut m = insufficient(Method::SystemIdentification);
+        m.robot = "  ".into();
+        assert_eq!(ladder.record(m), Err(LadderError::NoRobot));
+    }
+
+    /// Step 7's evidence, collected under `mode`, for the step-8 gate tests.
+    fn mismatch_evidence(mode: OperatingMode) -> MismatchEvidence {
+        let conditions = [("torque_fraction", 0.99)];
+        let mut run = MismatchCollection::declare(CollectionPlan {
+            hypothesis: "the knee's viscous damping is underestimated".into(),
+            model: ModelIdentity::new("robot-sim/g1", "sha256:aaa").expect("named"),
+            triggers: vec![TriggerCondition {
+                name: "knee-saturation".into(),
+                signal: "torque_fraction".into(),
+                comparison: Comparison::Above(0.95),
+            }],
+            background_every: 8,
+        })
+        .expect("a declared plan");
+        run.offer(
+            &Candidate {
+                quantity: "knee_torque",
+                predicted: 10.0,
+                measured: 12.0,
+                uncertainty: 0.5,
+                conditions: &conditions,
+            },
+            &MeasuredAgainst::RecordedEpisode {
+                episode: "ep-0007".into(),
+                recorded_under: mode,
+            },
+        )
+        .expect("a triggered episode");
+        run.finish().expect("a closed run")
+    }
+
+    /// Rows 1 and 2 recorded insufficient, so only the step-8 gate is left.
+    fn ladder_at_step_eight() -> AdaptationLadder {
+        let mut ladder = AdaptationLadder::new();
+        for m in &Method::ORDER[..2] {
+            ladder.record(insufficient(*m)).unwrap();
+        }
+        ladder
+    }
+
+    #[test]
+    fn step_eight_is_refused_until_step_seven_has_collected_on_this_robot() {
+        let ladder = ladder_at_step_eight();
+        assert_eq!(
+            ladder.may_schedule(Method::SimulatorCorrection, "g1@1.0", None),
+            Err(LadderError::NoMismatchEvidence {
+                method: Method::SimulatorCorrection
+            })
+        );
+        assert!(Method::BoundedResidual.requires_mismatch_evidence());
+        assert!(!Method::HistoryConditioned.requires_mismatch_evidence());
+    }
+
+    #[test]
+    fn mismatch_evidence_against_recorded_simulation_does_not_license_step_eight() {
+        let mut ladder = ladder_at_step_eight();
+        ladder
+            .record_mismatch("g1@1.0", &mismatch_evidence(OperatingMode::SimEval))
+            .unwrap();
+        assert_eq!(
+            ladder.may_schedule(Method::SimulatorCorrection, "g1@1.0", None),
+            Err(LadderError::MismatchEvidenceIsNotHardware {
+                best: EvidenceClass::AgainstRecordedSimulation
+            })
+        );
+        assert_eq!(ladder.mismatch_findings("g1@1.0").len(), 1);
+        assert_eq!(ladder.mismatch_findings("other@1.0").len(), 0);
+    }
+
+    #[test]
+    fn hardware_mismatch_evidence_licenses_step_eight_on_that_robot_alone() {
+        let mut ladder = ladder_at_step_eight();
+        ladder
+            .record_mismatch("g1@1.0", &mismatch_evidence(OperatingMode::HwSupported))
+            .unwrap();
+        assert!(ladder
+            .may_schedule(Method::SimulatorCorrection, "g1@1.0", None)
+            .is_ok());
+        assert_eq!(
+            ladder.best_mismatch_class("g1@1.0"),
+            Some(EvidenceClass::AgainstHardware)
+        );
+        // The same evidence says nothing about another robot, and the rung
+        // ordering still comes first there.
+        assert_eq!(
+            ladder.may_schedule(Method::SimulatorCorrection, "other@1.0", None),
+            Err(LadderError::NotMeasuredInsufficient {
+                blocking: Method::SystemIdentification
+            })
+        );
+        assert_eq!(ladder.best_mismatch_class("other@1.0"), None);
+    }
+
+    #[test]
+    fn a_finding_without_a_robot_is_refused() {
+        let mut ladder = AdaptationLadder::new();
+        assert_eq!(
+            ladder.record_mismatch("  ", &mismatch_evidence(OperatingMode::SimEval)),
+            Err(LadderError::NoRobot)
+        );
     }
 }
