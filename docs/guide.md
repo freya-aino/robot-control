@@ -107,7 +107,15 @@ first use. The three existing files are the template.
 
 ```sh
 robot sim qualify                      # analytic pendulum energy-drift check
-robot sim fidelity --out /tmp/fid      # schema v8 analytic battery, writes fidelity.toml
+robot sim fidelity --out /tmp/fid      # schema v10 analytic battery, writes fidelity.toml
+robot sim fidelity --out /tmp/fid --manifest --run-id r1 --toolchain T \
+  --host TRIPLE --environment-lock REV --dependency-lock DIGEST \
+  [--source-revision REV]              # ... and the SPECS.md §13 run record as
+                                       # manifest.toml beside it. The five
+                                       # environment fields are operator
+                                       # assertions, nothing checks them, and
+                                       # without --source-revision the manifest
+                                       # records a stated absence (ADR 0036)
 robot sim multibody                    # fixed-base G1, 2000 steps
 robot sim multibody --floating --out /tmp/g1   # free base on the ground scene,
                                        # 2 s, writes CSV/JSONL/SVG frames + USDA replays
