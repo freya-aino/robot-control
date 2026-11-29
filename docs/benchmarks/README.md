@@ -15,6 +15,7 @@ measurements.
 | `runtime-timing-2026-11-28.toml` | Control-loop tick timing on the host clock, unloaded | Nothing yet — the load is not representative (see the file) |
 | `exact-search-2026-11-29.toml` | `ExactIndex::nearest_into` query latency over 16–65536 descriptors at embedding widths 16, 64 and 256 | That exact search has now been benchmarked at all (SPECS.md Appendix B.2.5, checklist 10.1.4) — not the crossover decision to approximate indexing, which waits on the C-08 host and a real skill corpus |
 | `batch-throughput-2026-11-29.toml` | Environment steps per second for the CPU batch runner, on the pendulum and on the vendored G1 standing, physics alone and through a PPO collection phase | Nothing yet — the host is undesignated (open question C-08), so no runtime target is met or missed (see the file) |
+| `dispatch-static-vs-dyn-2026-11-29.toml` | The generic, monomorphized control path against a trait-object formulation of the same work: per-forward-pass and per-tick cost with tails, and the monomorphization cost in symbol bytes | That the comparison has now been made at all (SPECS.md Appendix D.1, checklist D.1-c) — and it is a null result: the forward-pass difference changes sign between repetitions, the per-tick difference is about 1 ns whose sign is opposite between two builds that differ only in a formatting helper, and the two `tick` bodies are byte-identical — so no size or speed benefit may be claimed from the dispatch choice either way |
 
 Reports are rendered through the bounded TOML of `robot-artifacts` and
 produced by a test, because the default dependency closure admits no bench
@@ -54,6 +55,20 @@ confused. `the_recorded_throughput_artifact_is_the_arithmetic_of_its_own_run`
 in the same file reads the committed record back and recomputes every rate
 from the step count and elapsed time beside it, so a hand-edited figure
 fails the gate.
+
+The dispatch record comes from `crates/robot-control/tests/dispatch_benchmark.rs`:
+
+```
+HOSTNAME=$(hostname) cargo test -p robot-control --release \
+    --test dispatch_benchmark -- --nocapture --test-threads=1
+```
+
+Its `[size]` table is the one figure in this directory a test did not
+produce: a running test cannot inspect its own monomorphizations, so those
+counts are read off the compiled binaries with `nm` by the commands the
+record states, and
+`the_recorded_dispatch_artifact_is_the_arithmetic_of_its_own_run`
+recomputes every byte figure derived from them.
 
 A test is not an operator command, which is the honest limitation of this
 directory today: the `robot runtime qualify` CLI surface that would make

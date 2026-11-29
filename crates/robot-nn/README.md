@@ -49,6 +49,26 @@ buffers and touches no allocator. `forward_with_trace`, used only by
 `robot-learn`'s backward pass, is the deliberate exception — SPECS.md §5's
 no-allocation rule binds the control path, not the training path.
 
+## What the `Policy` seam costs, measured
+
+`ControlLoop` is generic over `Policy` rather than holding a trait object,
+and SPECS.md Appendix D.1 requires that choice to be benchmarked before
+anyone claims it is smaller or faster. It now has been, on this crate's own
+forward pass:
+[`docs/benchmarks/dispatch-static-vs-dyn-2026-11-29.toml`](../../docs/benchmarks/dispatch-static-vs-dyn-2026-11-29.toml),
+from `crates/robot-control/tests/dispatch_benchmark.rs`. On a 96-128-128-29
+network, calling `Mlp::forward` through `Policy::act` on a concrete type
+against the same call through a `Box<dyn Policy>` produced no resolvable
+difference — the sign changes between repetitions, within ±0.2% of a
+13.3 us call. In code size there is nothing either: `Mlp::forward` is an
+inherent method, so neither dispatch choice monomorphizes it, it appears
+exactly once (1129 bytes) in a release binary, and the whole trait seam is
+a 6-byte thunk.
+
+No speed or size claim is therefore made for the generic seam. Its reason
+is §5's: allocation-free, deterministic inference with the concrete type
+known at build time.
+
 ## Action parity is structural, not a separate check
 
 PLAN.md Phase 4 asks for "identical Rust normalization/action transforms for

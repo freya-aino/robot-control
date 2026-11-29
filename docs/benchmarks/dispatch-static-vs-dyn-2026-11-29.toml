@@ -1,0 +1,409 @@
+# Static dispatch against trait objects on the control path, first
+# recorded run. SPECS.md Appendix D.1 ("Benchmark both effects rather than
+# assuming the resulting binary is smaller or faster") and spec checklist
+# item D.1-c; the claim it polices is checklist item 6.6's, that
+# `ControlLoop` is generic and monomorphized.
+#
+# Produced by `crates/robot-control/tests/dispatch_benchmark.rs`, run as:
+#   HOSTNAME=$(hostname) cargo test -p robot-control --release \
+#       --test dispatch_benchmark -- --nocapture --test-threads=1
+# The workspace gate runs the same test in the dev profile on a smaller
+# network and fewer ticks, so a gate figure is not this figure.
+#
+# The size half is read off two compiled release binaries of the same
+# workspace, with:
+#   cargo test -p robot-control --release --test dispatch_benchmark --no-run
+#   cargo test -p robot-control --release --lib --no-run
+#   B=target/release/deps/dispatch_benchmark-77307fa77dc49d57
+#   L=target/release/deps/robot_control-86c3be016ada7233
+#   stat -c %s "$B"; size -A "$B" | grep '^\.text'
+#   nm -SC --defined-only "$B" | grep -E 'ControlLoop<.*>>::tick$'
+#   nm -SC --defined-only "$B" | grep -E 'ControlLoop<.*>>::tick$' \
+#       | awk '{s+=strtonum("0x"$2); n++} END {print n, s, s/n}'
+#   nm -SC --defined-only "$B" \
+#       | grep -E 'mlp::Mlp>::forward$|layer::Linear>::forward$|Policy>::act$'
+#   (and the last two commands again on "$L")
+#
+# WHAT THIS SHOWS
+#   The cost of the dispatch choice SPECS.md Section 5 and Appendix D.1
+#   make for the control path, measured on the real paths rather than a
+#   synthetic one: `robot_nn::mlp::Mlp::forward` called through
+#   `robot_nn::policy::Policy` on a concrete type against the same call
+#   through a `Box<dyn Policy>`, and
+#   `robot_control::control_loop::ControlLoop::tick` with a monomorphized
+#   policy against the identical loop whose policy is a trait object. Both
+#   variants hold the same weights, and the run asserts that they compute
+#   the same action to the last bit and that the measured ticks were
+#   nominal (the supervisor logged no fault during them).
+#
+#   The result is a null result on both dimensions, and the useful part of
+#   it is *why*: at this scale the difference is smaller than the
+#   measurement's own dependence on machine state and code layout.
+#
+#   Speed, per forward pass: not resolvable. Four repetitions of the
+#   identical command put the difference at +0.154%, -0.101%, -0.022% and
+#   +0.195% of a 13.3 us call (p50) — it changes sign, so no run of it
+#   locates a cost or a benefit. The minima, the least-interrupted sample
+#   of each variant, differ by +30.0, -0.5, -2.75 and +27.875 ns on
+#   13,250 ns.
+#
+#   Speed, per tick: about one nanosecond, and the *sign belongs to the
+#   build*. In this build the trait object was consistently faster, by
+#   1.590, 0.723, 0.502 and 1.172 ns per 185 ns tick ([repeat] below). In
+#   the immediately preceding build of the same benchmark it was
+#   consistently slower, by 1.948, 1.650, 1.417 and 0.849 ns per tick
+#   ([earlier_build] below) — and the only difference between the two
+#   builds is that this one renders `elapsed_s` to nine decimals instead of
+#   six, in code that runs after every measurement is finished. A one-line
+#   change to a formatting helper cannot alter dispatch cost, so what moved
+#   is code layout: at a nanosecond on a 185 ns path, this comparison
+#   measures alignment and instruction placement, not dispatch. Either
+#   way the magnitude is bounded at about 1% of this fixture's tick and
+#   2e-5 percent of Section 5's 8 ms objective.
+#
+#   Size: nothing, on the axis the dispatch choice controls. The two `tick`
+#   bodies that differ only in the policy type are byte-identical at 4283
+#   bytes each, so replacing the generic policy with a trait object changed
+#   the tick body's machine code by 0 bytes and added a 56-byte vtable.
+#   `Mlp::forward` is an inherent method and appears exactly once (1129
+#   bytes) whichever way it is called; the whole `Policy` seam is a 6-byte
+#   thunk.
+#
+#   What the size measurement does show is where monomorphization actually
+#   costs this workspace something, which is not the policy type:
+#   `robot-control`'s own release test binary carries 11 distinct
+#   `ControlLoop::tick` bodies, 45,973 bytes, 4.90% of its 938,176-byte
+#   `.text`, averaging 4179 bytes each. The 11 are the product of adapter x
+#   clock x policy x operation, so a trait object would reduce the count
+#   only by erasing the adapter and the clock as well — which Section 5
+#   does not permit on the control path for reasons that have nothing to do
+#   with size. Each additional concrete policy type costs one 4283-byte
+#   tick body; a trait object costs one 4283-byte body plus 56 bytes per
+#   implementation.
+#
+# WHAT THIS DOES NOT SHOW
+#   1. Not a designated host. Open question C-08 is unresolved, so `no0`
+#      below is an undesignated development machine. SPECS.md Section 9.1:
+#      "no run on the current machine may be reported as meeting a runtime
+#      target". Nothing here is a target met or missed, and checklist item
+#      D.1-c stays `[~]` for this reason. The runs were taken at a 1-minute
+#      load average of 2.4 on 12 threads, recorded below, because an
+#      earlier attempt at load average 16 produced a p99 forward pass of
+#      1.17 ms and a per-call difference of 47 ns — 20x the quiet-machine
+#      figure. On a loaded machine this measurement reports the scheduler,
+#      and `[forward]` below still carries one such interruption: its mean
+#      of 17.70 us against a p50 of 13.30 us and a p99 of 36.0 us is the
+#      run being interrupted, not the call costing that.
+#   2. It does not justify static dispatch, and it does not undermine it.
+#      SPECS.md Section 5's reason for static dispatch on the control path
+#      is that the path must not allocate after activation and must be
+#      deterministic; a stopwatch neither confirms nor refutes that. What
+#      this file licenses is the *removal* of any size or speed claim, not
+#      a new one. The `Box<dyn Policy>` variant measured here would still
+#      be inadmissible on the control path after a run that had found it
+#      faster — as this build's runs did — because the objection to it is
+#      an allocation and an indirection whose target is chosen at run time,
+#      not a nanosecond count.
+#   3. One policy shape, one loop, one machine, one compiler.
+#      96-128-128-29 is a plausible deployed G1 policy but not a measured
+#      one, and the ticked loop is `robot-control`'s own two-joint fixture
+#      against a `LoopbackDevice`, not a robot. A wider loop does more
+#      arithmetic per tick and would dilute the indirection further, not
+#      concentrate it. No closed enum was measured as a third variant, and
+#      no LTO or `codegen-units=1` build was tried; both change inlining,
+#      which is the mechanism in question.
+#   4. The tick distribution here is not the runtime's tick timing.
+#      `docs/benchmarks/runtime-timing-2026-11-28.toml` is that record, and
+#      it keeps the three Section 5 quantities separate; this one times the
+#      whole `tick` call as one number, on purpose, because a difference in
+#      dispatch appears in the whole call or not at all. It is also not
+#      comparable to that record: the loop here is fed only by its own
+#      transmitted command through a `delay_ticks = 0` loopback, so the
+#      device's pending queue stays at one entry, where a fixture that
+#      *also* injects a command every tick grows that queue by one entry
+#      per tick and pays an O(n) `Vec::remove` inside the measured call.
+#      The same code measured that way reported a p50 of 4.6 us rather
+#      than 183 ns.
+#   5. No compile-time measurement. Appendix D.1 names compile time beside
+#      binary size as the thing monomorphization trades away, and this file
+#      does not measure it.
+#   6. Nothing about `enum_dispatch`, `inventory`, `linkme` or `typetag`.
+#      None is adopted (checklist D.1-a).
+
+schema = "dispatch-benchmark/1"
+host = "no0"
+cpu = "13th Gen Intel(R) Core(TM) i5-1334U, 12 threads"
+kernel = "6.18.56"
+toolchain = "cargo 1.99.1 (5f94df478 2026-08-27)"
+profile = "release"
+date = "2026-11-29"
+clock = "HostMonotonic"
+seed = 3507232806
+threads = 1
+load_average_1min = 2.39
+host_designated = false
+open_question = "C-08"
+
+# `Mlp::forward` through `Policy::act`, 32,000 calls per variant in timed
+# batches of 8, interleaved sample by sample so neither variant owns a
+# different part of the run's scheduling history. Per-call figures are the
+# batch time divided by the batch size: `Instant::now` costs tens of
+# nanoseconds and would otherwise be part of the quantity being compared.
+# This is the first of the four runs under [repeat], in full; it is the one
+# that was interrupted (see "what this does not show", item 1), which is
+# why it is reported with its quantiles rather than as a mean.
+[forward]
+network = "96-128-128-29"
+calls_per_sample = 8
+
+[forward.delta]
+basis = "dyn minus static"
+static_mean_ns = 17700.022
+dyn_mean_ns = 17727.194
+mean_ns = 27.172
+mean_percent = 0.154
+static_p50_ns = 13299.875
+dyn_p50_ns = 13328.75
+p50_ns = 28.875
+p50_percent = 0.217
+static_min_ns = 13249.5
+dyn_min_ns = 13279.5
+min_ns = 30.0
+min_percent = 0.226
+
+[forward.static]
+label = "mlp-forward-static"
+samples = 4000
+units = 32000
+elapsed_s = 0.566400703
+mean_ns = 17700.022
+min_ns = 13249.5
+p50_ns = 13299.875
+p99_ns = 36025.75
+p999_ns = 39632.625
+max_ns = 44261.25
+p999_resolved = true
+
+[forward.dynamic]
+label = "mlp-forward-dyn"
+samples = 4000
+units = 32000
+elapsed_s = 0.567270201
+mean_ns = 17727.194
+min_ns = 13279.5
+p50_ns = 13328.75
+p99_ns = 36014.0
+p999_ns = 39060.25
+max_ns = 45674.875
+p999_resolved = true
+
+# `ControlLoop::tick` on the two-joint fixture against a `LoopbackDevice`
+# in `hw-supported`, 5000 ticks per variant, ticked alternately. Only the
+# `tick` call is timed; renewing the interlock report is the caller's
+# obligation under ADR 0028, not the runtime's cost.
+[tick]
+joints = 2
+adapter = "loopback"
+mode = "hw-supported"
+
+[tick.delta]
+basis = "dyn minus static"
+static_mean_ns = 185.122
+dyn_mean_ns = 183.531
+mean_ns = -1.59
+mean_percent = -0.859
+static_p50_ns = 183.0
+dyn_p50_ns = 182.0
+p50_ns = -1.0
+p50_percent = -0.546
+static_min_ns = 177.0
+dyn_min_ns = 176.0
+min_ns = -1.0
+min_percent = -0.565
+
+[tick.static]
+label = "control-tick-static"
+samples = 5000
+units = 5000
+elapsed_s = 0.000925609
+mean_ns = 185.122
+min_ns = 177.0
+p50_ns = 183.0
+p99_ns = 204.0
+p999_ns = 371.0
+max_ns = 2508.0
+p999_resolved = true
+
+[tick.dynamic]
+label = "control-tick-dyn"
+samples = 5000
+units = 5000
+elapsed_s = 0.000917657
+mean_ns = 183.531
+min_ns = 176.0
+p50_ns = 182.0
+p99_ns = 202.0
+p999_ns = 359.0
+max_ns = 438.0
+p999_resolved = true
+
+# Four repetitions of the identical command, means and minima only. This
+# table is the evidence behind the conclusions in [conclusion], which are
+# recomputed from it rather than asserted in prose. `r1` is the run
+# recorded in full above.
+[repeat.r1]
+forward_static_mean_ns = 17700.022
+forward_dyn_mean_ns = 17727.194
+forward_delta_percent = 0.154
+forward_static_min_ns = 13249.5
+forward_dyn_min_ns = 13279.5
+forward_min_delta_ns = 30.0
+tick_static_mean_ns = 185.122
+tick_dyn_mean_ns = 183.531
+tick_delta_percent = -0.859
+tick_static_min_ns = 177.0
+tick_dyn_min_ns = 176.0
+tick_min_delta_ns = -1.0
+
+[repeat.r2]
+forward_static_mean_ns = 13517.316
+forward_dyn_mean_ns = 13503.66
+forward_delta_percent = -0.101
+forward_static_min_ns = 13251.0
+forward_dyn_min_ns = 13250.5
+forward_min_delta_ns = -0.5
+tick_static_mean_ns = 184.597
+tick_dyn_mean_ns = 183.874
+tick_delta_percent = -0.392
+tick_static_min_ns = 177.0
+tick_dyn_min_ns = 175.0
+tick_min_delta_ns = -2.0
+
+[repeat.r3]
+forward_static_mean_ns = 13487.883
+forward_dyn_mean_ns = 13484.933
+forward_delta_percent = -0.022
+forward_static_min_ns = 13250.625
+forward_dyn_min_ns = 13247.875
+forward_min_delta_ns = -2.75
+tick_static_mean_ns = 185.638
+tick_dyn_mean_ns = 185.136
+tick_delta_percent = -0.27
+tick_static_min_ns = 178.0
+tick_dyn_min_ns = 178.0
+tick_min_delta_ns = 0.0
+
+[repeat.r4]
+forward_static_mean_ns = 13516.809
+forward_dyn_mean_ns = 13543.149
+forward_delta_percent = 0.195
+forward_static_min_ns = 13247.875
+forward_dyn_min_ns = 13275.75
+forward_min_delta_ns = 27.875
+tick_static_mean_ns = 184.627
+tick_dyn_mean_ns = 183.455
+tick_delta_percent = -0.635
+tick_static_min_ns = 177.0
+tick_dyn_min_ns = 176.0
+tick_min_delta_ns = -1.0
+
+# The same four repetitions of the tick, from the immediately preceding
+# build of this benchmark, which differed from the recorded one only in
+# rendering `elapsed_s` to six decimals instead of nine — code that runs
+# after the measurement is over. Kept because the sign of the tick
+# difference is the opposite of the recorded build's in all four runs,
+# which is the measurement's own statement that a nanosecond on a 185 ns
+# path is layout and not dispatch. The static variant's own cost moved too,
+# from 191 ns to 185 ns, under the same non-change.
+[earlier_build.r1]
+tick_static_mean_ns = 189.987
+tick_dyn_mean_ns = 191.935
+tick_delta_percent = 1.025
+
+[earlier_build.r2]
+tick_static_mean_ns = 190.775
+tick_dyn_mean_ns = 192.425
+tick_delta_percent = 0.865
+
+[earlier_build.r3]
+tick_static_mean_ns = 191.138
+tick_dyn_mean_ns = 192.555
+tick_delta_percent = 0.741
+
+[earlier_build.r4]
+tick_static_mean_ns = 191.262
+tick_dyn_mean_ns = 192.111
+tick_delta_percent = 0.444
+
+# The conclusions, as fields rather than only as prose, so the test that
+# re-reads this file recomputes them from [repeat] and [earlier_build] and
+# a hand-edited claim fails. `forward_delta_changes_sign` is why the
+# forward-pass result is a null result;
+# `tick_delta_sign_differs_between_builds` is why the tick result is one
+# too, despite being consistent within each build.
+[conclusion]
+forward_delta_changes_sign = true
+forward_delta_percent_abs_max = 0.195
+tick_delta_changes_sign = false
+tick_delta_ns_min = -1.59
+tick_delta_ns_max = -0.502
+tick_delta_percent_abs_max = 0.859
+earlier_build_tick_delta_changes_sign = false
+earlier_build_tick_delta_ns_min = 0.849
+earlier_build_tick_delta_ns_max = 1.948
+tick_delta_sign_differs_between_builds = true
+section_5_budget_us = 8000.0
+
+# The size half, which is the one such benchmarks skip and which Appendix
+# D.1 names explicitly. Read off the release binaries with `nm`, not
+# measured by a running test: a test cannot inspect its own
+# monomorphizations. Every derived figure below is recomputed from these
+# raw counts by
+# `the_recorded_dispatch_artifact_is_the_arithmetic_of_its_own_run`.
+[size]
+binary = "dispatch_benchmark-77307fa77dc49d57"
+binary_bytes = 15856016
+text_bytes = 752160
+note = "release profile, with debuginfo; the binary byte count is mostly debuginfo and is not a code-size figure"
+
+# Every distinct monomorphization of `ControlLoop::tick`, counted in
+# `robot-control`'s own release test binary rather than in the benchmark
+# binary, which instantiates only the two bodies this file compares.
+[size.static]
+symbol_pattern = "ControlLoop<.*>>::tick"
+binary = "robot_control-86c3be016ada7233"
+text_bytes_of_binary = 938176
+instantiations = 11
+text_bytes = 45973
+bytes_per_instantiation = 4179.364
+share_of_text_percent = 4.9
+comparable_symbol = "ControlLoop<LoopbackDevice, HostClock, 8>::tick"
+comparable_text_bytes = 4283
+
+# The trait-object formulation: one `tick` body in the benchmark binary,
+# plus one `dyn Policy` vtable. The vtable's size is the trait's four
+# methods and the three standard entries at this target's pointer width,
+# not a measured symbol — Rust emits vtables as unnamed read-only data.
+[size.dynamic]
+symbol = "ControlLoop<LoopbackDevice, HostClock, 8, BoxedPolicy>::tick"
+instantiations = 1
+text_bytes = 4283
+vtable_entries = 7
+pointer_bytes = 8
+vtable_bytes = 56
+
+[size.delta]
+basis = "dyn minus static, for the pair of tick bodies differing only in the policy type"
+static_text_bytes = 4283
+dyn_text_bytes = 4283
+text_bytes = 0
+text_percent = 0.0
+
+# The forward pass's own code, for completeness: it is not generic, so
+# neither dispatch choice monomorphizes it, and the trait seam is a thunk.
+[size.forward]
+mlp_forward_symbol = "<robot_nn::mlp::Mlp>::forward"
+mlp_forward_instances = 1
+mlp_forward_text_bytes = 1129
+linear_forward_text_bytes = 600
+policy_act_thunk_bytes = 6

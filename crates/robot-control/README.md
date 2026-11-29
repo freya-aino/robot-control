@@ -31,6 +31,47 @@ takes one `ControlLoopConfig` struct rather than eight positional
 parameters; that refactor was clippy's `too_many_arguments` lint, not
 hand-wringing about style, but the result is also just a better call site.
 
+## What the generic dispatch buys, measured (Appendix D.1-c)
+
+`ControlLoop` is generic over its policy and its operation and nothing on
+the tick path is a trait object. SPECS.md Appendix D.1 permits that as the
+default for a control path but adds: "Benchmark both effects rather than
+assuming the resulting binary is smaller or faster." Nobody had. The
+measurement now exists —
+[`docs/benchmarks/dispatch-static-vs-dyn-2026-11-29.toml`](../../docs/benchmarks/dispatch-static-vs-dyn-2026-11-29.toml),
+produced by `tests/dispatch_benchmark.rs`, which ticks this loop and runs
+`Mlp::forward` both ways and asserts the two variants compute the same
+action to the last bit — and the result is small enough to be worth stating
+plainly:
+
+- **Per forward pass: no resolvable difference.** Over four repetitions the
+  trait object's cost changes sign, within ±0.2% of a 13.3 us call.
+- **Per tick: about one nanosecond, and the sign belongs to the build.**
+  In the recorded build the trait object was *faster* in all four runs
+  (0.50 to 1.59 ns per 185 ns tick); in the build immediately before it,
+  which differed only in how the benchmark rounds `elapsed_s` for printing
+  after the measurement is over, it was slower in all four (0.85 to
+  1.95 ns). A formatting helper cannot change dispatch cost, so what moved
+  was code layout. Either way the magnitude is about 1% of this fixture's
+  tick and 2e-5 percent of §5's 8 ms objective.
+- **Per binary: nothing.** The two `tick` bodies that differ only in the
+  policy type are byte-identical at 4283 bytes, so the trait object changed
+  the tick's machine code by 0 bytes and added a 56-byte vtable.
+  `Mlp::forward` is not generic and appears once either way.
+- **Where monomorphization does cost something**, for the record: this
+  crate's own test binary carries 11 distinct `ControlLoop::tick` bodies,
+  45,973 bytes, 4.9% of its `.text`. The 11 are adapter x clock x policy x
+  operation, so only erasing the adapter and the clock would shrink that —
+  which §5 does not permit for reasons unrelated to size.
+
+So **no size or speed benefit is claimed here**, and none should be
+claimed elsewhere on this evidence. The reason this loop is statically
+dispatched is the one §5 gives: the control path must not allocate after
+activation and must be deterministic, and a `Box<dyn Policy>` resolved at
+run time is inadmissible whatever a stopwatch says about it. The host is
+also not the designated benchmark host (open question C-08), which is why
+checklist item D.1-c is `[~]` and not `[x]`.
+
 ## The loop drives the safety machinery (ADR 0028)
 
 `robot-supervisor` holds the envelope checks of §12.2 — torque-speed and
@@ -217,7 +258,12 @@ stale prior command.
 
 ## Testing
 
-`cargo test -p robot-control`: 70 tests. 36 are the original ones: hw-shadow transmit readback (disabled at construction, nothing sent, a re-enabled flag is a tick fault), loopback feedback and deterministic
+`cargo test -p robot-control`: 72 tests — 70 in the library and 2 in
+`tests/dispatch_benchmark.rs`, the Appendix D.1-c measurement above (the
+run itself, and the test that re-reads the committed record and recomputes
+every derived figure and stated conclusion from its own raw counts, so a
+hand-edited number fails the gate). Of the library's 70, 36 are the
+original ones: hw-shadow transmit readback (disabled at construction, nothing sent, a re-enabled flag is a tick fault), loopback feedback and deterministic
 timing, policy/operation plug-in and composition behavior, buffer reuse,
 construction-time width validation, safe supervisor escalation for
 non-finite observations and policy errors, and adapter-error precedence.
