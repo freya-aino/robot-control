@@ -22,6 +22,14 @@
 //! ID and version, the schemas it reads, the data it requires, its feature
 //! gate (none — PPO is the qualified baseline) and the determinism limits it
 //! can and cannot support.
+//!
+//! [`retrieval`] is the Section 9.7 retrieval-augmented learner, behind the
+//! `retrieval` Cargo feature and **off by default**: Section 9.6 item 3 keeps
+//! the default feature set the qualified baseline and Section 9.7.2 item 8
+//! requires the retriever to be removable, so nothing in the default build
+//! refers to it and PPO's manifest is identical with and without it. It is
+//! offline data selection — a stage that declares its corpora and composes
+//! the batch PPO updates on — never a runtime capability.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -36,6 +44,8 @@ pub mod gaussian_policy;
 pub mod optimizer;
 pub mod ppo;
 pub mod replay;
+#[cfg(feature = "retrieval")]
+pub mod retrieval;
 pub mod rollout;
 pub mod sampler;
 pub mod throughput;

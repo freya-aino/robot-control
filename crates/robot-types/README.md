@@ -25,7 +25,8 @@ and everything else in the workspace depends on it, directly or transitively.
 | `episode` | §7.3 | The robot episode record: raw vs. applied commands, torque provenance, supervisor interventions |
 | `transition` | §7.6, §9.8.2 | The shared on-policy/off-policy transition schema, latent-vs-joint-space rejection, `Termination`; and the multi-entity identity of §9.8.2 — the producing agent, the entity it acted through, and each opposing side's origin with its snapshot identity, which `TransitionSchema::accepts` refuses when it is unnamed, self-opposing or repeated |
 | `agent` | §9.8.2 | `AgentBinding` and `BindingSet`: which agent drives which actuators of which entity, at which rate, in which action space. Several agents may share an entity when their actuator sets are disjoint; two agents writing one actuator with no declared resolution are refused at binding time rather than reconciled per step |
-| `capability` | §9.3, §9.6 | `CapabilityManifest`: the manifest every algorithm supplies — `MethodId`, implementation version, the Section 9.3 capabilities it actually has, observation/action `VectorSchema`s, `RequiredData`, `FeatureGate`, `DeterminismLimits` and artifact compatibility — plus `validate_unique`, the uniqueness check §9.6 item 2 requires before a run starts |
+| `capability` | §9.3, §9.6 | `CapabilityManifest`: the manifest every algorithm supplies — `MethodId`, implementation version, the Section 9.3 capabilities it actually has, observation/action `VectorSchema`s, `RequiredData`, `FeatureGate`, `DeterminismLimits` and artifact compatibility — plus `validate_unique`, the uniqueness check §9.6 item 2 requires before a run starts. Schema `1.1` added the one optional field, `retrieval` |
+| `retrieval` | §9.7.1 | `RetrievalDeclaration`: what a retrieval-augmented method declares — corpora with revision, licence and embodiment provenance, the query and the fields it may legally read, the retrieval unit as a view over the `transition` record, the similarity function *and its version*, the admission filter and the mixing rule. Nothing is defaulted; `CorpusClass` keeps a set's claim at its weakest member's provenance |
 | `bundle` | §7.4 | The policy bundle manifest and `check_activatable`, which is the "wrong artifact deployed" hazard control of §12.2 |
 
 ### What the capability manifest deliberately does not do
@@ -72,6 +73,15 @@ record, not an oversight: see `docs/decisions/0003-std-only-default-closure.md`.
   all, and `DeterminismClaim::new` refuses the combinations that contradict
   themselves. A manifest declares all six `DeterminismScope`s or it is refused:
   an omitted scope would be read as whichever answer suited the claim.
+- **A corpus whose provenance or licence is unknown is not usable as if it
+  were known.** `retrieval::CorpusProvenance` has no `Unknown` variant — a
+  corpus nobody can place is not declarable — and `CorpusClass` is two
+  independent axes (fidelity, embodiment relation) rather than one invented
+  total order, with the set taking its weakest member's class on each. A
+  licence that permits nothing is *declarable* and refused at admission, which
+  is C-07's position ("no corpus is assumed usable") rather than a silent
+  pass. This is `robot_adapt::mismatch::EvidenceClass`'s pattern applied to
+  §9.7's corpus admission.
 - **An absence is a state with a reason.** Per ADR 0036,
   `capability::StoredData::None` carries why a method reads no dataset and
   `DeclaredWidth::FromEnvironment` says a width is not the method's to declare,

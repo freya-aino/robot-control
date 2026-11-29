@@ -39,6 +39,7 @@ pub mod math;
 pub mod mode;
 pub mod motion;
 pub mod obs;
+pub mod retrieval;
 pub mod rng;
 pub mod schema;
 pub mod tier;

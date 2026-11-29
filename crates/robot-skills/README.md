@@ -14,7 +14,7 @@ checksum-verified blob).
 | --- | --- |
 | `descriptor` | `SkillDescriptor`: the typed, authoritative record of §10.2 |
 | `manifest` | The `skill-manifest/1` TOML format (ADR 0016): a skill library's typed descriptors on disk, round-tripping exactly; unknown keys, duplicates and invalid fields refused by name. `load_from_blob` reads one from a content-addressed `BlobStore` blob, checksum-verified by the store, with the failing layer named (`Store`, `NotText`, `Manifest`) |
-| `index` | `ExactIndex`: brute-force nearest-neighbor search, with a zero-allocation `nearest_into` for the R2 path |
+| `index` | `ExactIndex<K = SkillId>`: brute-force nearest-neighbor search, with a zero-allocation `nearest_into` for the R2 path. The key defaults to `SkillId`, so every caller here and in `robot-control` is unchanged |
 | `tiers` | `WorkingSet` (R1, generation-tagged, immutable) and `Router` (R2, resident, stale-generation-rejecting). `try_install`/`try_switch_to` name the refusal (`RoutingRejection`), and every install, query and switch is tallied by outcome and by reason in `RouterCounts`. `try_install_at` records the R1-to-R2 decision age and refuses a working set already past its freshness limit; `decision_age` is the R2 reading |
 | `selection` | `Selector`, the R2 decision. Recovery or the protective response comes first when falling, preempting dwell. Then nearest resident candidates, an out-of-distribution distance, a confidence margin, and `GuardTable` feasibility over `FeasibilityState` (stance, joint speed, support, actuator health, opponent distance), where an unknown guard fails closed. Then transition contracts, minimum dwell and hysteresis. A switch carries a `RecurrentAction::Reset` contract. Accepted proposals expire. Rejections are counted by reason and switches by skill in fixed arrays. Guards return a three-valued `GuardVerdict`, so a guard that cannot see its signal is refused as `MissingSignal` rather than counted as measured infeasibility, and ten built-in fail-closed guards (`selection::guards`) cover §10.1's seven signals. A protective decision takes the displaced skill *out* of control — `state.current` cleared, its standing proposal revoked, the identity kept in `state.displaced` as a record — so that skill returns only as a `Switch` that passed the out-of-distribution gate, the confidence margin and its own guards on the state as it is then, carrying the `Reset` contract; `stats.displacements` and `stats.rearms` count the two halves, separately from `fallbacks` |
 | `cache` | `ExpertCache`: activation checks (schema, checksum, normalizer, memory budget) in §10.3's order, admission and eviction, and an optional explicit expiry — `with_expiry` makes every admission carry a timestamp, `expire` evicts the stale, `age_of` reports a resident expert's age. `Stager` validates off the control thread with non-blocking `poll` |
@@ -50,6 +50,23 @@ allocated, so the artifact's 800 us column is labelled illustrative. The
 file, query a database, compute an embedding, allocate, or block."
 `ExactIndex::nearest_into` writes into a caller-supplied fixed buffer and
 is the only query path `tiers::Router` calls.
+
+### One scan, two callers, still two mechanisms
+
+`ExactIndex` is now generic in its key, defaulting to `SkillId`. The reason is
+SPECS.md §9.7.2 item 7, which makes exact search the default implementation
+for the *offline* experience retrieval of §9.7 as well: `robot_learn::retrieval`
+keys this same benchmarked scan by its own `FragmentKey` rather than adding a
+second index with a second latency profile to measure. Nothing about the R0/R1/R2
+path changed — no caller was edited, no test was edited, and the ranking is
+asserted to be identical under either key by
+`the_same_scan_ranks_a_non_skill_key_identically`.
+
+Sharing the code is not sharing the claim. §9.7's opening paragraph forbids
+describing retrieval that produces training data and retrieval that produces a
+runtime decision as one mechanism or sharing a measurement between them, so the
+benchmark artifact above remains a statement about the R2 tier only; the offline
+retriever's cost has not been measured and is not in it.
 
 ## Decisions worth knowing
 
@@ -199,14 +216,14 @@ feasibility runs afterwards.
 
 ## Testing
 
-`cargo test -p robot-skills`: 53 tests (measured 2026-11-29 at c03c8b0 with `cargo test -p robot-skills --offline`: 48 passed, 0 failed in the lib unit tests, plus 5 passed, 0 failed in `tests/exact_search_benchmark.rs`; 0 doc tests; working tree carried the benchmark edits), including the manifest round trip
+`cargo test -p robot-skills`: 54 tests (measured 2026-11-29 in this worktree: 49 passed, 0 failed in the lib unit tests, plus 5 in `tests/exact_search_benchmark.rs`; the 49th is `index.rs`'s new key-generality test. Previously 53 at c03c8b0 with `cargo test -p robot-skills --offline`: 48 passed, 0 failed in the lib unit tests, plus 5 passed, 0 failed in `tests/exact_search_benchmark.rs`; 0 doc tests; working tree carried the benchmark edits), including the manifest round trip
 through a content-addressed blob and the refusal cases naming the layer
-that saw them (missing blob, non-text blob, wrong format). The tests are distributed over the source files as below, counted 2026-11-29 with `grep -c '#\[test\]' crates/robot-skills/src/*.rs crates/robot-skills/tests/*.rs` at c03c8b0 (working tree dirty, so the revision alone does not identify the code counted); the counts sum to 53 (11+16+8+5+4+3+1+5), matching the measured total. The earlier "8 are the original ones" split was removed: it could not be checked against the code, and the file already had 18 tests by its second commit (7ed2390), so it did not describe any state the file can be compared with.
+that saw them (missing blob, non-text blob, wrong format). The tests are distributed over the source files as below, counted 2026-11-29 with `grep -c '#\[test\]' crates/robot-skills/src/*.rs crates/robot-skills/tests/*.rs` at c03c8b0 (working tree dirty, so the revision alone does not identify the code counted); the counts sum to 54 (11+16+8+5+5+3+1+5), matching the measured total. The earlier "8 are the original ones" split was removed: it could not be checked against the code, and the file already had 18 tests by its second commit (7ed2390), so it did not describe any state the file can be compared with.
 - `tiers.rs`: 11 (router outcome counting, decision age and expiry, generation rejection, empty working set, non-resident switch);
 - `selection.rs`: 16 (guards and missing signals, switching with a reset contract, dwell, out-of-distribution and unknown-guard rejections, recovery and the protective response, displaced-skill return, retention of an in-control skill across both gates);
 - `cache.rs`: 8 (expiry at admission and eviction, the memory budget, each activation check, off-thread staging);
 - `manifest.rs`: 5;
-- `index.rs`: 4 (nearest-neighbor ordering, dimension validation, empty-index report);
+- `index.rs`: 5 (nearest-neighbor ordering, dimension validation, empty-index report, and identical ranking under a non-`SkillId` key);
 - `catalog.rs`: 3 (TF-IDF ranking, composition that never adds a candidate, prose/typed disagreement);
 - `descriptor.rs`: 1;
 - `tests/exact_search_benchmark.rs`: 5 (the recorded sweep, exact recall against an independent full ranking, the crossover reported per dimension and absent when not reached, the rendered report parsing in the bounded TOML subset, and the committed artifact read back from disk still admitting it is not the designated benchmark host). The sweep runs in every `cargo test`: a dev-profile build sweeps to 4096 descriptors so it cannot contend with other crates' timing tests, and the recorded artifact comes from the `--release` run named in the file's module docs.

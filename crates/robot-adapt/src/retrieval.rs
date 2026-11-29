@@ -10,6 +10,19 @@
 //! being counted and dropped later), and reports how many candidates the
 //! filter refused. Section 9.7's corpus rules (licences, embodiment
 //! provenance) are what a caller's filter encodes.
+//!
+//! **Not the Section 9.7 provider.** `robot_learn::retrieval` is that — the
+//! experience-retrieval provider of Section 9.3, which declares its corpora,
+//! query, retrieval unit, similarity and its version, admission filter and
+//! mixing in a `robot_types::capability::CapabilityManifest` and composes a
+//! training batch from them. This module is row 8 of the Section 11.3 ladder:
+//! it selects whole prior *episodes* for an adaptation run, takes its
+//! admission rule as a caller's closure, declares nothing in a manifest and
+//! mixes nothing. The two must not be described as one mechanism or share a
+//! measurement — Section 9.7's opening paragraph says so of retrieval for
+//! training data against retrieval for a runtime decision, and the same
+//! separation applies between a declared provider and this closure-filtered
+//! helper. A caller that wants the Section 9.7 discipline calls that module.
 
 /// A prior episode as the retriever sees it.
 #[derive(Clone, PartialEq, Debug)]
