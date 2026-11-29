@@ -1,0 +1,514 @@
+# Exact nearest-neighbor search over skill embeddings, first recorded run.
+# SPECS.md Appendix B.2.5 and Section 10.1; spec checklist item 10.1.4.
+#
+# Produced by `crates/robot-skills/tests/exact_search_benchmark.rs`, run as:
+#   CARGO_TARGET_DIR=/tmp/claude-1000/wt-skills cargo test -p robot-skills \
+#       --offline --release --test exact_search_benchmark -- --nocapture \
+#       the_exact_search_sweep_reports_tails_against_the_budget
+#
+# Everything from `schema` down is that run's output verbatim. The
+# provenance keys in this header block were entered by hand when the run
+# was recorded, as in `runtime-timing-2026-11-28.toml`.
+#
+# WHAT THIS SHOWS
+#   Query latency of `ExactIndex::nearest_into` — the only query path
+#   `tiers::Router` calls, and the R2-tier form that allocates nothing —
+#   over a grid of bank sizes (16 to 65536 descriptors) and embedding
+#   widths (16, 64, 256 f64), with k = 8 candidates requested per query.
+#   Each cell carries min, p50, p99, p99.9 and max, the query count beside
+#   them, the index build cost and the resident embedding bytes. Appendix
+#   B.2.5 asks for "search recall, filtering, index build/update cost,
+#   resident memory, serialization and worst observed timing"; build cost,
+#   resident memory, worst observed timing and recall are here, and the
+#   three it does not cover are named below.
+#
+#   Before this run there was no exact-search measurement at all, so
+#   Appendix B.2.5's precondition for considering `instant-distance` or any
+#   approximate index was unmet and the linear scan was a default nobody
+#   had measured.
+#
+#   The crossover question, answered as far as this host answers it.
+#   Against Section 5's 8 ms whole-tick p99.9 objective — the only numeric
+#   latency budget the specification fixes — the p99 of a single lookup
+#   first exceeds the budget at 65536 descriptors of width 256
+#   (p50 9579 us, p99 10401 us). It is not reached anywhere in the swept
+#   range at width 16 (65536 descriptors: p50 375 us, p99 532 us) or at
+#   width 64 (65536: p50 2007 us, p99 2157 us). Against the illustrative
+#   10% share of that budget (800 us, see below), the crossing is at 32768
+#   descriptors at width 64 and at 16384 at width 256. In the regime
+#   Section 10.1 actually describes — "small libraries", read here as a
+#   hand-authored repertoire of tens to a few thousand skills — exact
+#   search costs single-digit to low-hundreds of microseconds per query
+#   (256 descriptors of width 64: p50 6.5 us, p99 7.8 us), which is three
+#   to four orders of magnitude under the tick budget.
+#
+# WHAT THIS DOES NOT SHOW
+#   1. Not the designated benchmark host. Open question C-08 ("benchmark
+#      machine, control period and the first acceptance profile") is
+#      undecided and `docs/acceptance/` is empty. This is a developer
+#      laptop on battery-class silicon with eleven other threads idle and
+#      nothing pinned. A crossover located here is a fact about this host,
+#      and Section 10.6 item 4 is explicit that a latency figure from
+#      another machine "licenses nothing here" — which cuts both ways, so
+#      this file licenses nothing on the designated host either. It does
+#      not settle the adoption decision Appendix B.2.5 gates.
+#   2. Not a skill corpus. No skill library exists in this repository, so
+#      the bank is Gaussian noise from `robot_types::rng` under the seed
+#      recorded below. A full scan's cost is data-independent, which is why
+#      a synthetic bank is admissible for *exact* search; the recall of any
+#      approximate index is not, so this file cannot be half of an
+#      exact-versus-approximate comparison. Nothing here measures
+#      `instant-distance` or any other candidate, and no recall loss is
+#      reported for one because none was run.
+#   3. The budget compared against is not R2's budget. Section 10.6 item 2
+#      requires R2 cost to be reported inside the policy-path compute
+#      duration, so the lookup owns a share of the tick and not the tick.
+#      No share is allocated anywhere: C-08 has not fixed the control
+#      period and C-22 has not fixed the per-tier budgets. The 800 us
+#      figure is a reporting aid labelled as one, not a budget this crate
+#      may claim to meet, and `within_illustrative_r2_share` must not be
+#      read as a verdict.
+#   4. The tails are thin and unstable. Only the 2000-query cells resolve
+#      p99.9 at all (`p999_resolved` says which); elsewhere the p99.9 and
+#      max columns are the same sample. Three consecutive sweeps agreed on
+#      the 8 ms crossing at 65536x256 but disagreed about the 800 us
+#      crossing at width 256, placing it at 16384, 16384 and 4096 — the
+#      4096 run from one spike in 200 queries. An earlier 100-query
+#      configuration recorded a p99 of 11694 us at 32768x256 whose p50 was
+#      4759 us, i.e. a 2.5x tail from scheduling, not from arithmetic. The
+#      tail here belongs to the measurement conditions, as it does in
+#      `runtime-timing-2026-11-28.toml`.
+#   5. Release profile only. The gate runs the dev profile, where the same
+#      scan is roughly 8x slower; the in-suite dev run therefore sweeps to
+#      4096 descriptors and the recorded sweep is the `--release` one named
+#      above. A dev-profile number is not a deployment number and neither
+#      is used as the other.
+#   6. Three of Appendix B.2.5's requested quantities are absent.
+#      Serialization is not measured (no on-disk index format exists; a
+#      skill library is serialized as the `skill-manifest/1` TOML, which is
+#      a different artifact). Incremental index update is not measured
+#      because `ExactIndex` has no update path — R1 rebuilds and publishes
+#      a generation-tagged handle, and `build_us` is that whole rebuild.
+#      Filtering is not measured: the feasibility filter is
+#      `selection.rs`'s `GuardTable` running after the lookup, and Appendix
+#      B.2.5's warning that "a fast neighbor lookup that returns infeasible
+#      skills does not satisfy the routing contract" is about that path,
+#      not this one.
+#   7. Scalar only. Appendix B.2.5 asks for a "scalar/SIMD
+#      implementation" benchmark; only the scalar scan exists, so only the
+#      scalar scan was measured. No SIMD variant was written for this run.
+
+host = "no0"
+cpu = "13th Gen Intel(R) Core(TM) i5-1334U, 12 threads"
+kernel = "6.18.56"
+toolchain = "cargo 1.99.1 (5f94df478 2026-08-27), release profile"
+date = "2026-11-29"
+designated_benchmark_host = false
+open_question = "C-08"
+schema = "exact-search-latency/1"
+seed = 269794839
+metric = "squared_euclidean"
+implementation = "scalar"
+recall = 1.0
+tick_budget_us = 8000.0
+illustrative_r2_share_us = 800.0
+
+[crossover]
+
+[crossover.d16]
+tick_budget_entries = "not reached in swept range"
+illustrative_share_entries = "not reached in swept range"
+
+[crossover.d64]
+tick_budget_entries = "not reached in swept range"
+illustrative_share_entries = 32768
+
+[crossover.d256]
+tick_budget_entries = 65536
+illustrative_share_entries = 16384
+
+[cell]
+
+[cell.n16_d16]
+entries = 16
+dimension = 16
+queries = 2000
+k = 8
+build_us = 1.255
+resident_bytes = 2112
+min_us = 0.456
+p50_us = 0.694
+p99_us = 0.94
+p999_us = 2.738
+max_us = 6.997
+p999_resolved = true
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n64_d16]
+entries = 64
+dimension = 16
+queries = 2000
+k = 8
+build_us = 1.712
+resident_bytes = 8448
+min_us = 0.983
+p50_us = 1.571
+p99_us = 2.734
+p999_us = 4.007
+max_us = 6.815
+p999_resolved = true
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n256_d16]
+entries = 256
+dimension = 16
+queries = 2000
+k = 8
+build_us = 2.271
+resident_bytes = 33792
+min_us = 1.72
+p50_us = 2.243
+p99_us = 3.74
+p999_us = 4.297
+max_us = 5.038
+p999_resolved = true
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n1024_d16]
+entries = 1024
+dimension = 16
+queries = 976
+k = 8
+build_us = 10.193
+resident_bytes = 135168
+min_us = 5.862
+p50_us = 7.255
+p99_us = 8.268
+p999_us = 8.989
+max_us = 9.075
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n4096_d16]
+entries = 4096
+dimension = 16
+queries = 244
+k = 8
+build_us = 55.328
+resident_bytes = 540672
+min_us = 20.076
+p50_us = 20.753
+p99_us = 27.506
+p999_us = 27.602
+max_us = 27.602
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n16384_d16]
+entries = 16384
+dimension = 16
+queries = 200
+k = 8
+build_us = 252.156
+resident_bytes = 2162688
+min_us = 76.902
+p50_us = 77.76
+p99_us = 99.825
+p999_us = 123.695
+max_us = 123.695
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n32768_d16]
+entries = 32768
+dimension = 16
+queries = 200
+k = 8
+build_us = 431.071
+resident_bytes = 4325376
+min_us = 153.784
+p50_us = 156.106
+p99_us = 185.759
+p999_us = 262.164
+max_us = 262.164
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n65536_d16]
+entries = 65536
+dimension = 16
+queries = 200
+k = 8
+build_us = 953.923
+resident_bytes = 8650752
+min_us = 346.815
+p50_us = 375.328
+p99_us = 532.202
+p999_us = 599.73
+max_us = 599.73
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n16_d64]
+entries = 16
+dimension = 64
+queries = 2000
+k = 8
+build_us = 0.367
+resident_bytes = 8256
+min_us = 0.513
+p50_us = 0.611
+p99_us = 0.874
+p999_us = 1.768
+max_us = 5.319
+p999_resolved = true
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n64_d64]
+entries = 64
+dimension = 64
+queries = 2000
+k = 8
+build_us = 0.772
+resident_bytes = 33024
+min_us = 1.731
+p50_us = 2.106
+p99_us = 2.823
+p999_us = 4.156
+max_us = 6.528
+p999_resolved = true
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n256_d64]
+entries = 256
+dimension = 64
+queries = 976
+k = 8
+build_us = 1.636
+resident_bytes = 132096
+min_us = 6.006
+p50_us = 6.527
+p99_us = 7.798
+p999_us = 8.866
+max_us = 9.1
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n1024_d64]
+entries = 1024
+dimension = 64
+queries = 244
+k = 8
+build_us = 5.978
+resident_bytes = 528384
+min_us = 21.904
+p50_us = 22.602
+p99_us = 29.447
+p999_us = 29.778
+max_us = 29.778
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n4096_d64]
+entries = 4096
+dimension = 64
+queries = 200
+k = 8
+build_us = 24.961
+resident_bytes = 2113536
+min_us = 85.532
+p50_us = 86.324
+p99_us = 90.598
+p999_us = 138.045
+max_us = 138.045
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n16384_d64]
+entries = 16384
+dimension = 64
+queries = 200
+k = 8
+build_us = 110.037
+resident_bytes = 8454144
+min_us = 360.948
+p50_us = 376.794
+p99_us = 454.257
+p999_us = 565.404
+max_us = 565.404
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n32768_d64]
+entries = 32768
+dimension = 64
+queries = 200
+k = 8
+build_us = 436.815
+resident_bytes = 16908288
+min_us = 918.558
+p50_us = 963.508
+p99_us = 1404.049
+p999_us = 1825.798
+max_us = 1825.798
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = false
+
+[cell.n65536_d64]
+entries = 65536
+dimension = 64
+queries = 200
+k = 8
+build_us = 858.924
+resident_bytes = 33816576
+min_us = 1963.038
+p50_us = 2006.528
+p99_us = 2157.383
+p999_us = 2215.575
+max_us = 2215.575
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = false
+
+[cell.n16_d256]
+entries = 16
+dimension = 256
+queries = 2000
+k = 8
+build_us = 0.616
+resident_bytes = 32832
+min_us = 1.995
+p50_us = 2.174
+p99_us = 2.453
+p999_us = 4.998
+max_us = 6.148
+p999_resolved = true
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n64_d256]
+entries = 64
+dimension = 256
+queries = 976
+k = 8
+build_us = 0.784
+resident_bytes = 131328
+min_us = 7.686
+p50_us = 8.339
+p99_us = 10.664
+p999_us = 12.21
+max_us = 14.572
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n256_d256]
+entries = 256
+dimension = 256
+queries = 244
+k = 8
+build_us = 1.873
+resident_bytes = 525312
+min_us = 29.514
+p50_us = 30.047
+p99_us = 33.251
+p999_us = 34.828
+max_us = 34.828
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n1024_d256]
+entries = 1024
+dimension = 256
+queries = 200
+k = 8
+build_us = 6.933
+resident_bytes = 2101248
+min_us = 114.621
+p50_us = 116.724
+p99_us = 142.453
+p999_us = 163.819
+max_us = 163.819
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n4096_d256]
+entries = 4096
+dimension = 256
+queries = 200
+k = 8
+build_us = 26.276
+resident_bytes = 8404992
+min_us = 473.088
+p50_us = 494.151
+p99_us = 572.039
+p999_us = 635.864
+max_us = 635.864
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = true
+
+[cell.n16384_d256]
+entries = 16384
+dimension = 256
+queries = 200
+k = 8
+build_us = 214.22
+resident_bytes = 33619968
+min_us = 2284.213
+p50_us = 2352.501
+p99_us = 2863.266
+p999_us = 3038.237
+max_us = 3038.237
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = false
+
+[cell.n32768_d256]
+entries = 32768
+dimension = 256
+queries = 200
+k = 8
+build_us = 437.698
+resident_bytes = 67239936
+min_us = 4696.815
+p50_us = 4781.944
+p99_us = 5542.104
+p999_us = 5671.484
+max_us = 5671.484
+p999_resolved = false
+within_tick_budget = true
+within_illustrative_r2_share = false
+
+[cell.n65536_d256]
+entries = 65536
+dimension = 256
+queries = 200
+k = 8
+build_us = 1076.579
+resident_bytes = 134479872
+min_us = 9421.232
+p50_us = 9578.933
+p99_us = 10401.125
+p999_us = 11022.507
+max_us = 11022.507
+p999_resolved = false
+within_tick_budget = false
+within_illustrative_r2_share = false

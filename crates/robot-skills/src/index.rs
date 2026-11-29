@@ -96,8 +96,17 @@ impl ExactIndex {
     ///
     /// Allocates nothing: this is the R2-tier form. A linear scan over a
     /// resident array is exactly what "small libraries" (Section 10.1)
-    /// calls for; the crossover to an approximate index is a measurement
-    /// this module does not yet have evidence to make (Section 10.6 item 4).
+    /// calls for, and that is now measured rather than assumed:
+    /// `docs/benchmarks/exact-search-2026-11-29.toml`, produced by
+    /// `tests/exact_search_benchmark.rs`, puts a 256-descriptor bank of
+    /// width 64 at a p50 of 6.5 us and a p99 of 7.8 us per query, three to
+    /// four orders of magnitude under Section 5's 8 ms tick budget, and
+    /// finds the first p99 over that budget only at 65536 descriptors of
+    /// width 256. The crossover to an approximate index is still not a
+    /// decision this module can make: the run is on a developer host, not
+    /// the designated benchmark host of open question C-08, and over
+    /// synthetic embeddings rather than a skill corpus (Section 10.6
+    /// item 4).
     pub fn nearest_into(
         &self,
         query: &[f64],
