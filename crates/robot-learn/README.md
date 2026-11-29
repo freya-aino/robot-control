@@ -18,6 +18,8 @@ dev-dependency, for the test suite only).
 | `replay` | `TransitionStore`, the read interface every store offers, `CapacityAccounting`, what a store's bound cost it, and `ReplayRing`: the preallocated fixed-capacity ring with explicit overwrite and generation IDs of §7.6 item 1 |
 | `sampler` | `Sampler` over any store, `SumTree`, `UniformSampler` and `PrioritizedSampler` (proportional variant), with probabilities, importance weights and source generations on every batch — §7.6 item 2 |
 | `ppo` | `PpoAgent`: ties everything above into one trainable agent against any `robot_sim::env::Environment`, plus `RolloutReport`/`RolloutStop`, which say why a collection stopped |
+| `batch_rollout` | Collection from a CPU batch (`robot_sim::batch::BatchEnv`, SPECS.md §9.1's first deliverable): `PpoAgent::collect_batched_rollout`, one task closure and one policy RNG per instance, independent resets, and `BatchRolloutReport`/`BatchRolloutStop`/`BatchRolloutError` |
+| `throughput` | Measured environment steps per second and the §9.1 training-duration estimate derived from it: `measure_batch_stepping` (physics alone), `measure_batched_collection` (a whole PPO phase) and `ThroughputRun`, which renders a `docs/benchmarks/` record through `robot-artifacts` |
 
 ## Storage and sampling are separate, and PPO still does not sample
 
@@ -178,6 +180,82 @@ version yet (item 3's second sentence). Neither store declares an
 layout (item 1's "or an equivalently measured layout"): both hold
 `Vec<Transition>`.
 
+## Collecting from a CPU batch of environments
+
+SPECS.md §9.1: "Start with CPU vectorized environments." The batch itself
+is `robot_sim::batch::BatchEnv`; `batch_rollout` is this crate's half.
+`PpoAgent::collect_batched_rollout` drives `steps_per_instance` timesteps
+across every instance and writes `instances x steps_per_instance`
+transitions into the same bounded `RolloutBuffer`, with the same three stop
+reasons as the single-instance collector plus the instance that produced
+them.
+
+Three things had to differ from `collect_rollout`, and each is a decision
+rather than an accident:
+
+1. **One policy RNG per instance**, from `policy_seed.for_env(i)`. Drawing
+   every action from one caller-supplied `Rng` would order the draws by
+   batch shape, so instance `i`'s actions would change when the batch size
+   changed — exactly the dependence a vectorized runner must not have.
+2. **The normalizer's statistics are frozen for the duration of one
+   collection phase**, and the phase's observations are folded into the
+   live normalizer as they arrive for the *next* phase to use. Normalizing
+   with moving statistics would make instance `i`'s input a function of
+   what the other instances had already contributed.
+   `collect_rollout` keeps its original online behaviour, so no existing
+   result moved.
+3. **One task closure per instance.** `robot_tasks::env::outcome_task_fn`
+   reads a per-environment cell, so one shared closure over a batch would
+   read whichever instance wrote last. A count mismatch is
+   `BatchRolloutError::TaskCountMismatch`, not a silently reused closure.
+   `batch_rollout::shared_tasks` exists for the stateless case and says in
+   its own documentation that it is not a way around the rule.
+
+Together those give the property
+`a_batched_rollout_is_bit_identical_to_single_instance_rollouts` asserts:
+within one phase, every value in every record of instance `i` —
+observation, action, log-probability, reward, termination, seeds — is bit
+for bit what a batch of one built from `base_seed.for_env(i)` produces.
+What is *not* claimed: across phases, a batch of eight has fed the
+normalizer eight times as many observations as a batch of one, so the two
+runs' later phases differ. That is a property of how much data was
+collected and is stated rather than papered over.
+
+### The batch forced a GAE fix
+
+A batched buffer is timestep-major: index `t + 1` is a *different*
+environment's step. `compute_gae`'s recursion carries `running` from `t + 1`
+to `t`, so feeding it such a buffer directly would carry one instance's
+advantage chain into another's — the same class of mistake as the
+cross-episode bootstrap described below, across environments instead of
+across episodes. `gae::compute_gae_by_env` groups indices by `env_id` in
+first-appearance order, runs the recursion once per environment and
+scatters the results back, and `PpoAgent::update` now uses it. For a buffer
+with one `env_id` — every single-instance rollout this crate has ever
+collected — the gather is the identity and the results are bit-identical,
+which `one_environment_grouped_is_bit_identical_to_the_ungrouped_recursion`
+asserts with `to_bits()` rather than a tolerance.
+
+## Environment steps per second, and what it does not license
+
+`throughput` measures; it does not budget. The first recorded run is
+`docs/benchmarks/batch-throughput-2026-11-29.toml`: on an undesignated
+development host, release profile, the vendored G1 standing through a PPO
+collection phase runs at **75.9 environment steps per second** for a batch
+of four (13,176 us per environment step, five 1 ms solver steps each), and
+the pendulum at 791,354. The §9.1 estimate follows by division: 1e8
+environment steps is about 366 hours on one core.
+
+SPECS.md §9.1 says performance "is not budgeted on the current development
+machine" and that "no run on the current machine may be reported as meeting
+a runtime target", and open question C-08 has not named a benchmark host.
+So nothing in `throughput` compares a rate to a target: `ThroughputRun`
+carries a duration and an `estimate`, and the record states a verdict
+nowhere. Two refusals keep it honest — a zero-timestep run is
+`ThroughputError::ZeroTimesteps` rather than an infinite rate, and a run
+that finishes inside the clock's resolution is `ElapsedTooShort` rather
+than a division by zero.
+
 ## A real bug `gae.rs`'s signature now prevents
 
 The first version of `compute_gae` took one scalar `bootstrap_value` for the
@@ -331,8 +409,9 @@ checked again on save, and re-validated on load.
 
 ## Testing
 
-`cargo test -p robot-learn`: 94 library tests plus the two
-`humanoid_training_path` integration tests — the smoke-scale PPO path and
+`cargo test -p robot-learn`: 112 library tests plus the two
+`humanoid_training_path` integration tests and the three
+`batch_throughput_run` ones — the smoke-scale PPO path and
 the §9.2 privileged-input audit over the actor it builds (one of the 94, `child_process_reads_checkpoint`, is a helper that only does work when spawned by `checkpoint_is_loaded_by_a_separate_process`). They cover: every gradient (backprop through `Mlp`, the Gaussian policy's log-probability with respect to both mean and log-std) checked against central finite differences; Adam checked against a convex quadratic; GAE checked against a hand-computed trajectory, the truncation/termination distinction, and the cross-episode bootstrap case above; the rollout buffer's capacity-exhaustion and schema-rejection paths; the
 capacity accounting above (`every_refused_push_is_counted_so_a_truncated_rollout_is_visible`,
 `capacity_counters_survive_a_clear_and_exclude_schema_rejections`,
@@ -348,4 +427,17 @@ that something went wrong, `a_rollout_that_fits_its_buffer_reports_every_request
 and `collect_rollout_stops_cleanly_at_buffer_capacity`, which now also
 asserts `RolloutStop::CapacityExhausted { capacity: 10 }` and the one
 counted refusal); the ring, sampler and
-sum-tree tests described above; the checkpoint round trip, the resumed-training bit-equivalence test, the separate-process load, and the rejection tests for schema version, missing chunk, swapped digest, corrupt chunk, truncated manifest and topology mismatch; the three revision states — that `save` writes its stated reason and no `source_revision` key, that a manifest naming neither key loads as `Absent` rather than as `"unknown"`, and that the `"unknown"` placeholder and both keys at once are each refused by name (`a_manifest_naming_no_revision_key_loads_as_absent_rather_than_unknown`, `a_manifest_carrying_the_unknown_placeholder_is_refused_by_name`, `a_manifest_naming_both_revision_keys_is_refused_as_a_contradiction`); parameter-group round trip and out-of-bounds rejection on load; a PPO update in which a frozen policy group stays bit-identical while unfrozen parameters change; invalid group tables leaving the agent unchanged; and the two PPO-level tests described above. `GaussianPolicy`'s deterministic trait action and allocation-free sampled action are checked against their existing reference paths. `robot-nn` adds mask tests for `Mlp::frozen_mask`.
+sum-tree tests described above; the checkpoint round trip, the resumed-training bit-equivalence test, the separate-process load, and the rejection tests for schema version, missing chunk, swapped digest, corrupt chunk, truncated manifest and topology mismatch; the three revision states — that `save` writes its stated reason and no `source_revision` key, that a manifest naming neither key loads as `Absent` rather than as `"unknown"`, and that the `"unknown"` placeholder and both keys at once are each refused by name (`a_manifest_naming_no_revision_key_loads_as_absent_rather_than_unknown`, `a_manifest_carrying_the_unknown_placeholder_is_refused_by_name`, `a_manifest_naming_both_revision_keys_is_refused_as_a_contradiction`); parameter-group round trip and out-of-bounds rejection on load; a PPO update in which a frozen policy group stays bit-identical while unfrozen parameters change; invalid group tables leaving the agent unchanged; and the two PPO-level tests described above. The batched collector adds ten of the library tests: batch-size
+bit-identity, per-instance resets with diverging episode seeds, the
+timestep-major `env_id` layout, the task-count, observation-width and
+`EnvId`-overflow refusals, capacity exhaustion and a named per-instance
+schema rejection, the frozen-statistics rule in both directions, and a
+three-round collect-and-update loop; `gae` adds the two grouping tests
+above and `throughput` six, four of them analytic (the rate and the
+duration estimate as exact arithmetic, the substep count, and the two
+refusals) plus a TOML round trip. The measurement runs themselves are
+`crates/robot-learn/tests/batch_throughput_run.rs` (two measurement tests,
+one record check), which also reads the
+committed `docs/benchmarks/` record back and recomputes every rate in it
+from the step count and elapsed time beside it — so a hand-edited figure
+fails the gate. `GaussianPolicy`'s deterministic trait action and allocation-free sampled action are checked against their existing reference paths. `robot-nn` adds mask tests for `Mlp::frozen_mask`.

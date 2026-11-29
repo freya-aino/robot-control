@@ -12,13 +12,19 @@
 //! are Section 7.6 item 2's separated interfaces: a store offers
 //! generation-checked references, a sampler draws from any store uniformly or
 //! by priority through a sum-tree, and a stale reference is refused rather
-//! than read.
+//! than read. [`batch_rollout`] collects from the CPU vectorized
+//! environments of Section 9.1 (`robot_sim::batch::BatchEnv`) with one task
+//! closure and one policy stream per instance, and [`throughput`] measures
+//! the environment steps per second that section's training-duration
+//! estimate is derived from — a measurement, never a verdict, because the
+//! benchmark host of open question C-08 does not exist yet.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
 pub mod backprop;
+pub mod batch_rollout;
 pub mod checkpoint;
 pub mod gae;
 pub mod gaussian_policy;
@@ -27,6 +33,7 @@ pub mod ppo;
 pub mod replay;
 pub mod rollout;
 pub mod sampler;
+pub mod throughput;
 
 #[cfg(test)]
 mod test_support;

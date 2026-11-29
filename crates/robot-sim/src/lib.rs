@@ -1,8 +1,11 @@
 //! Simulation interface and authored articulated physics, per SPECS.md
 //! Section 9.1. Seeded randomization is the [`env::Environment`]
-//! contract; batched (vectorized) environments are not implemented in
-//! this crate — the GPU-batched path is the separate, feature-gated
-//! `robot-sim-gpu` crate (ADR 0012), and no CPU batch runner exists.
+//! contract; CPU vectorized (batched) environments — the first deliverable
+//! that section names — are [`batch::BatchEnv`], a batch of independent
+//! [`env::Environment`] instances stepped together on one thread with
+//! per-instance seeds and independent resets. The GPU-batched path is the
+//! separate, feature-gated `robot-sim-gpu` crate (ADR 0012); no CPU
+//! thread or SIMD parallelism exists, and [`batch`] says so itself.
 //!
 //! **See `SIMULATION_SPECS.md` at the root of this crate for the current
 //! target**: GPU-bound, batched execution across thousands of
@@ -62,6 +65,7 @@
 
 pub mod articulated;
 pub mod backend;
+pub mod batch;
 pub mod collision;
 pub mod composite;
 pub mod constraint;
