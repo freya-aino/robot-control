@@ -22,35 +22,51 @@
 //! position, reporting [`wire::FLAG_WATCHDOG`] until a valid command
 //! arrives. It drives a first-order position follower so tests can close
 //! the loop; a real bridge replaces the follower with the vendor's servo.
+//!
+//! Every adapter is built under a [`LinkAccess`] decision, because this
+//! link carries commands and SPECS.md Section 13 requires command-network
+//! access to be restricted. [`crate::access`] holds that machinery, and
+//! says plainly which half of the clause is met: the restriction is, the
+//! authentication is not and is refused by name rather than approximated.
 
 use std::io;
-use std::net::UdpSocket;
+use std::net::SocketAddr;
 
 use robot_types::time::{ClockId, Duration, MonotonicClock, Timestamp};
 
+use crate::access::{AccessError, LinkAccess};
 use crate::device::{AdapterError, FeedbackHeader, HardwareAdapter};
 use crate::wire::{self, Header, Kind};
 
 /// A datagram transport.
+///
+/// There is deliberately no implementation for a bare
+/// [`std::net::UdpSocket`]: an unrestricted socket admits datagrams from
+/// anything that can reach the host, and on this link a datagram is a motor
+/// command. [`crate::access::RestrictedUdp`] is the UDP transport, and it
+/// admits one named peer.
 pub trait Transport {
     /// Sends one datagram.
     fn send(&mut self, bytes: &[u8]) -> io::Result<()>;
     /// Receives one datagram into `buf` without blocking; `Ok(None)` when
     /// nothing is waiting.
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>>;
-}
 
-impl Transport for UdpSocket {
-    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        UdpSocket::send(self, bytes).map(|_| ())
+    /// The one network peer this transport is restricted to, or `None` when
+    /// it speaks to no network at all (an in-process pair).
+    ///
+    /// The default is `None`, which an access policy admitting a datagram
+    /// peer refuses: a transport that cannot name its peer cannot be shown
+    /// to be restricted to one.
+    fn peer(&self) -> Option<SocketAddr> {
+        None
     }
 
-    fn recv(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        match UdpSocket::recv(self, buf) {
-            Ok(n) => Ok(Some(n)),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            Err(e) => Err(e),
-        }
+    /// Datagrams dropped because they came from a source the transport does
+    /// not admit. Zero by default, which is the truth for a transport with
+    /// one peer by construction.
+    fn refused_peers(&self) -> u64 {
+        0
     }
 }
 
@@ -114,12 +130,18 @@ pub struct LinkStats {
     pub lost: u64,
     /// Feedback frames accepted.
     pub accepted: u64,
+    /// Datagrams the transport dropped because their source is not the peer
+    /// the access policy admits (SPECS.md Section 13's restricted
+    /// command-network access, counted so that a refusal is visible to the
+    /// supervisor's communications-health check rather than silent).
+    pub unauthorized: u64,
 }
 
 /// The host side of `robot-wire/1`.
 pub struct WireAdapter<T: Transport, C: MonotonicClock> {
     transport: T,
     clock: C,
+    access: LinkAccess,
     width: usize,
     tx: Vec<u8>,
     rx: Vec<u8>,
@@ -139,17 +161,31 @@ pub struct WireAdapter<T: Transport, C: MonotonicClock> {
 impl<T: Transport, C: MonotonicClock> WireAdapter<T, C> {
     /// An adapter of `width` values whose commands stay valid for
     /// `command_validity`, with `delay_bound` the transport's worst-case
-    /// one-way delay. Transmit starts disabled.
+    /// one-way delay, built under the access decision `access`. Transmit
+    /// starts disabled.
+    ///
+    /// The access decision is checked against the transport before the
+    /// adapter exists, so there is no window in which a command link is
+    /// assembled over a peer its policy does not admit.
+    ///
+    /// # Errors
+    ///
+    /// [`AccessError`] when the transport's peer is not the one `access`
+    /// admits — a different address, no address under a datagram policy, or
+    /// a network address under an in-process policy.
     pub fn new(
         transport: T,
         clock: C,
         width: usize,
         command_validity: Duration,
         delay_bound: Duration,
-    ) -> Self {
-        Self {
+        access: LinkAccess,
+    ) -> Result<Self, AccessError> {
+        access.admits(transport.peer())?;
+        Ok(Self {
             transport,
             clock,
+            access,
             width,
             tx: vec![0; wire::frame_len(width)],
             rx: vec![0; wire::frame_len(width) + 64],
@@ -163,13 +199,20 @@ impl<T: Transport, C: MonotonicClock> WireAdapter<T, C> {
             offset_ns: None,
             device_flags: 0,
             stats: LinkStats::default(),
-        }
+        })
     }
 
     /// The device's flags from the newest accepted feedback.
     #[must_use]
     pub const fn device_flags(&self) -> u16 {
         self.device_flags
+    }
+
+    /// The access decision this link was built under, for the run record:
+    /// which peer it admits, in which mode, and on whose attestation.
+    #[must_use]
+    pub const fn access(&self) -> &LinkAccess {
+        &self.access
     }
 }
 
@@ -248,6 +291,11 @@ impl<T: Transport, C: MonotonicClock> HardwareAdapter for WireAdapter<T, C> {
             positions.copy_from_slice(&self.scratch);
             newest = Some((h.time_ns, h.flags, arrival));
         }
+        // Read after the drain, and on every poll rather than only when a
+        // frame arrived: a burst from an unadmitted sender yields no
+        // feedback at all, and that is precisely the case this counter has
+        // to report.
+        self.stats.unauthorized = self.transport.refused_peers();
         let Some((device_ns, flags, arrival)) = newest else {
             return Ok(None);
         };
@@ -287,6 +335,13 @@ impl<T: Transport, C: MonotonicClock> HardwareAdapter for WireAdapter<T, C> {
 
 /// The reference device side: commands with validity, a watchdog, and a
 /// first-order position follower.
+///
+/// The access restriction is the transport's, not this type's: run it over
+/// [`crate::access::RestrictedUdp`] and the device admits datagrams from
+/// the one host address it was given, counting the rest
+/// ([`FirmwarePeer::refused_peers`]). A real firmware shim enforces the
+/// same restriction on its own side of the wire, where the host cannot
+/// reach it.
 pub struct FirmwarePeer<T: Transport> {
     transport: T,
     /// Current positions.
@@ -317,6 +372,13 @@ impl<T: Transport> FirmwarePeer<T> {
             buf: vec![0; wire::frame_len(n) + 64],
             watchdog_tripped: true,
         }
+    }
+
+    /// Command datagrams the transport dropped as coming from a host it
+    /// does not admit.
+    #[must_use]
+    pub fn refused_peers(&self) -> u64 {
+        self.transport.refused_peers()
     }
 
     /// Advances the device to `now_ns` on its own clock by `dt` seconds:
@@ -369,7 +431,10 @@ impl<T: Transport> FirmwarePeer<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::{CommandAuthentication, ContainmentAttestation, RestrictedUdp};
+    use robot_types::mode::OperatingMode;
     use robot_types::time::SteppedClock;
+    use std::net::UdpSocket;
 
     fn setup() -> (
         WireAdapter<MemoryLink, SteppedClock>,
@@ -382,7 +447,9 @@ mod tests {
             2,
             Duration::from_millis(30),
             Duration::from_millis(2),
-        );
+            LinkAccess::in_process(OperatingMode::SimTrain),
+        )
+        .unwrap();
         a.set_transmit_enabled(true);
         (a, FirmwarePeer::new(dev, vec![0.0, 0.0], 0.05))
     }
@@ -444,7 +511,9 @@ mod tests {
             2,
             Duration::from_millis(30),
             Duration::ZERO,
-        );
+            LinkAccess::in_process(OperatingMode::SimTrain),
+        )
+        .unwrap();
         assert_eq!(
             a.send_command(&[0.0, 0.0], a.clock.now()),
             Err(AdapterError::TransmitDisabled)
@@ -456,23 +525,53 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn the_protocol_runs_over_udp() {
-        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let dev = UdpSocket::bind("127.0.0.1:0").unwrap();
-        host.connect(dev.local_addr().unwrap()).unwrap();
-        dev.connect(host.local_addr().unwrap()).unwrap();
-        host.set_nonblocking(true).unwrap();
-        dev.set_nonblocking(true).unwrap();
+    fn attestation() -> ContainmentAttestation {
+        ContainmentAttestation::new(
+            "test operator",
+            "2026-11-29",
+            vec![OperatingMode::HwShadow, OperatingMode::HwSupported],
+        )
+        .unwrap()
+    }
+
+    /// A restricted host/device pair on loopback ephemeral ports, with the
+    /// host's access decision built for `mode`.
+    fn udp_pair(
+        mode: OperatingMode,
+        width: usize,
+    ) -> (
+        WireAdapter<RestrictedUdp, SteppedClock>,
+        FirmwarePeer<RestrictedUdp>,
+        SocketAddr,
+    ) {
+        let host = RestrictedUdp::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dev = RestrictedUdp::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let dev_addr = dev.local_addr().unwrap();
+        let access = LinkAccess::datagram(
+            mode,
+            host_addr,
+            dev_addr,
+            CommandAuthentication::TransportRestriction(attestation()),
+        )
+        .unwrap();
         let mut a = WireAdapter::new(
-            host,
+            host.admit(dev_addr).unwrap(),
             SteppedClock::new(0, ClockId::HostMonotonic),
-            1,
+            width,
             Duration::from_millis(30),
             Duration::from_millis(1),
-        );
+            access,
+        )
+        .unwrap();
         a.set_transmit_enabled(true);
-        let mut d = FirmwarePeer::new(dev, vec![0.0], 0.01);
+        let d = FirmwarePeer::new(dev.admit(host_addr).unwrap(), vec![0.0; width], 0.01);
+        (a, d, dev_addr)
+    }
+
+    #[test]
+    fn the_protocol_runs_over_udp() {
+        let (mut a, mut d, _) = udp_pair(OperatingMode::HwSupported, 1);
         a.send_command(&[0.5], a.clock.now()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut pos = [0.0];
@@ -487,5 +586,93 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(pos[0] > 0.0);
+        assert_eq!(a.stats.unauthorized, 0);
+        assert_eq!(d.refused_peers(), 0);
+        assert_eq!(a.access().mode(), OperatingMode::HwSupported);
+        // The link is restricted, and says so rather than claiming more:
+        // SPECS.md Section 13's authentication half is unmet (ADR 0037).
+        assert!(!a.access().is_message_authenticated());
+    }
+
+    #[test]
+    fn a_command_from_an_unadmitted_host_never_reaches_the_firmware_and_is_counted() {
+        // The hazard is SPECS.md Section 12.2's "Uncommanded motion" with a
+        // network cause: a well-formed `robot-wire/1` command frame, correct
+        // CRC and all, from something that is not the host this device
+        // admits. It must move nothing.
+        let (_a, mut d, dev_addr) = udp_pair(OperatingMode::HwSupported, 1);
+        let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut frame = vec![0_u8; wire::frame_len(1)];
+        let header = Header {
+            kind: Kind::Command,
+            seq: 1,
+            time_ns: 0,
+            valid_us: 30_000,
+            flags: 0,
+            width: 1,
+        };
+        let n = wire::encode(&header, &[1.0], &mut frame).unwrap();
+        stranger.send_to(&frame[..n], dev_addr).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut k = 0;
+        while d.refused_peers() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the spoofed datagram never arrived, so nothing was tested"
+            );
+            d.step(k * 10_000_000, 0.01).unwrap();
+            k += 1;
+            std::thread::yield_now();
+        }
+        assert_eq!(d.refused_peers(), 1);
+        assert_eq!(d.position, vec![0.0]);
+        assert!(d.watchdog_tripped);
+    }
+
+    #[test]
+    fn an_adapter_refuses_a_transport_its_access_policy_does_not_admit() {
+        // An in-process policy over a network transport, and a datagram
+        // policy over a transport that names no peer: both are refused
+        // before the adapter exists.
+        let socket = RestrictedUdp::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = RestrictedUdp::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let restricted = socket.admit(peer_addr).unwrap();
+        let err = WireAdapter::new(
+            restricted,
+            SteppedClock::new(0, ClockId::HostMonotonic),
+            1,
+            Duration::from_millis(30),
+            Duration::ZERO,
+            LinkAccess::in_process(OperatingMode::SimTrain),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            err,
+            AccessError::NetworkPeerUnderInProcessPolicy { found: peer_addr }
+        );
+
+        let (memory, _other) = MemoryLink::pair();
+        let access = LinkAccess::datagram(
+            OperatingMode::HwShadow,
+            "192.168.1.2:9000".parse().unwrap(),
+            "192.168.1.3:9000".parse().unwrap(),
+            CommandAuthentication::TransportRestriction(attestation()),
+        )
+        .unwrap();
+        assert_eq!(
+            WireAdapter::new(
+                memory,
+                SteppedClock::new(0, ClockId::HostMonotonic),
+                1,
+                Duration::from_millis(30),
+                Duration::ZERO,
+                access,
+            )
+            .err(),
+            Some(AccessError::TransportNotRestricted)
+        );
     }
 }

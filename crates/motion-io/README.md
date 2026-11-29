@@ -13,7 +13,7 @@ Motion import and export, per SPECS.md §8.1 and §8.2 items 1–2. Depends on
 | `npz` / `inflate` | ZIP (stored and DEFLATE members, CRC-32 checked) and NPY (v1-3, numeric and unicode dtypes) readers; a bounded RFC 1951 decoder |
 | `amass` | AMASS `.npz`: SMPL (72), SMPL-H (156) and SMPL-X (165) pose vectors with their public kinematic trees, `trans`, `betas`, gender and rate, as `MotionRecord<BodyModelParameters>` |
 | `import` | Content-based format detection; `import` stores the original in a `BlobStore` before parsing so `source_hash` names bytes on disk; `inspect` (frames, rate, licence, validity, and labelled up-axis and length-unit guesses) |
-| `capture` | Live capture: the documented `robot-capture/1` line protocol, `LineAdapter` and non-blocking `UdpAdapter`, and a `Recorder` that keeps capture-clock timestamps, per-marker confidence, dropped and reordered frame counts, and a clock-offset estimate |
+| `capture` | Live capture: the documented `robot-capture/1` line protocol, `LineAdapter` and non-blocking `UdpAdapter` (unrestricted `bind`, or `bind_from` admitting one counted source), and a `Recorder` that keeps capture-clock timestamps, per-marker confidence, dropped and reordered frame counts, and a clock-offset estimate |
 
 All parsers are authored against `std` under
 [`docs/decisions/0003-std-only-default-closure.md`](../../docs/decisions/0003-std-only-default-closure.md).
@@ -68,9 +68,29 @@ this repository. The recorder keeps the capture clock's sampling stamps as
 the timeline, so network jitter never moves a frame. Sequence numbers make
 a dropped frame a counted fact, not a guess.
 
+The capture socket is **not** a command path, and SPECS.md §13's "Restrict
+command-network access and authenticate remote control" does not reach it:
+frames travel inbound only, nothing on this socket reaches an actuator, and
+`motion-io` is an offline crate that
+`robot_devtools::exclusion_gate::offline_in_control_path` keeps off the
+control path by construction. Its §13 obligation is the untrusted-input one,
+and the parser meets it: a line that does not match the protocol is counted
+and dropped, never guessed at, and a datagram is bounded by a fixed receive
+buffer. That status is recorded here because the checklist's absence claim
+about network code in this workspace was false for sixteen days (item 13.10,
+ADR 0037), and a reader should not have to re-derive which sockets matter.
+
+`UdpAdapter::bind` therefore keeps accepting frames from any sender — a
+capture rig with several senders is a legitimate configuration.
+`UdpAdapter::bind_from(addr, source)` admits one source address and counts
+every datagram it drops (`refused_sources`). That is defence in depth for a
+sensor stream, not authentication of one: a source address is not a
+credential, which is the same reason `robot_hardware::access` refuses to
+call its own restriction authentication.
+
 ## Testing
 
-`cargo test -p motion-io`: 40 tests (measured 2026-11-28 at 152a8b1 with `cargo test --offline -p motion-io`: 40 passed, 0 failed in the lib unit tests; 0 doc tests). They cover the following areas. Counts in parentheses are `#[test]` attributes in the named file, counted 2026-11-28 with `grep -c '#\[test\]' crates/motion-io/src/*.rs` at 152a8b1 (working tree dirty, so the revision alone does not identify the code counted); they sum to 40 (9+4+6+5+6+3+3+4), the measured total. A bullet that spans two files says so. Re-run the grep to check; the numbers are not maintained by hand.
+`cargo test -p motion-io`: 41 tests (40 measured 2026-11-28 at 152a8b1 with `cargo test --offline -p motion-io`: 40 passed, 0 failed in the lib unit tests; 0 doc tests). They cover the following areas. Counts in parentheses are `#[test]` attributes in the named file, counted 2026-11-28 with `grep -c '#\[test\]' crates/motion-io/src/*.rs` at 152a8b1 (working tree dirty, so the revision alone does not identify the code counted); they summed to 40 (9+4+6+5+6+3+3+4) at that revision; `capture.rs` has gained one since (the source restriction of ADR 0037), for 41. A bullet that spans two files says so. Re-run the grep to check; the numbers are not maintained by hand.
 - BVH hierarchy, root handling, rotation order and rejection cases (`bvh.rs`: 9);
 - BVH export round-tripping through the parser in every Euler order,
   including gimbal lock (`bvh_export.rs`: 4);
@@ -82,5 +102,6 @@ a dropped frame a counted fact, not a guess.
 - AMASS SMPL-H import with its tree and rate, and refused widths (`amass.rs`: 3);
 - content-based detection, originals stored before parsing, and Y-up
   centimetre inspection (`import.rs`: 3);
-- capture gaps, confidence, sampling time, malformed lines and UDP
-  delivery (`capture.rs`: 4).
+- capture gaps, confidence, sampling time, malformed lines, UDP
+  delivery, and a restricted socket dropping and counting an unadmitted
+  source (`capture.rs`: 5).

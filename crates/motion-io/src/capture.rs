@@ -21,6 +21,28 @@
 //! guessed at. A vendor SDK speaks this protocol through a bridge process
 //! outside this repository; this crate does not link any vendor SDK.
 //!
+//! # What this socket is, under SPECS.md Section 13
+//!
+//! Section 13 requires restricted **command-network** access and
+//! authenticated **remote control**. This adapter is neither: it carries
+//! motion-capture frames inbound, nothing on it reaches an actuator, and
+//! `motion-io` is an offline crate that
+//! `robot_devtools::exclusion_gate::offline_in_control_path` keeps out of
+//! the control path by construction. A capture frame is untrusted input of
+//! Section 13's dataset kind, and the parser treats it that way: a line
+//! that does not match the protocol is counted and dropped, never guessed
+//! at, and a datagram is bounded by the fixed receive buffer.
+//!
+//! The source restriction is still available and is a separate, weaker
+//! claim: [`UdpAdapter::bind`] accepts a frame from any sender that can
+//! reach the bound port, while [`UdpAdapter::bind_from`] admits one source
+//! address and counts every datagram it drops
+//! ([`UdpAdapter::refused_sources`]). That is defence in depth for a
+//! sensor stream, not authentication — a source address is not a
+//! credential — and it is deliberately not what
+//! `robot_hardware::access` does for the command link, where the same
+//! restriction is mandatory rather than offered.
+//!
 //! # Timestamps
 //!
 //! Each sample carries two: the **sampling** stamp on the capture clock,
@@ -217,10 +239,18 @@ pub struct UdpAdapter {
     clock: HostClock,
     malformed: u64,
     buf: Vec<u8>,
+    admitted: Option<std::net::SocketAddr>,
+    refused: u64,
 }
 
 impl UdpAdapter {
-    /// Binds `addr` (for example `"0.0.0.0:9763"`).
+    /// Binds `addr` (for example `"0.0.0.0:9763"`), accepting a frame from
+    /// any sender that can reach it.
+    ///
+    /// # Errors
+    ///
+    /// [`CaptureError::Io`] if the address cannot be bound or the socket
+    /// cannot be made non-blocking.
     pub fn bind(addr: &str) -> Result<Self, CaptureError> {
         let socket = UdpSocket::bind(addr).map_err(|e| CaptureError::Io(e.to_string()))?;
         socket
@@ -233,7 +263,37 @@ impl UdpAdapter {
             },
             malformed: 0,
             buf: vec![0; 65_536],
+            admitted: None,
+            refused: 0,
         })
+    }
+
+    /// Binds `addr` and admits frames from `source` only, counting every
+    /// datagram dropped for coming from elsewhere.
+    ///
+    /// See this module's Section 13 note: this is a restriction on a sensor
+    /// stream, not authentication of one.
+    ///
+    /// # Errors
+    ///
+    /// [`CaptureError::Io`] as [`UdpAdapter::bind`].
+    pub fn bind_from(addr: &str, source: std::net::SocketAddr) -> Result<Self, CaptureError> {
+        let mut adapter = Self::bind(addr)?;
+        adapter.admitted = Some(source);
+        Ok(adapter)
+    }
+
+    /// The source this adapter admits, if it was restricted to one.
+    #[must_use]
+    pub const fn admitted_source(&self) -> Option<std::net::SocketAddr> {
+        self.admitted
+    }
+
+    /// Datagrams dropped because they came from a source this adapter does
+    /// not admit. Always zero for an unrestricted [`UdpAdapter::bind`].
+    #[must_use]
+    pub const fn refused_sources(&self) -> u64 {
+        self.refused
     }
 
     /// The bound address.
@@ -247,8 +307,13 @@ impl UdpAdapter {
 impl CaptureAdapter for UdpAdapter {
     fn poll(&mut self) -> Result<Option<CaptureSample>, CaptureError> {
         loop {
-            match self.socket.recv(&mut self.buf) {
-                Ok(n) => {
+            match self.socket.recv_from(&mut self.buf) {
+                Ok((_, from)) if self.admitted.is_some_and(|a| a != from) => {
+                    // Dropped before it is parsed, and counted so the drop
+                    // is visible rather than silent.
+                    self.refused = self.refused.saturating_add(1);
+                }
+                Ok((n, _)) => {
                     let arrival = self.clock.now(Duration::ZERO);
                     match core::str::from_utf8(&self.buf[..n])
                         .map_err(|e| CaptureError::Malformed(e.to_string()))
@@ -484,5 +549,35 @@ F 5 41000000 1 rwr -0.1 0.2 0.35 0.9
         };
         assert_eq!(sample.seq, 7);
         assert_eq!(sample.markers[0].position, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(a.admitted_source(), None);
+        assert_eq!(a.refused_sources(), 0);
+    }
+
+    #[test]
+    fn a_restricted_capture_socket_drops_and_counts_an_unadmitted_source() {
+        let source = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut a = UdpAdapter::bind_from("127.0.0.1:0", source.local_addr().unwrap()).unwrap();
+        let addr = a.local_addr().unwrap();
+        stranger.send_to(b"F 1 100 1 m 9 9 9 1", addr).unwrap();
+        source.send_to(b"F 7 123 1 m 1 2 3 1", addr).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut sample = None;
+        while sample.is_none() || a.refused_sources() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a datagram never arrived: refused={}",
+                a.refused_sources()
+            );
+            if let Some(s) = a.poll().unwrap() {
+                sample = Some(s);
+            }
+            std::thread::yield_now();
+        }
+        // The stranger's frame parses perfectly well; it is refused for its
+        // source, not for its content, so `malformed` stays zero.
+        assert_eq!(sample.unwrap().seq, 7);
+        assert_eq!(a.refused_sources(), 1);
+        assert_eq!(a.malformed(), 0);
     }
 }
