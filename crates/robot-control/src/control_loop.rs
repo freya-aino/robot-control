@@ -25,11 +25,13 @@ use robot_perception::contact::ContactClassifier;
 use robot_supervisor::fault::PresenceSource;
 use robot_supervisor::policy::Response;
 use robot_supervisor::supervisor::{FreshnessLimits, Supervisor, TickInput};
+use robot_supervisor::watchdog::LivenessState;
 use robot_types::ids::ContactSiteId;
 use robot_types::mode::{ControlSource, Interlock, OperatingMode};
 use robot_types::obs::{Normalizer, VectorError};
 use robot_types::time::{Duration, MonotonicClock, Timestamp};
 use robot_types::units::{Celsius, Newtons};
+use std::sync::Arc;
 
 /// Ticks of pre-event context an incident capture keeps.
 ///
@@ -184,6 +186,22 @@ pub enum ConfigError {
         /// The feedback width.
         width: usize,
     },
+    /// The acknowledgement limit a liveness feed was installed with is not
+    /// a positive duration, so no acknowledgement could ever be fresh
+    /// enough and the watchdog interlock could never be attested.
+    LivenessAckLimit {
+        /// The limit given.
+        limit: Duration,
+    },
+    /// The liveness state reads a different clock from the loop's, so the
+    /// acknowledgement ages it computes would not be comparable with this
+    /// loop's instants.
+    LivenessClock {
+        /// The loop's clock.
+        expected: robot_types::time::ClockId,
+        /// The clock the state reads.
+        found: robot_types::time::ClockId,
+    },
 }
 
 /// Which policy width a single-width hardware adapter must match.
@@ -214,6 +232,14 @@ impl core::fmt::Display for ConfigError {
                 write!(f, "normalizer width is {found}, policy consumes {expected}")
             }
             Self::Operation(e) => write!(f, "{e}"),
+            Self::LivenessAckLimit { limit } => write!(
+                f,
+                "the watchdog acknowledgement limit must be positive, got {limit}"
+            ),
+            Self::LivenessClock { expected, found } => write!(
+                f,
+                "the liveness state reads clock {found}, this loop ticks on {expected}"
+            ),
             Self::Supervisor { expected, found } => {
                 write!(f, "supervisor width is {found}, policy produces {expected}")
             }
@@ -323,6 +349,15 @@ pub struct ControlLoop<
     // The reserved safety-event channel (SPECS.md Section 5).
     incidents: IncidentRecorder<INCIDENT_PRE, INCIDENT_POST>,
     tick_index: u64,
+
+    // The liveness feed the watchdog *outside this process* reads
+    // (SPECS.md Section 5, Section 12.2). `kick` is three atomic stores on
+    // the tick path; the file write and the acknowledgement read happen on
+    // `robot_supervisor::watchdog::PublisherThread`, off this path.
+    // `liveness_ack_limit` is how stale the watchdog's acknowledgement may
+    // be before this loop stops attesting `Interlock::IndependentWatchdog`.
+    liveness: Option<Arc<LivenessState>>,
+    liveness_ack_limit: Duration,
 }
 
 /// Which feedback entries carry supervisor inputs.
@@ -486,6 +521,8 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
             operator_source: ControlSource::Policy,
             incidents: IncidentRecorder::new(),
             tick_index: 0,
+            liveness: None,
+            liveness_ack_limit: Duration::ZERO,
         })
     }
 
@@ -593,15 +630,88 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
         Ok(self)
     }
 
+    /// Installs the liveness feed the out-of-process watchdog reads
+    /// (SPECS.md Section 5: "a watchdog independent of the policy
+    /// process").
+    ///
+    /// The loop's whole contribution is
+    /// [`LivenessState::kick`] once per completed tick: three relaxed
+    /// atomic stores, no syscall, no allocation, nothing SPECS.md
+    /// Section 5 forbids on the control path. Writing the frames and
+    /// reading the watchdog's acknowledgement belong to
+    /// `robot_supervisor::watchdog::LivenessPublisher`, which the caller
+    /// spawns on its own thread.
+    ///
+    /// `ack_limit` is how old the watchdog's last acknowledgement may be
+    /// before this loop stops attesting
+    /// [`Interlock::IndependentWatchdog`]: a loop writing frames nobody
+    /// reads is not watched, and must not claim to be.
+    pub fn with_liveness(
+        mut self,
+        state: Arc<LivenessState>,
+        ack_limit: Duration,
+    ) -> Result<Self, ConfigError> {
+        if !ack_limit.is_positive() {
+            return Err(ConfigError::LivenessAckLimit { limit: ack_limit });
+        }
+        if state.clock() != self.clock.id() {
+            return Err(ConfigError::LivenessClock {
+                expected: self.clock.id(),
+                found: state.clock(),
+            });
+        }
+        self.liveness = Some(state);
+        self.liveness_ack_limit = ack_limit;
+        Ok(self)
+    }
+
+    /// Whether a liveness feed is installed at all.
+    #[must_use]
+    pub fn liveness_is_published(&self) -> bool {
+        self.liveness.is_some()
+    }
+
+    /// Whether an independent watchdog has acknowledged this loop's
+    /// liveness within the installed limit.
+    ///
+    /// This is the evidence behind [`Interlock::IndependentWatchdog`].
+    /// False means one of: no feed installed, no acknowledgement ever
+    /// read, or the last one is older than the limit — a watchdog that
+    /// has itself died is not an interlock either, so the interlock opens
+    /// and the mode that requires it stops.
+    #[must_use]
+    pub fn watchdog_is_attested(&self) -> bool {
+        let Some(state) = &self.liveness else {
+            return false;
+        };
+        state
+            .ack_age(self.clock.now())
+            .is_some_and(|age| age <= self.liveness_ack_limit)
+    }
+
     /// Updates the interlocks reported closed, between ticks.
     ///
     /// Reported by the area-control and e-stop path, not by the policy. The
     /// buffer is preallocated, so a report longer than
     /// [`Interlock::COUNT`] is truncated rather than allocating; it cannot
     /// be longer without repeating an interlock.
+    ///
+    /// [`Interlock::IndependentWatchdog`] is the one entry this method
+    /// does not take the caller's word for: it is kept only while
+    /// [`ControlLoop::watchdog_is_attested`] holds. The interlock is
+    /// defined as a watchdog *outside this process* being alive and
+    /// watching (SPECS.md Section 12.2), and this process can know that
+    /// only from the acknowledgement it reads back. The same rule as
+    /// `Interlock::ReducedEnvelope` in `robot-supervisor`: an attestation
+    /// with nothing behind it is dropped, which opens the interlock and
+    /// stops a mode that requires it.
     pub fn set_closed_interlocks(&mut self, closed: &[Interlock]) {
+        let watchdog = self.watchdog_is_attested();
         self.closed_interlocks.clear();
         for i in closed.iter().take(self.closed_interlocks.capacity()) {
+            if *i == Interlock::IndependentWatchdog && !watchdog {
+                continue;
+            }
             self.closed_interlocks.push(*i);
         }
     }
@@ -888,6 +998,18 @@ impl<A: HardwareAdapter, C: MonotonicClock, const N: usize, P: Policy, O: LoopOp
             response,
         });
         self.tick_index = self.tick_index.wrapping_add(1);
+
+        // The kick goes last, and only here: `note_tick` is on every path
+        // that completed a tick and transmitted something, including the
+        // ones that ended in an escalation. A tick that *did not* finish —
+        // a hung policy, a wedged adapter call — never reaches this, which
+        // is exactly the condition the watchdog outside this process is
+        // looking for. The tick counter it carries is the one above, so a
+        // frozen loop is visible to the watchdog even while the publisher
+        // thread keeps writing frames.
+        if let Some(state) = &self.liveness {
+            state.kick(self.clock.now(), self.tick_index, self.mode);
+        }
     }
 
     /// Runs one control tick: poll, infer, supervise, transmit.
@@ -1041,6 +1163,7 @@ pub(crate) mod tests {
     use robot_nn::layer::{Activation, Linear};
     use robot_supervisor::policy::FaultPolicy;
     use robot_supervisor::supervisor::CommandKind;
+    use robot_supervisor::watchdog::LivenessState;
     use robot_types::time::{ClockId, SteppedClock, Timestamp};
 
     pub(crate) fn identity_policy() -> Mlp {
@@ -2265,5 +2388,131 @@ pub(crate) mod tests {
         let last = recorder.last().unwrap();
         assert!(last.log_prob.is_some_and(f64::is_finite));
         assert_ne!(last.raw_action, &[0.0, 0.0][..]);
+    }
+    /// SPECS.md Section 5 requires "a watchdog independent of the policy
+    /// process". The loop's whole part in that is a kick per completed
+    /// tick; the watchdog that reads it is the `robot-watchdog` process,
+    /// and nothing in this process can stand in for it.
+    #[test]
+    fn a_completed_tick_kicks_the_liveness_state_the_watchdog_reads() {
+        let state = Arc::new(LivenessState::new(ClockId::Simulation));
+        let mut loop_ = build_attested_loop()
+            .with_liveness(Arc::clone(&state), Duration::from_millis(50))
+            .unwrap();
+        assert!(!state.has_kicked(), "nothing has ticked yet");
+
+        loop_.clock.advance(Duration::from_millis(1));
+        loop_.tick().unwrap();
+        assert!(state.has_kicked());
+        let first = state.frame(1);
+        assert_eq!(first.tick, 1, "the tick counter the watchdog watches");
+        assert_eq!(first.mode, OperatingMode::HwSupported, "mode asserted");
+
+        loop_.clock.advance(Duration::from_millis(1));
+        loop_.tick().unwrap();
+        assert_eq!(state.frame(2).tick, 2);
+        assert!(
+            state.frame(2).stamp_nanos > first.stamp_nanos,
+            "the stamp advances with the loop's own clock"
+        );
+        assert_eq!(state.clock_mismatches(), 0);
+    }
+
+    /// A tick that fails still transmitted the supervisor's safe command,
+    /// so the loop is alive and says so. The watchdog's business is a loop
+    /// that has stopped, not one that is refusing commands.
+    #[test]
+    fn a_tick_that_ends_in_an_escalation_still_kicks() {
+        let state = Arc::new(LivenessState::new(ClockId::Simulation));
+        let mut loop_ = build_attested_loop()
+            .with_liveness(Arc::clone(&state), Duration::from_millis(50))
+            .unwrap();
+        loop_
+            .adapter
+            .send_command(&[f64::NAN, 0.0], loop_.clock.now())
+            .unwrap();
+        loop_.clock.advance(Duration::from_millis(1));
+        assert!(matches!(
+            loop_.tick(),
+            Err(TickError::NonFiniteObservation { .. })
+        ));
+        assert_eq!(state.frame(1).tick, 1, "the loop is alive and reported it");
+    }
+
+    /// The interlock is a watchdog *outside this process* being alive and
+    /// watching (SPECS.md Section 12.2). The only evidence of that
+    /// available here is the acknowledgement read back, so an attestation
+    /// without one is dropped — and it ages out, because a watchdog that
+    /// has itself died is not an interlock either.
+    #[test]
+    fn the_independent_watchdog_interlock_is_attested_only_while_a_watchdog_acknowledges() {
+        let mut unwatched = build_loop();
+        unwatched
+            .set_closed_interlocks(&[Interlock::EmergencyStop, Interlock::IndependentWatchdog]);
+        assert!(
+            !unwatched
+                .closed_interlocks
+                .contains(&Interlock::IndependentWatchdog),
+            "no liveness feed, so nothing is watching"
+        );
+        assert!(
+            unwatched
+                .closed_interlocks
+                .contains(&Interlock::EmergencyStop),
+            "the rest of the report stands"
+        );
+
+        let state = Arc::new(LivenessState::new(ClockId::Simulation));
+        let mut watched = build_loop()
+            .with_liveness(Arc::clone(&state), Duration::from_millis(50))
+            .unwrap();
+        watched.set_closed_interlocks(&[Interlock::IndependentWatchdog]);
+        assert!(
+            !watched.watchdog_is_attested(),
+            "a feed nobody has acknowledged is not a watchdog"
+        );
+        assert!(!watched
+            .closed_interlocks
+            .contains(&Interlock::IndependentWatchdog));
+
+        state.record_ack(watched.clock.now(), 1).unwrap();
+        watched.set_closed_interlocks(&[Interlock::IndependentWatchdog]);
+        assert!(watched.watchdog_is_attested());
+        assert!(watched
+            .closed_interlocks
+            .contains(&Interlock::IndependentWatchdog));
+
+        watched.clock.advance(Duration::from_millis(51));
+        watched.set_closed_interlocks(&[Interlock::IndependentWatchdog]);
+        assert!(
+            !watched.watchdog_is_attested(),
+            "an acknowledgement older than the limit is not an attestation"
+        );
+        assert!(!watched
+            .closed_interlocks
+            .contains(&Interlock::IndependentWatchdog));
+    }
+
+    #[test]
+    fn a_liveness_feed_on_the_wrong_clock_or_with_no_usable_limit_is_refused_by_name() {
+        let state = Arc::new(LivenessState::new(ClockId::Simulation));
+        assert_eq!(
+            build_loop()
+                .with_liveness(Arc::clone(&state), Duration::ZERO)
+                .err(),
+            Some(ConfigError::LivenessAckLimit {
+                limit: Duration::ZERO
+            })
+        );
+        let host = Arc::new(LivenessState::new(ClockId::HostMonotonic));
+        assert_eq!(
+            build_loop()
+                .with_liveness(host, Duration::from_millis(50))
+                .err(),
+            Some(ConfigError::LivenessClock {
+                expected: ClockId::Simulation,
+                found: ClockId::HostMonotonic
+            })
+        );
     }
 }

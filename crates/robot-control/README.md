@@ -67,6 +67,43 @@ the `INCIDENT_POST` ticks from it. `take_incident` drains the capture off
 the control path; a trigger arriving while one is in progress or unread is
 counted in `dropped_incidents`, never queued.
 
+## The watchdog outside this process (§5, §12.2)
+
+§5 requires "a watchdog independent of the policy process" and §12.2
+requires it to be "outside the policy process". The watchdog itself is
+`robot-supervisor`'s `robot-watchdog` binary; the loop's part is two
+things.
+
+- **`with_liveness` and one kick per completed tick.**
+  `LivenessState::kick` is three relaxed atomic stores, called from
+  `note_tick` — the one place every path that completed a tick and
+  transmitted something passes through, escalations included. A tick that
+  did *not* finish never reaches it, which is the condition the watchdog
+  is looking for. The tick counter it carries is the loop's own, so a
+  frozen loop is visible from outside even while the publisher thread in
+  this process keeps writing frames. No file is touched on the tick path:
+  the write and the acknowledgement read belong to
+  `robot_supervisor::watchdog::LivenessPublisher`, which the caller
+  spawns on its own thread (§5: construct and export off-thread).
+- **The interlock is attested from the acknowledgement, not from the
+  caller's word.** `set_closed_interlocks` drops an
+  `Interlock::IndependentWatchdog` attestation unless
+  `watchdog_is_attested` holds — a watchdog acknowledgement fresher than
+  the installed limit. Same rule as `Interlock::ReducedEnvelope` in the
+  supervisor: an attestation with nothing behind it opens the interlock
+  and stops a mode that requires it. A watchdog that has itself died
+  therefore stops the robot too.
+
+The liveness state must read the loop's own clock, and `with_liveness`
+refuses by name (`ConfigError::LivenessClock`) if it does not: the ages
+involved are plain subtractions, and two `HostClock` values that were
+constructed separately share an identity without sharing an epoch.
+
+What this does *not* give: the firmware-side command expiry of
+`FirmwareContract::watchdog_timeout`, which is the layer that holds when
+the host is gone, and any transmit-disable line. Neither exists, and
+nothing here has run against hardware.
+
 ## The operator and scripted path (§4.7, §4.8)
 
 `submit_command` takes an operator or scripted command, with the instant it
@@ -180,7 +217,7 @@ stale prior command.
 
 ## Testing
 
-`cargo test -p robot-control`: 66 tests. 36 are the original ones: hw-shadow transmit readback (disabled at construction, nothing sent, a re-enabled flag is a tick fault), loopback feedback and deterministic
+`cargo test -p robot-control`: 70 tests. 36 are the original ones: hw-shadow transmit readback (disabled at construction, nothing sent, a re-enabled flag is a tick fault), loopback feedback and deterministic
 timing, policy/operation plug-in and composition behavior, buffer reuse,
 construction-time width validation, safe supervisor escalation for
 non-finite observations and policy errors, and adapter-error precedence.
@@ -200,6 +237,18 @@ The new ones cover:
 - contact hysteresis and a refused tap;
 - the four-quantity report;
 - incident windows and dropped triggers.
+
+And, from the watchdog work (§5, §12.2):
+- a completed tick kicking the liveness state the out-of-process watchdog
+  reads, with the mode asserted and the stamp advancing on the loop's own
+  clock;
+- a tick that ended in an escalation still kicking: a loop refusing
+  commands is alive, and that is not the watchdog's business;
+- `Interlock::IndependentWatchdog` attested only while an acknowledgement
+  is fresher than the limit — not without a feed, not with a feed nobody
+  has acknowledged, and not once the acknowledgement has aged out;
+- a liveness feed on the wrong clock, or with a non-positive
+  acknowledgement limit, refused by name at installation.
 
 And, from ADR 0028 and the timing work:
 - a hardware mode stopping when the interlock report is not renewed;

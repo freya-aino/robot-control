@@ -7,6 +7,18 @@ license.workspace = true
 publish.workspace = true
 description = "The independent supervisor: fixed limits, torque-speed and thermal envelope, saturation, contact energy, interlocks, and the hazard register (SPECS.md Section 12)"
 
+# The watchdog of SPECS.md Section 5 and Section 12.2 is a *process*, not
+# a function: a watchdog in the policy process's own address space is not
+# independent of it. These two binaries are that process and the synthetic
+# peer its tests (and an operator verifying a deployment) drive it against.
+[[bin]]
+name = "robot-watchdog"
+path = "src/bin/robot_watchdog.rs"
+
+[[bin]]
+name = "liveness-peer"
+path = "src/bin/liveness_peer.rs"
+
 [dependencies]
 robot-types = { path = "../robot-types" }
 robot-model = { path = "../robot-model" }
