@@ -12,12 +12,22 @@
 //! inputs remain." Every task declares its observation as an
 //! [`ObservationSpec`] whose entries say whether they are privileged, and
 //! [`ObservationSpec::actor_audit`] is that audit.
+//!
+//! The audit is only an audit where something runs it, so the actor's own
+//! observation is derived here rather than declared twice:
+//! [`ObservationSpec::contract`] turns the layout into the shared
+//! [`robot_types::obs::ObservationSpec`], whose `project_deployable` is the
+//! one implementation of the deployable projection, and
+//! [`crate::env::DeployableEnv`] is the environment an actor trains through.
 
 use robot_model::kinematics::forward_kinematics;
 use robot_model::pose::RigidPose;
 use robot_model::profile::RobotProfile;
 use robot_sim::world::{State, World};
 use robot_types::frames::{Quat, Vec3};
+use robot_types::ids::NameError;
+use robot_types::obs::{FieldSpec, VectorError};
+use robot_types::schema::SchemaVersion;
 use robot_types::transition::{RewardTerm, RewardTerms};
 
 /// What a humanoid task can see of the robot at one instant.
@@ -167,7 +177,67 @@ pub struct ObservationSpec {
     pub entries: Vec<ObservationEntry>,
 }
 
+/// Why a task's declared observation could not be read as the shared
+/// observation contract of [`robot_types::obs::ObservationSpec`].
+///
+/// Both cases are defects in the task's own declaration, named with the
+/// entry they are about rather than resolved by dropping it: an entry
+/// silently omitted from the contract would be an entry the Section 9.2
+/// audit never looked at.
+#[derive(Clone, PartialEq, Debug)]
+pub enum SpecError {
+    /// An entry's name is not a valid [`robot_types::ids::Name`].
+    EntryName {
+        /// The offending entry.
+        entry: &'static str,
+        /// Why the name was rejected.
+        source: NameError,
+    },
+    /// The entries together do not form a valid observation contract
+    /// (duplicate names, a zero-width entry, an over-wide entry).
+    Contract(VectorError),
+    /// A vector did not match the contract it was projected against.
+    Projection(VectorError),
+    /// The actor's observation failed the SPECS.md Section 9.2 audit: a
+    /// privileged field survived into what a deployable actor reads.
+    Audit(VectorError),
+}
+
+impl core::fmt::Display for SpecError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::EntryName { entry, source } => {
+                write!(f, "observation entry {entry:?}: {source}")
+            }
+            Self::Contract(e) => write!(f, "the declared observation is not a contract: {e}"),
+            Self::Projection(e) => write!(f, "observation does not match its contract: {e}"),
+            Self::Audit(e) => {
+                write!(
+                    f,
+                    "the actor's observation fails the Section 9.2 audit: {e}"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for SpecError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::EntryName { source, .. } => Some(source),
+            Self::Contract(e) | Self::Projection(e) | Self::Audit(e) => Some(e),
+        }
+    }
+}
+
 impl ObservationSpec {
+    /// Schema version the [`ObservationSpec::contract`] conversion stamps on
+    /// the contract it builds. The task-side layout carries no version of its
+    /// own, and the contract this produces is used for the Section 9.2 audit
+    /// and projection, never written into an artifact, so the version is the
+    /// first one rather than a claim about a released schema.
+    pub const CONTRACT_SCHEMA: SchemaVersion = SchemaVersion::new(1, 0);
+
     /// Total width.
     #[must_use]
     pub fn width(&self) -> usize {
@@ -194,6 +264,66 @@ impl ObservationSpec {
             .filter(|e| e.privileged && actor_inputs.contains(&e.name))
             .map(|e| e.name)
             .collect()
+    }
+
+    /// The names of the entries an actor may read, in vector order — the
+    /// complement of the privileged ones, and the list
+    /// [`ObservationSpec::actor_audit`] is expected to return nothing for.
+    #[must_use]
+    pub fn actor_entry_names(&self) -> Vec<&'static str> {
+        self.entries
+            .iter()
+            .filter(|e| !e.privileged)
+            .map(|e| e.name)
+            .collect()
+    }
+
+    /// This layout as the shared observation contract of
+    /// [`robot_types::obs::ObservationSpec`], so that the deployable
+    /// projection of SPECS.md Section 9.2 is the one implementation in
+    /// `robot-types` ([`robot_types::obs::ObservationSpec::project_deployable`])
+    /// rather than a second copy here.
+    ///
+    /// The contract carries no unit symbols: [`ObservationEntry`] declares
+    /// none, and this conversion exists for the audit and the projection. A
+    /// bundle's observation spec is declared in `robot-types` with its units
+    /// and is not this value.
+    ///
+    /// # Errors
+    ///
+    /// [`SpecError`] naming the entry whose name is not a valid `Name`, or
+    /// the contract defect (duplicate, zero-width or over-wide entry) the
+    /// entries have together.
+    pub fn contract(&self) -> Result<robot_types::obs::ObservationSpec, SpecError> {
+        let mut fields = Vec::with_capacity(self.entries.len());
+        for e in &self.entries {
+            let field = if e.privileged {
+                FieldSpec::privileged(e.name, e.width, "")
+            } else {
+                FieldSpec::deployable(e.name, e.width, "")
+            };
+            fields.push(field.map_err(|source| SpecError::EntryName {
+                entry: e.name,
+                source,
+            })?);
+        }
+        robot_types::obs::ObservationSpec::new(Self::CONTRACT_SCHEMA, fields)
+            .map_err(SpecError::Contract)
+    }
+
+    /// Copies the actor's entries out of a full observation of this layout,
+    /// through the contract above.
+    ///
+    /// # Errors
+    ///
+    /// [`SpecError::Contract`] when the layout is malformed,
+    /// [`SpecError::Projection`] when `values` is not this layout's width or
+    /// carries a non-finite component, or `out` is not
+    /// [`ObservationSpec::actor_width`] wide.
+    pub fn project_actor(&self, values: &[f64], out: &mut [f64]) -> Result<(), SpecError> {
+        self.contract()?
+            .project_deployable(values, out)
+            .map_err(SpecError::Projection)
     }
 }
 
@@ -362,6 +492,98 @@ pub(crate) mod tests {
         assert_eq!(spec.actor_width(), 3);
         assert!(spec.actor_audit(&["q"]).is_empty());
         assert_eq!(spec.actor_audit(&["q", "friction"]), ["friction"]);
+    }
+
+    /// Two widths and two audits over the same declaration would be two
+    /// things to keep in step. This pins them together: the contract's
+    /// `deployable_width` is `actor_width`, the actor's named entries pass
+    /// `actor_audit`, and the projection keeps exactly the non-privileged
+    /// scalars in declaration order.
+    #[test]
+    fn the_actor_contract_agrees_with_the_audit_and_drops_only_privileged_scalars() {
+        let spec = ObservationSpec {
+            entries: vec![
+                ObservationEntry {
+                    name: "q",
+                    width: 2,
+                    privileged: false,
+                },
+                ObservationEntry {
+                    name: "friction",
+                    width: 1,
+                    privileged: true,
+                },
+                ObservationEntry {
+                    name: "qd",
+                    width: 2,
+                    privileged: false,
+                },
+            ],
+        };
+        let contract = spec.contract().expect("the declaration is well formed");
+        assert_eq!(contract.width(), spec.width());
+        assert_eq!(contract.deployable_width(), spec.actor_width());
+        assert_eq!(spec.actor_entry_names(), ["q", "qd"]);
+        assert!(spec.actor_audit(&spec.actor_entry_names()).is_empty());
+
+        let full = [1.0, 2.0, 9.0, 3.0, 4.0];
+        let mut actor = vec![0.0; spec.actor_width()];
+        spec.project_actor(&full, &mut actor).unwrap();
+        assert_eq!(actor, [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn a_malformed_observation_declaration_is_refused_by_entry_name() {
+        let duplicate = ObservationSpec {
+            entries: vec![
+                ObservationEntry {
+                    name: "q",
+                    width: 1,
+                    privileged: false,
+                },
+                ObservationEntry {
+                    name: "q",
+                    width: 1,
+                    privileged: true,
+                },
+            ],
+        };
+        assert_eq!(
+            duplicate.contract().err(),
+            Some(SpecError::Contract(VectorError::DuplicateField {
+                field: "q".to_owned()
+            }))
+        );
+        let bad_name = ObservationSpec {
+            entries: vec![ObservationEntry {
+                name: "base rotation",
+                width: 4,
+                privileged: false,
+            }],
+        };
+        assert_eq!(
+            bad_name.contract().err(),
+            Some(SpecError::EntryName {
+                entry: "base rotation",
+                source: NameError::InvalidCharacter { found: ' ' }
+            })
+        );
+        // And a vector of the wrong width is a projection error, not a panic.
+        let spec = ObservationSpec {
+            entries: vec![ObservationEntry {
+                name: "q",
+                width: 2,
+                privileged: false,
+            }],
+        };
+        let mut out = vec![0.0; 2];
+        assert_eq!(
+            spec.project_actor(&[1.0], &mut out).err(),
+            Some(SpecError::Projection(VectorError::WidthMismatch {
+                expected: 2,
+                found: 1
+            }))
+        );
     }
 
     #[test]

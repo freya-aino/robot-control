@@ -24,7 +24,7 @@ what it's becoming.
 | `backend` | `Backend: Environment` adds `backend_name()`; implemented for `PendulumEnv` (`cpu-pendulum`) |
 | `multibody_env` | `MultibodyEnv`: `Environment` and `Backend` over `ArticulatedBody`. Without `with_ground` it steps `MultibodyState::step` (`cpu-multibody`, a floating base falls). With a `GroundContact` attached it steps `step_with_ground` (`cpu-multibody-ground`). Rejects a wrong-length `q_home` with `WidthMismatch` |
 | `spatial` | Spatial-vector algebra on plain arrays (`[f64; 3]` vectors, row-major `[f64; 9]` rotations, `[f64; 6]` motion/force vectors, `[f64; 36]` spatial inertia) — the 6D motion/force representation the multi-body solver is built on. Uses `std` only; no `robot_types` or `robot_model` types |
-| `fidelity` | Fidelity harness (ADR 0008, schema v8): `FidelityCheck` plug-in trait, `run_checks`, the archival ten-check analytic battery (v8 added `plane_normal_force_balance`, `friction_cone_bound` and `narrowphase_depth`; (the v6 seventh check `pendulum_trajectory` compares the 1 rad angle series with `oracle::pendulum_closed_form` through `oracle::compare_series`, abs-only, with a per-check `sample` index) at the `reference` (100 µs) and `coarse` (1 ms) tiers, per-check `system` attribution, `[[contact]]` G1 applicability per tier, GPU checks recorded as not applicable, the measured G1 zero-torque `[[probe]]` row (v7, scenario runner `g1_zero_torque_probe`), and a strict TOML report reader/writer through `robot-artifacts`. Scope is the analytic subset plus one measured probe; it does not qualify G1 ground contact |
+| `fidelity` | Fidelity harness (ADR 0008, schema v10, battery `shared-analytic-v9` -- the two are versioned independently, see below): `FidelityCheck` plug-in trait, `run_checks`, the archival eleven-check analytic battery (v9 added `stepped_world_row_application_point`, the only row that builds a `World` from a fixture, steps it and reads back the contact row the stepper built, against the hand-derived midpoint-of-witnesses oracle -- Appendix D M-30; v8 added `plane_normal_force_balance`, `friction_cone_bound` and `narrowphase_depth`; (the v6 seventh check `pendulum_trajectory` compares the 1 rad angle series with `oracle::pendulum_closed_form` through `oracle::compare_series`, abs-only, with a per-check `sample` index) at the `reference` (100 µs) and `coarse` (1 ms) tiers, per-check `system` attribution, `[[contact]]` G1 applicability per tier (`not_measured` at every tier since 2026-11-29, gated by no timestep window -- see below), GPU checks recorded as not applicable, the measured G1 zero-torque `[[probe]]` row (v7, scenario runner `g1_zero_torque_probe`), and a strict TOML report reader/writer through `robot-artifacts`. Scope is the analytic subset plus one measured probe; it does not qualify G1 ground contact |
 | `oracle` | Pure `std` oracle module, no `robot_types`, `robot-model` or `HashMap` types: `pendulum_closed_form` (exact pendulum angle for any release angle, Landen/AGM `sn`, domain `\|theta0\| < pi`, complementary modulus from `cos`), `pendulum_period`, `energy_drift` (zero and non-finite `E(0)` guarded only), `compare_series` (explicit `LengthMismatch`, `EmptySeries`, `InvalidTolerance` errors; pass per sample `\|r - c\| <= abs + rel*\|r\|`) returning `OracleReport` |
 | `integrators` | Pure `std` integrators implemented from the standard formulation: `semi_implicit_euler_step` (`mj_advance` order), `implicit_damping_euler_step` (`mj_EulerSkip` damping branch, Cholesky solve, `None` and unchanged state on a non-SPD system or non-finite inputs), `rk4_step` (`mj_RungeKutta`, N=4). Scalar joints only; `World::step` selects semi-implicit Euler, `implicitfast`, full `implicit` or RK4 per run through `SimOptions::integrator`, while `MultibodyState` remains the legacy semi-implicit stepper |
 | `passive` | Pure `std` passive and actuator forces from the standard formulation: `joint_spring_force` and `joint_damper_force` (`mj_springdamper`, linear case), `affine_actuator_force` (`mj_fwdActuation`, `GAIN_AFFINE`/`BIAS_AFFINE`). Polynomial, muscle, tendon, flex and gravity-compensation terms are not ported |
@@ -188,11 +188,34 @@ the stance's peak kinetic energy after 0.5 s falls from 0.312 J to
 `depth/2` inside one of them, removes a spurious torque on the contacting
 link that the solver previously had to absorb. The entity-order dependence
 of a contacting two-entity run is gone to round-off under Newton. The
-ten-check analytic battery at both declared tiers is **bitwise
+ten-check analytic battery at both declared tiers was **bitwise
 unchanged**, including its three contact rows, because those checks build
 their rows by calling `solver::contact_rows` directly with a point of
-their own and never go through `World::build_rows` — which is a gap in the
-battery (Appendix D M-20) rather than a reassurance about the change.
+their own and never go through `World::build_rows` — which was a gap in the
+battery (Appendix D **M-30**, the entry that owns that residual; M-20 asked
+only for the rows and has them) rather than a reassurance about the change.
+
+**That gap is closed by schema v9**, and the closing is measured against the
+same substitution rather than argued. The new row
+`stepped_world_row_application_point` builds a `World` from a one-sphere
+fixture (radius 0.125 m, mass 2 kg) on a ground plane at 0.25 m under declared
+`SimOptions`, steps it for 1 s, and compares the `ContactIdentity` the stepper
+recorded — `witness_a`, `witness_b`, `point`, and the normal's lever arm about
+the body's centre of mass — against the hand-derived oracle for a sphere at
+rest: witnesses at the sphere's lowest point and its projection on the plane,
+application point at their midpoint, `depth/2` from each, total normal force
+`m g`. Measured 0.0 m at both declared tiers (exactly: the fixture's lengths
+are binary-exact), against a 1e-12 m rounding bound. Put the pre-M-29
+convention back — `point_a` for `Contact::point()` in `World::build_rows`, in
+a scratch tree — and the cell moves to **1.8924957937507814e-4 m** at the
+reference tier (sample 1151) and **1.890059110141451e-4 m** at the coarse tier
+(sample 108), failing by eight orders of magnitude, while the other twenty
+cells stay bitwise identical. The weight oracle `m g` is checked in the row's
+own test and deliberately kept out of the cell: `m g` is invariant under the
+choice of application point, so it cannot falsify the convention. Cost: 43.7 ms
+for the 1 s reference-tier run (10 000 steps) and 3.4 ms for the coarse tier
+(1 000 steps), dev profile, 13th Gen Intel i5-1334U; the whole two-tier battery
+plus probe is 607 ms.
 
 `spatial`/`articulated` are a real, validated multi-body dynamics solver
 (see their own doc comments and `SIMULATION_SPECS.md` §4 item 1: their
@@ -206,9 +229,55 @@ whose pelvis is a `Free` joint. Without contact the pelvis falls under
 gravity, which the `the_real_g1_with_a_floating_base_falls_under_gravity`
 test checks on the no-contact `step` path. With sphere ground contact
 (`step_with_ground`) the same robot is held above the plane by a clamped PD
-stance (`robot sim multibody --floating`, ADR 0010), which is a supported-stance
-qualification and not a balance result. `SIMULATION_SPECS.md` §3 item 1 named
-the floating-base gap; it is closed for the solver.
+stance, which is a supported-stance qualification and not a balance result.
+That stance is the ADR 0010 penalty path, and it is reached by no command:
+`robot sim multibody --floating` runs the `world::World` constraint path
+(`robot-cli`'s `commands::stepper`), which has its own contact law
+(`solref`/`solimp` impedance) and its own stability behaviour.
+`SIMULATION_SPECS.md` §3 item 1 named the floating-base gap; it is closed for
+the solver.
+
+**The fidelity report's `[[contact]]` rows no longer cite a timestep window
+(2026-11-29).** `fidelity::contact_applicability` used to compare each
+declared tier's timestep against `dt in [5e-5, 4e-4] s` and record a tier
+outside it as `not_applicable` — "G1 contact is not qualified at this tier".
+That window is ADR 0010's measured penalty-path sweep, and ADR 0010's own
+header says those measurements "describe the retired penalty path, which is
+reached by no command": they were taken through `step_with_ground` and
+`contact::GroundContact`, not through `World`, so they bound nothing on the
+path a run takes. No window measured on the live path has replaced it, and
+none is invented here: both declared tiers now read `not_measured`, for the
+reason that holds at every timestep — the battery runs no G1 contact check at
+all (`SCOPE` is still `analytic-subset`). The one measured G1 row in the
+report, the `[[probe]]`, is itself on the penalty path at `dt = 5e-4` s and is
+left bit-for-bit as recorded. The **coarse** tier's status is the one archival
+cell that changes, from `not_applicable` to `not_measured`; `all_pass` reads
+only `[[check]]` rows and is unaffected. Re-deriving a window by measurement
+on the `World` path would not change any status — a tier inside it is still
+`not_measured` — so it would buy only the `not_applicable` label, which is why
+it was not done; see the `contact_applicability` doc comment for the full
+reasoning and for why the live-path G1 stance sweep in
+`specs/09-fidelity-tiers.md` cannot stand in (no cell below 1e-4 s, ten of
+twelve cells predate Appendix D M-29, and a different metric).
+`ContactStatus::NotApplicable` is kept in the API, documented as retired and
+no longer produced, so a stale v9 row in a v10 report is refused for
+disagreeing with the canonical rows rather than as an unparseable word.
+
+**That removal is schema v10, and it is the first schema change here that is
+not a battery change.** `SCHEMA_VERSION` is 10 and the reader refuses v5
+through v9, because a report already written as `shared-analytic-v9` with
+`status = "not_applicable"` on its coarse row is now refused under the version
+label it was written with -- the report's meaning, and what a reader may
+accept, changed. `BATTERY` stays `shared-analytic-v9`: the check set, the
+canonical tolerances and the horizons are untouched and all twenty-two
+`[[check]]` cells are bit-for-bit the v9 numbers, so bumping the suffix would
+assert a battery change that did not happen. The two are therefore versioned
+independently from here on -- `SCHEMA_VERSION` versions the report's format
+**and its admissibility rules**, `BATTERY` versions the measured content --
+and ADR 0008's "Amendment: schema v10" records it, together with the probe
+row's known limitation (it is still ADR 0010's penalty law at `dt = 5e-4` s,
+outside that ADR's own validated window, and is left bit-for-bit as an
+archival measured row).
 
 What remains missing, named precisely: there is no balance controller, so
 the robot cannot stand, balance or walk on its own; the declared drive
@@ -263,6 +332,11 @@ and a real pair-exclusion filter replaces the global 3 mm overlap allowance.
 asserted higher order rather than merely better: more than a hundred times below
 the semi-implicit step's energy drift on a tumbling body, and shrinking much
 faster than first order when the timestep halves.
+
+**The battery reaches the contact path now** (schema v9): one row steps a
+`World`, so contact detection and `World::build_rows` are on a battery row's
+path, and the row is falsifiable by the contact-point convention itself
+(Appendix D M-30, numbers above).
 
 **The battery covers contact now** (schema v8), and writing those rows paid for
 itself immediately: the first sample of the collision row exposed a head-on
@@ -487,7 +561,7 @@ not a tautology).
 
 ## Testing
 
-`cargo test -p robot-sim` — 317 unit tests and 9 integration tests (`tests/fidelity_extension.rs`, the external `FidelityCheck` API, including the v6 series-tolerance rejections for `rel > 0` and `abs = NaN`). The `oracle` tests cover the separatrix period asymptote, a 3.0 rad RK4 cross-check, the largest admissible `theta0` below `pi`, and the energy zero policy. The articulated-body and spatial-algebra modules have dedicated regression coverage for the dense solver and array adapters. Fidelity tests (`cargo test -p robot-sim fidelity`) cover the pass rule, every declared tier, the report round trip, strict reader rejection (tampered pass/all_pass, relabelled system, wrong scope, contact rows that disagree with the timestep rule), duplicate names, the step budget, and failure injection at a 200 ms tier. Earlier coverage: the pendulum (analytic period,
+`cargo test -p robot-sim` — 359 unit tests and 11 integration tests (measured 2026-11-29: 9 in `tests/fidelity_extension.rs`, the external `FidelityCheck` API, including the v6 series-tolerance rejections for `rel > 0` and `abs = NaN`, and 2 in `tests/vendored_robots.rs`). The `oracle` tests cover the separatrix period asymptote, a 3.0 rad RK4 cross-check, the largest admissible `theta0` below `pi`, and the energy zero policy. The articulated-body and spatial-algebra modules have dedicated regression coverage for the dense solver and array adapters. Fidelity tests (`cargo test -p robot-sim fidelity`) cover the pass rule, every declared tier, the report round trip, strict reader rejection (tampered pass/all_pass, relabelled system, wrong scope, contact rows that disagree with the timestep rule), duplicate names, the step budget, and failure injection at a 200 ms tier. The schema-v9 row adds four of its own: the midpoint oracle at both declared tiers, the `m g` weight balance of the same fixture, the pre-M-29 substitution exceeding the tolerance by eight orders, and a run that never reaches the plane reporting `NaN` rather than the zero error of a row that saw nothing. Earlier coverage: the pendulum (analytic period,
 energy bound, monotonic dissipation under damping, gravity-compensated PD
 convergence), the contact body (steady-state penetration depth, energy loss
 on impact, non-reversing friction, push-and-recover), the environment

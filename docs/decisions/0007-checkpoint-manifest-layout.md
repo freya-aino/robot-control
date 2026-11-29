@@ -1,6 +1,14 @@
 # 0007 — checkpoints are a manifest plus per-state chunks, and load is all-or-nothing
 
-- Status: accepted
+- Status: accepted; **items 7 and 9's source-revision field is superseded
+  2026-11-29 by `docs/decisions/0036-the-revision-state-is-the-record.md`**,
+  which replaces the `String` defaulting to `unknown` with the three-state
+  `robot_artifacts::manifest::SourceRevision` (`Determined` / `NotRecorded {
+  reason }` / `Absent`, discriminated by which manifest key is present),
+  refuses `unknown` in any letter case by name, and changes
+  `save_with_metadata(… Some(revision))` to take the state itself; the
+  checkpoint `schema_version` deliberately stays 2, and the rest of this record
+  — including the item text below — is kept as written history.
 - Date: 2026-10-27
 - Touches: SPECS.md §9.2 (checkpoint/resume), SPECS.md §7.4 (frozen normalizer statistics), SPECS.md §13 (source revision), `PLAN.md` Phase 3 (checkpoint, parameter groups); `crates/robot-learn/src/checkpoint.rs` (new), `crates/robot-learn/src/ppo.rs` (crate-visible agent fields, group tables and masked update), `crates/robot-learn/src/gaussian_policy.rs` (`from_parts`), `crates/robot-learn/src/backprop.rs` (`Gradients::zero_frozen`), `crates/robot-learn/src/optimizer.rs` (`AdamState` moment accessors, `from_parts`, `step_masked`), `crates/robot-nn/src/mlp.rs` (`ParamGroup`, `ParamGroupError`, `Mlp::param_count`, `Mlp::frozen_mask`), `crates/robot-types/src/obs.rs` (`Normalizer` state accessors and `from_state`), `crates/robot-artifacts/src/chunk.rs` (`rows`, `cols`, `dtype`, `schema_digest`, `values` accessors)
 

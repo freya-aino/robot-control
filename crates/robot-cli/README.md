@@ -18,6 +18,7 @@ omitting it silently or faking a stub that looks finished.
 | `robot motion validate <path>` | `motion_io::bvh::parse` + `robot_types::motion::MotionRecord::validate` |
 | `robot sim qualify [--steps N] [--dt SECONDS]` | `robot_sim::pendulum`'s undamped energy-conservation benchmark (SPECS.md §9.1, Appendix B.4 item 2) |
 | `robot sim multibody [--floating] [--zero-torque] [--dt S] [--steps N] [--out DIR] [--scene FILE] [--actuation drives\|damping\|zero] [--limit-margin RAD] [--integrator euler\|implicitfast\|rk4]` | `robot_sim::world::World` (composite dynamics, exact manifolds, Newton constraint solver) on the vendored G1 USD model with the scene's ground plane (ADR 0015). `--out` writes `robot_viewer::pose` frames (CSV, JSON Lines, SVG) and two `robot_usd::replay` USDA files. A floating run is judged over 2 s on pelvis drop, penetration and settled energy; a shorter run is INCONCLUSIVE |
+| `robot sim fidelity [--out DIR] [--manifest --run-id ID --toolchain T --host TRIPLE --environment-lock REV --dependency-lock DIGEST [--source-revision REV]]` | `robot_sim::fidelity`'s archival analytic battery at every declared tier. `--out` writes `fidelity.toml` through the library's writer; `--manifest` writes a `robot_artifacts::manifest::ArtifactManifest` beside it as `manifest.toml` — the run record of SPECS.md §13 (see below) |
 | `robot eval summarize <values...>` | `robot_eval::stats::summarize` |
 
 ## The motion, evaluation, adaptation and training commands
@@ -53,6 +54,81 @@ A smoke run on a 30-frame cm/Y-up BVH arm reach, imported, retargeted
 onto the G1 and validated, gave 2.2 mm task error, zero planted-foot slip
 and an accepted manifest entry. That run is a check that the pipeline is
 wired, not an evaluation.
+
+## The run manifest: `robot sim fidelity --manifest`
+
+SPECS.md §13: *"Every run records source revision, compiler/toolchain, the
+`devenv.lock` revision that supplied it, dependency lock, hardware/driver
+details, seeds, data hashes … A run whose environment cannot be named is not
+reproducible, whatever else it recorded."* `robot-artifacts` has carried
+`ArtifactManifest`, `Environment` and `SourceRevision` for a while, and until
+this change **nothing in the workspace built one at runtime**, so no run
+manifest existed on disk. `robot sim fidelity` is the first producer: it
+already writes an artifact (`fidelity.toml`) through an immutable write, so
+`--manifest` writes the record of the run that produced it as `manifest.toml`
+in the same directory.
+
+```
+robot sim fidelity --out DIR --manifest \
+  --run-id ID --toolchain "rustc 1.99.1 (…)" --host x86_64-unknown-linux-gnu \
+  --environment-lock "devenv.lock nixpkgs rev …" --dependency-lock "sha256:… (Cargo.lock)" \
+  [--source-revision git:b4fe9bc]
+```
+
+The manifest names the report by content identity and byte count, its own
+schema (`1.1`) and the report's (whatever `robot_sim::fidelity::SCHEMA_VERSION`
+says — v10 today, and the manifest records the constant rather than a number
+written out here), the `run_id`, the five environment
+fields, the evidence state the battery earned — `reproduced_in_sim` on a
+production pass, `unverified` on a failure, because a failed battery licenses
+no claim — and four `robot-sim-` annotations (battery, scope, tier set,
+production pass). Its lineage has no inputs and no config: the analytic battery
+derives from no stored artifact and reads no configuration file, since its
+tiers are `declared_tiers()` in code.
+
+The annotations are namespaced with a **hyphen** (`robot-sim-battery`), not a
+dot, because the hyphen is in the rule and the dot is not: an admissible
+annotation key is a bare key (`[A-Za-z0-9_-]+`, exactly what
+`robot_artifacts::manifest::is_bare_annotation_key` accepts and the TOML subset
+reads back), while a dot is that subset's separator between the keys of a
+dotted path and would name a table instead. A dotted key is now refused by
+`ArtifactManifest::to_toml`, so this is a namespacing convention rather than a
+workaround. Writing goes through one function that refuses before the file
+exists: `to_toml` rejects a manifest it could not write readably, the
+`from_toml` after it rejects anything else this build could not read, and only
+then is `manifest.toml` written (immutably). Either refusal exits `1`, not
+`64` — every annotation key is a literal in this command, so an unwritable one
+is a defect here rather than something the operator typed, and the outcome is
+a run that failed to record itself.
+
+**Every field is supplied, none is discovered.** ADR 0003's dependency closure
+admits no process launch, so this command does not shell out to `git`, read
+`CARGO_PKG_*`, inspect `devenv.lock` or sniff the environment to fill a field
+in — the operator names them, or the manifest is not written. Nothing checks
+them either: the four environment fields are **operator assertions**, and no
+code verifies that `--toolchain` names the compiler that built this binary,
+that `--host` names this host, that `--environment-lock` is the `devenv.lock`
+revision in use, or that `--dependency-lock` digests the lockfile that was
+resolved. ADR 0036 records that as a stated limit rather than a gap to be
+closed by discovery. `--run-id` and
+the four environment fields are therefore **required** with `--manifest` (a missing or
+blank one is refused by name, as is a run-record flag given without
+`--manifest`, and `--manifest` without `--out`), and `--source-revision` is
+optional with a deliberately inconvenient default: a run that supplies none
+records `source_revision_not_recorded = "no --source-revision was supplied to
+'robot sim fidelity'; this build determines none"`, never a placeholder. A
+reader of such a manifest can conclude that the run is not reproducible from
+its revision, that this is the producer's stated position rather than a
+forgotten field (which would be `Absent`, the key simply missing), and that
+`PromotionLedger::promote` will refuse it until a revision is named. A
+`--source-revision` of `unknown` in any letter case, or blank, is refused
+**before** the battery runs rather than after.
+
+What §13 asks of a run record and this manifest still does not carry:
+hardware/driver details, seeds, data hashes, the robot model, the simulator
+configuration, the reward definition, model versions, and the §13.2
+determinism mode. They are absent from `robot_artifacts::manifest::Environment`
+itself, not dropped here, and each is a separate change.
 
 ## What's named but not implemented, and why
 
@@ -95,6 +171,7 @@ was pointed at was wrong, and this is what each command does with it:
 | `train` | no `--out <dir>`, an `--out` with no value, an `--iterations` or `--seed` with no value or a value that is not a whole number | network initialization or writing the checkpoint fails |
 | `replay` | a `--svg` or `--robot` with no value (both checked before the dump is read, and `--robot` whether or not `--svg` asks for a playback), a `--robot` this build has no fixture for, an `--every` with no value or a value that is not a whole number | the frame dump cannot be read, its timeline is invalid, or the playback SVG cannot be rendered or written |
 | `sim qualify` | `--dt`/`--steps` absent a value, unparsable, zero or negative | the energy benchmark fails |
+| `sim fidelity` | a valueless `--out` or run-record flag, `--manifest` without `--out`, a run-record flag without `--manifest`, a required run-record field missing or blank, a `--source-revision` that is blank or the `unknown` placeholder | the battery fails a check at any tier, the report cannot be written, or the manifest cannot be written (different bytes already at `manifest.toml`, or it would not read back) |
 | `sim multibody` | the above, plus an unknown `--tier`, `--actuation`, `--integrator`, `--out` without `--floating`, a timestep quantizing to zero nanoseconds, a step count above the cap | the scene, model or output path is unusable, the run diverges, or the stance verdict is FAIL (`3` when a floating run is shorter than the 2 s qualification duration, so the verdict is INCONCLUSIVE) |
 | `deploy`, `deps` | — | — (`2` with the reason; see above) |
 
@@ -143,7 +220,24 @@ boundary.
 
 ## Testing
 
-`cargo test -p robot-cli` — 92 tests (thirty-one are in
+`cargo test -p robot-cli` — 102 tests. Ten of them are the run manifest of
+`robot sim fidelity --manifest`: that a run writes a manifest naming the report
+by content identity, byte count, both schema versions, run id, every
+environment field, the earned evidence state and the four annotations read back
+from the file; that a run with no `--source-revision` records
+`NotRecorded` with its reason, writes no `source_revision` key, reports
+`unnamed_field() == Some("source_revision")` and is refused by
+`PromotionLedger::promote`; that a supplied revision is `Determined` and names
+the environment; that `unknown`, `UNKNOWN` and blank text are refused before
+the battery runs, leaving neither report nor manifest; that a run record
+without `--out` is a usage error; that repeating the same run rewrites the same
+bytes while a different run record at the same path is refused rather than
+overwritten; that a manifest carrying a dotted annotation key is refused with
+`robot_artifacts`' own `UnwritableAnnotationKey` message and leaves the `--out`
+directory without a `manifest.toml`, while the hyphen-namespaced form of the
+same manifest writes; and, at the dispatcher, that `--manifest` without `--out`, a
+missing, blank or valueless run-record field, and a run-record flag without
+`--manifest` are each refused by name with nothing written. The rest are spread (thirty-one in
 `commands::pipeline`: the `robot-reference/1` CSV round trip, the up-axis
 resolution and its reported origin, the refusal of a guessed X-up, that a
 stated `--up` applies exactly the conversion its note names, that

@@ -14,12 +14,19 @@
 //! slip, push recovery, controlled impact) is not implemented here.
 
 use super::{EXIT_FAILURE, EXIT_USAGE};
+use robot_artifacts::hash::ContentId;
+use robot_artifacts::manifest::{
+    ArtifactKind, ArtifactManifest, Environment, Lineage, SourceRevision, MANIFEST_SCHEMA_VERSION,
+};
+use robot_artifacts::store::write_immutable;
 use robot_model::joint::JointKind;
 use robot_model::profile::RobotProfile;
 use robot_sim::contact::GroundContact;
 use robot_sim::options::Integrator;
 use robot_sim::pendulum::{Pendulum, PendulumParams, PendulumState};
 use robot_sim::world::ActuationMode;
+use robot_types::evidence::EvidenceState;
+use robot_types::schema::SchemaVersion;
 use robot_types::time::{ClockId, Duration, Timestamp};
 use robot_viewer::pose::{FrameDump, PoseFrame};
 use std::path::Path;
@@ -200,8 +207,182 @@ pub fn default_steps(dt_seconds: f64) -> Result<u32, String> {
     Ok((steps as u32).max(1))
 }
 
-/// Runs the archival analytic fidelity battery (`robot_sim::fidelity`,
-/// schema v8) at every declared measurement tier and, with `out`, writes the
+/// File name of the run manifest, written beside the report it describes.
+pub const RUN_MANIFEST_FILE: &str = "manifest.toml";
+
+/// Reason recorded when no `--source-revision` was supplied.
+///
+/// SPECS.md §13 requires every run to record its source revision, and nothing
+/// in this workspace determines one: ADR 0003's dependency closure admits no
+/// process launch for `git` and `robot_artifacts::manifest` reads no
+/// environment variable or lockfile. So the revision arrives from the operator
+/// or the run says, in these words, that it has none —
+/// `SourceRevision::NotRecorded` rather than the `"unknown"` placeholder that
+/// used to stand for this and for two other things.
+pub const NO_REVISION_SUPPLIED: &str =
+    "no --source-revision was supplied to `robot sim fidelity`; this build determines none";
+
+/// The run record an operator supplies for a manifest, per SPECS.md §13:
+/// "Every run records source revision, compiler/toolchain, the `devenv.lock`
+/// revision that supplied it, dependency lock …".
+///
+/// Every field but `source_revision` is required, because
+/// `robot_artifacts::manifest::Environment` refuses a blank one and a run whose
+/// environment cannot be named is not reproducible. None of them is discovered:
+/// this command invents no provenance, so each arrives from the command line.
+pub struct RunRecord<'a> {
+    /// Identifier of this run, recorded as the manifest's lineage `run_id`.
+    pub run_id: &'a str,
+    /// The source revision, when the operator stated one. `None` records
+    /// [`NO_REVISION_SUPPLIED`] as a stated absence.
+    pub source_revision: Option<&'a str>,
+    /// Rust toolchain identity.
+    pub toolchain: &'a str,
+    /// Host platform triple.
+    pub host: &'a str,
+    /// `devenv.lock` revision (SPECS.md §2.2 item 1).
+    pub environment_lock: &'a str,
+    /// Dependency lock digest.
+    pub dependency_lock: &'a str,
+}
+
+/// Builds the `ArtifactManifest` for a report already written to `dir`, checks
+/// it reads back, and writes it as `dir/manifest.toml`.
+///
+/// SPECS.md §13: the report is the artifact, the manifest is the record of the
+/// run that produced it. The manifest is written through
+/// `robot_artifacts::store::write_immutable`, like the report itself: rewriting
+/// the same bytes succeeds and different bytes at the same path are refused.
+///
+/// `source_revision` is built by [`revision_of`] before the battery runs, so a
+/// revision the manifest cannot carry refuses the invocation rather than a
+/// finished run. The evidence state is the battery's own verdict: a passing run is
+/// `ReproducedInSim` (our implementation reached the stated behaviour on
+/// declared fixtures, for the analytic subset only), a failing one is
+/// `Unverified`, because a failed battery licenses no claim.
+fn write_run_manifest(
+    dir: &Path,
+    report: &robot_sim::fidelity::FidelityReport,
+    content: &ContentId,
+    record: &RunRecord<'_>,
+    source_revision: &SourceRevision,
+) -> Result<std::path::PathBuf, String> {
+    let report_path = dir.join(robot_sim::fidelity::REPORT_FILE);
+    let bytes = std::fs::metadata(&report_path)
+        .map_err(|e| format!("could not size {}: {e}", report_path.display()))?
+        .len();
+    // The report's own schema version (ADR 0008), not this manifest's, and read
+    // from the constant so a bump to the report format moves with it.
+    let content_major = u16::try_from(robot_sim::fidelity::SCHEMA_VERSION).map_err(|_| {
+        format!(
+            "fidelity report schema version {} does not fit a schema version",
+            robot_sim::fidelity::SCHEMA_VERSION
+        )
+    })?;
+    let manifest = ArtifactManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        kind: ArtifactKind::EvaluationReport,
+        content: content.clone(),
+        bytes,
+        content_schema_version: SchemaVersion::new(content_major, 0),
+        lineage: Lineage {
+            // The analytic battery derives from no stored artifact and reads no
+            // configuration file: its tiers are `declared_tiers()` in code.
+            inputs: Vec::new(),
+            config: None,
+            run_id: record.run_id.to_owned(),
+            held_out: Vec::new(),
+        },
+        environment: Environment {
+            source_revision: source_revision.clone(),
+            environment_lock: record.environment_lock.to_owned(),
+            toolchain: record.toolchain.to_owned(),
+            host: record.host.to_owned(),
+            dependency_lock: record.dependency_lock.to_owned(),
+        },
+        evidence: if report.production_pass() {
+            EvidenceState::ReproducedInSim
+        } else {
+            EvidenceState::Unverified
+        },
+        // Namespaced with a hyphen, not a dot, because the hyphen is in the
+        // rule and the dot is not: an admissible annotation key is a bare key
+        // (`robot_artifacts::manifest::is_bare_annotation_key` —
+        // `[A-Za-z0-9_-]+`), while a dot is that TOML subset's separator
+        // between the keys of a dotted path, so `robot-sim.battery` would name
+        // a table rather than one key. Hyphens therefore read as the namespace
+        // they are meant to be and survive the round trip unchanged; a dotted
+        // key is refused by `to_toml` below rather than written.
+        annotations: vec![
+            (
+                "robot-sim-battery".to_owned(),
+                robot_sim::fidelity::BATTERY.to_owned(),
+            ),
+            (
+                "robot-sim-scope".to_owned(),
+                robot_sim::fidelity::SCOPE.to_owned(),
+            ),
+            // `TierSet::as_str` is private to `robot_sim::fidelity`, so the two
+            // identifiers the report writes are matched here rather than read.
+            (
+                "robot-sim-tier-set".to_owned(),
+                match report.tier_set {
+                    robot_sim::fidelity::TierSet::Declared => "declared",
+                    robot_sim::fidelity::TierSet::Experimental => "experimental",
+                }
+                .to_owned(),
+            ),
+            (
+                "robot-sim-production-pass".to_owned(),
+                report.production_pass().to_string(),
+            ),
+        ],
+    };
+    write_verified_manifest(dir, &manifest)
+}
+
+/// Writes `manifest` as `dir/manifest.toml`, or refuses without creating it.
+///
+/// Both refusals happen before the file exists, because a manifest this build
+/// cannot read back is not a run record (SPECS.md §13, with §7.5's validation
+/// before access): `to_toml` refuses a manifest it could not write readably —
+/// an annotation key that is not a bare key — and the `from_toml` after it
+/// refuses anything else this build could not read. The caller reports either
+/// as `EXIT_FAILURE`, not `EXIT_USAGE`: every annotation key here is a literal
+/// in this file, so a refusal is a defect in this command rather than
+/// something the operator typed, and the run it was meant to record is a run
+/// that failed to record itself.
+fn write_verified_manifest(
+    dir: &Path,
+    manifest: &ArtifactManifest,
+) -> Result<std::path::PathBuf, String> {
+    let text = manifest
+        .to_toml()
+        .map_err(|e| format!("run manifest cannot be written: {e}"))?;
+    ArtifactManifest::from_toml(&text)
+        .map_err(|e| format!("run manifest does not read back: {e}"))?;
+    let path = dir.join(RUN_MANIFEST_FILE);
+    write_immutable(&path, text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// The revision state a run record implies.
+///
+/// A supplied revision is [`SourceRevision::Determined`], and no supplied
+/// revision is [`SourceRevision::NotRecorded`] carrying
+/// [`NO_REVISION_SUPPLIED`] — never [`SourceRevision::Absent`], which would say
+/// this command forgot to populate the field, and never the `"unknown"`
+/// placeholder, which `SourceRevision::determined` refuses even when it is
+/// typed on the command line (SPECS.md §13).
+fn revision_of(record: &RunRecord<'_>) -> Result<SourceRevision, String> {
+    match record.source_revision {
+        Some(text) => SourceRevision::determined(text).map_err(|e| e.to_string()),
+        None => SourceRevision::not_recorded(NO_REVISION_SUPPLIED).map_err(|e| e.to_string()),
+    }
+}
+
+/// Runs the archival analytic fidelity battery (`robot_sim::fidelity`, at that
+/// module's `SCHEMA_VERSION`) at every declared measurement tier and, with `out`, writes the
 /// `fidelity.toml` report there through the library's own writer.
 ///
 /// This is the command the root README used to note did not exist ("only
@@ -210,7 +391,31 @@ pub fn default_steps(dt_seconds: f64) -> Result<u32, String> {
 /// failed check or a setup error. The G1 zero-torque probe row and the
 /// per-tier contact-applicability rows are printed but, as the schema
 /// defines, do not change the verdict.
-pub fn fidelity(out: Option<&Path>) -> i32 {
+///
+/// With `record`, a `robot_artifacts::manifest::ArtifactManifest` is written
+/// beside the report as `manifest.toml`, so the report carries the record of
+/// the run that produced it (SPECS.md §13). `record` is `None` when the
+/// operator did not ask for one, and the fields it carries are supplied rather
+/// than discovered — see [`RunRecord`].
+pub fn fidelity(out: Option<&Path>, record: Option<&RunRecord<'_>>) -> i32 {
+    // Before the battery: a revision the manifest cannot carry — `"unknown"`,
+    // or blank text — is a malformed invocation, and the operator hears about
+    // it now rather than after the run it was meant to record.
+    if record.is_some() && out.is_none() {
+        eprintln!(
+            "error: a run record needs an output directory: the manifest is written beside the \
+             report it records"
+        );
+        return EXIT_USAGE;
+    }
+    let revision = match record.map(revision_of) {
+        Some(Ok(revision)) => Some(revision),
+        Some(Err(message)) => {
+            eprintln!("error: {message}");
+            return EXIT_USAGE;
+        }
+        None => None,
+    };
     let tiers = robot_sim::fidelity::declared_tiers();
     let report = match robot_sim::fidelity::run_battery(&tiers) {
         Ok(report) => report,
@@ -245,11 +450,26 @@ pub fn fidelity(out: Option<&Path>) -> i32 {
         println!("  probe {}: {:?}", p.scenario, p.status);
     }
     if let Some(dir) = out {
-        match robot_sim::fidelity::write_report(dir, &report) {
-            Ok(path) => println!("  report: {}", path.display()),
+        let content = match robot_sim::fidelity::write_report_with_id(dir, &report) {
+            Ok((path, content)) => {
+                println!("  report: {}", path.display());
+                content
+            }
             Err(error) => {
                 eprintln!("error: {error}");
                 return EXIT_FAILURE;
+            }
+        };
+        if let (Some(record), Some(revision)) = (record, revision.as_ref()) {
+            match write_run_manifest(dir, &report, &content, record, revision) {
+                Ok(path) => {
+                    println!("  run manifest: {}", path.display());
+                    println!("  source revision: {revision}");
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    return EXIT_FAILURE;
+                }
             }
         }
     }
@@ -1036,6 +1256,261 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// The run record a test supplies, standing in for what an operator types.
+    /// Nothing here is discovered: that is the point (SPECS.md §13).
+    fn run_record<'a>(run_id: &'a str, source_revision: Option<&'a str>) -> RunRecord<'a> {
+        RunRecord {
+            run_id,
+            source_revision,
+            toolchain: "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+            host: "x86_64-unknown-linux-gnu",
+            environment_lock: "devenv.lock nixpkgs rev 6af962f6",
+            dependency_lock: "sha256:6ef1bed8 (Cargo.lock)",
+        }
+    }
+
+    fn read_manifest(dir: &Path) -> robot_artifacts::manifest::ArtifactManifest {
+        let text = std::fs::read_to_string(dir.join(RUN_MANIFEST_FILE)).unwrap();
+        ArtifactManifest::from_toml(&text).unwrap()
+    }
+
+    #[test]
+    fn a_fidelity_run_writes_a_manifest_naming_the_report_it_records() {
+        let dir = frame_dir("fidelity-manifest");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            fidelity(Some(&dir), Some(&run_record("run-fidelity-1", None))),
+            0
+        );
+
+        let manifest = read_manifest(&dir);
+        let report_bytes = std::fs::read(dir.join(robot_sim::fidelity::REPORT_FILE)).unwrap();
+        assert_eq!(manifest.schema_version, MANIFEST_SCHEMA_VERSION);
+        assert_eq!(manifest.kind, ArtifactKind::EvaluationReport);
+        assert_eq!(manifest.content, ContentId::of(&report_bytes));
+        assert_eq!(manifest.bytes, report_bytes.len() as u64);
+        // Derived from the report's own constant, not written out: the fidelity
+        // schema moved twice on 2026-11-29 (v8 to v9 to v10), and the claim here
+        // is that the manifest records *the report's* schema, not that the
+        // report is at any particular one.
+        assert_eq!(
+            manifest.content_schema_version,
+            SchemaVersion::new(
+                u16::try_from(robot_sim::fidelity::SCHEMA_VERSION).unwrap(),
+                0
+            )
+        );
+        assert_eq!(manifest.lineage.run_id, "run-fidelity-1");
+        assert!(manifest.lineage.inputs.is_empty());
+        assert_eq!(manifest.lineage.config, None);
+        assert_eq!(
+            manifest.environment.toolchain,
+            "rustc 1.99.1 (58cf8f9c3 2026-10-13)"
+        );
+        assert_eq!(manifest.environment.host, "x86_64-unknown-linux-gnu");
+        assert_eq!(
+            manifest.environment.environment_lock,
+            "devenv.lock nixpkgs rev 6af962f6"
+        );
+        assert_eq!(
+            manifest.environment.dependency_lock,
+            "sha256:6ef1bed8 (Cargo.lock)"
+        );
+        // The battery passed, so the report licenses simulation claims inside
+        // the analytic subset it names, and nothing more.
+        assert_eq!(manifest.evidence, EvidenceState::ReproducedInSim);
+        // Read back from the file, so an annotation key the TOML subset cannot
+        // round-trip fails here rather than vanishing quietly.
+        assert_eq!(
+            manifest.annotations,
+            vec![
+                (
+                    "robot-sim-battery".to_owned(),
+                    robot_sim::fidelity::BATTERY.to_owned()
+                ),
+                (
+                    "robot-sim-scope".to_owned(),
+                    robot_sim::fidelity::SCOPE.to_owned()
+                ),
+                ("robot-sim-tier-set".to_owned(), "declared".to_owned()),
+                ("robot-sim-production-pass".to_owned(), "true".to_owned()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_manifest_with_an_unwritable_annotation_key_leaves_the_directory_empty() {
+        // Nothing an operator types can reach this: every annotation key this
+        // command writes is a literal in `write_run_manifest`. The guard is
+        // therefore exercised at the function that writes, and what it
+        // guarantees is the absence of a file — a manifest `from_toml` would
+        // refuse must never be published beside the report (SPECS.md §13).
+        // The caller reports the `Err` as `EXIT_FAILURE`, which is what the
+        // run-manifest arm of `fidelity` does for every message from here.
+        let dir = frame_dir("fidelity-manifest-unwritable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut manifest = ArtifactManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            kind: ArtifactKind::EvaluationReport,
+            content: ContentId::of(b"report bytes"),
+            bytes: 12,
+            content_schema_version: SchemaVersion::new(1, 0),
+            lineage: Lineage {
+                inputs: Vec::new(),
+                config: None,
+                run_id: "run-unwritable".to_owned(),
+                held_out: Vec::new(),
+            },
+            environment: Environment {
+                source_revision: SourceRevision::determined("git:b4fe9bc").unwrap(),
+                environment_lock: "devenv.lock nixpkgs rev 6af962f6".to_owned(),
+                toolchain: "rustc 1.99.1 (58cf8f9c3 2026-10-13)".to_owned(),
+                host: "x86_64-unknown-linux-gnu".to_owned(),
+                dependency_lock: "sha256:6ef1bed8 (Cargo.lock)".to_owned(),
+            },
+            evidence: EvidenceState::ReproducedInSim,
+            annotations: vec![("robot-sim.battery".to_owned(), "analytic".to_owned())],
+        };
+        // The message is the library's refusal by variant, not a sentence this
+        // command invented, so the key it names is the key that was refused.
+        assert_eq!(
+            write_verified_manifest(&dir, &manifest),
+            Err(format!(
+                "run manifest cannot be written: {}",
+                robot_artifacts::manifest::ManifestError::UnwritableAnnotationKey {
+                    key: "robot-sim.battery".to_owned()
+                }
+            ))
+        );
+        assert!(
+            !dir.join(RUN_MANIFEST_FILE).exists(),
+            "a manifest that cannot be read back leaves no file behind"
+        );
+
+        // And the hyphen namespacing this command does use is admissible: the
+        // same manifest writes once the dot is a hyphen.
+        manifest.annotations = vec![("robot-sim-battery".to_owned(), "analytic".to_owned())];
+        assert_eq!(
+            write_verified_manifest(&dir, &manifest),
+            Ok(dir.join(RUN_MANIFEST_FILE))
+        );
+        assert!(dir.join(RUN_MANIFEST_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_with_no_revision_records_the_absence_and_its_reason() {
+        let dir = frame_dir("fidelity-manifest-no-revision");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            fidelity(Some(&dir), Some(&run_record("run-fidelity-2", None))),
+            0
+        );
+
+        let manifest = read_manifest(&dir);
+        // The exact state, not merely a non-empty field: a reader of this
+        // manifest can conclude the run is not reproducible from its revision,
+        // and why, and that promotion will refuse it.
+        assert_eq!(
+            manifest.environment.source_revision,
+            SourceRevision::not_recorded(NO_REVISION_SUPPLIED).unwrap()
+        );
+        assert_eq!(manifest.environment.source_revision.state(), "not-recorded");
+        assert_eq!(
+            manifest.environment.unnamed_field(),
+            Some("source_revision")
+        );
+        let text = std::fs::read_to_string(dir.join(RUN_MANIFEST_FILE)).unwrap();
+        assert!(
+            !text.contains("source_revision = "),
+            "no key may hold a placeholder revision:\n{text}"
+        );
+        let mut ledger = robot_artifacts::manifest::PromotionLedger::new();
+        assert!(ledger
+            .promote(
+                &manifest,
+                manifest.manifest_id().unwrap(),
+                None,
+                true,
+                EvidenceState::ReproducedInSim,
+                "attempt",
+            )
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_supplied_revision_is_recorded_as_determined_and_names_the_environment() {
+        let dir = frame_dir("fidelity-manifest-revision");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            fidelity(
+                Some(&dir),
+                Some(&run_record("run-fidelity-3", Some("git:b4fe9bc")))
+            ),
+            0
+        );
+
+        let manifest = read_manifest(&dir);
+        assert_eq!(
+            manifest.environment.source_revision,
+            SourceRevision::Determined("git:b4fe9bc".to_owned())
+        );
+        assert!(manifest.environment.is_named());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_unknown_placeholder_is_refused_before_the_battery_runs() {
+        let dir = frame_dir("fidelity-manifest-placeholder");
+        std::fs::create_dir_all(&dir).unwrap();
+        for text in ["unknown", "UNKNOWN", "  "] {
+            assert_eq!(
+                fidelity(Some(&dir), Some(&run_record("run-fidelity-4", Some(text)))),
+                EXIT_USAGE,
+                "{text:?} is not a revision"
+            );
+        }
+        // Refused before the run, so neither the report nor the manifest exists.
+        assert!(!dir.join(robot_sim::fidelity::REPORT_FILE).exists());
+        assert!(!dir.join(RUN_MANIFEST_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_record_without_an_output_directory_is_a_usage_error() {
+        assert_eq!(
+            fidelity(None, Some(&run_record("run-fidelity-5", None))),
+            EXIT_USAGE
+        );
+    }
+
+    #[test]
+    fn repeating_a_run_rewrites_the_same_manifest_and_a_changed_one_is_refused() {
+        let dir = frame_dir("fidelity-manifest-immutable");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            fidelity(Some(&dir), Some(&run_record("run-fidelity-6", None))),
+            0
+        );
+        let first = std::fs::read(dir.join(RUN_MANIFEST_FILE)).unwrap();
+        // The same run record writes the same bytes.
+        assert_eq!(
+            fidelity(Some(&dir), Some(&run_record("run-fidelity-6", None))),
+            0
+        );
+        assert_eq!(std::fs::read(dir.join(RUN_MANIFEST_FILE)).unwrap(), first);
+        // A different run record at the same path is refused, not overwritten:
+        // the manifest records which run produced the report beside it.
+        assert_eq!(
+            fidelity(Some(&dir), Some(&run_record("run-fidelity-7", None))),
+            EXIT_FAILURE
+        );
+        assert_eq!(std::fs::read(dir.join(RUN_MANIFEST_FILE)).unwrap(), first);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

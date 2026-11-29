@@ -220,7 +220,7 @@ repository.
 | [M-17](#m-17) | The ported integrators, passive forces and solver are not wired into the stepper | gap | [03](03-integrators.md), [05](05-passive-forces-and-actuators.md) |
 | [M-18](#m-18) | The implicit integrator cannot be reached without `M(q)`, which CRBA would supply | gap | [02](02-pure-dynamics-core.md), [03](03-integrators.md) |
 | [M-19](#m-19) | `rk4_step` cannot integrate a `Free` joint, the case that motivates it | gap | [03](03-integrators.md) |
-| [M-20](#m-20) | The fidelity battery has no contact, collision or constraint row | gap | [04](04-fidelity-loop.md) |
+| [M-20](#m-20) | The fidelity battery has no contact, collision or constraint row | gap (**fixed** 2026-11-28 by battery schema v8; the residual coverage gap it left is [M-30](#m-30), itself **fixed** 2026-11-29 by battery schema v9) | [04](04-fidelity-loop.md) |
 | [M-21](#m-21) | Fidelity knobs are compile-time constants | gap | [09](09-fidelity-tiers.md) |
 | [M-22](#m-22) | The GPU dense path is `f32` and capped at 6 degrees of freedom; the G1 needs 35 at `cond(M) ~ 1e5` | gap | [11](11-gpu-batched-backend.md), [12](12-cpu-gpu-agreement.md) |
 | [M-23](#m-23) | `solve_equality` refactorises `M` once per constraint row | cost | [06](06-equality-constraints-and-solver.md) |
@@ -230,6 +230,7 @@ repository.
 | [M-27](#m-27) | 15 of the G1's 33 colliders are dropped, and two boxes the model does not declare are fabricated | divergence (**resolved**) | [07](07-collision-pipeline.md) |
 | [M-28](#m-28) | The model's declared drive gains are generated defaults, and holding a posture with them says nothing about the robot | divergence | [05](05-passive-forces-and-actuators.md) |
 | [M-29](#m-29) | A contact row was built at the contact point on the *first* shape's surface, not midway between the surfaces, so a two-entity contact depended on entity order | defect (**fixed** 2026-11-28 by remedy 2; remedy 1, a canonical row order, **not taken and open**) | [07](07-collision-pipeline.md) |
+| [M-30](#m-30) | No fidelity-battery row reaches `World::build_rows`, so the battery cannot see the contact-row convention the stepper applies | gap (**fixed** 2026-11-29 by battery schema v9: `stepped_world_row_application_point` steps a one-sphere `World` and compares the `ContactIdentity` the stepper wrote against the midpoint-of-witnesses oracle, guarded by `the_stepped_world_row_is_the_midpoint_of_its_witnesses_at_both_declared_tiers`; the entry's falsifiability clause is held permanently by `the_stepped_world_row_fails_under_the_pre_m29_application_point`) | [04](04-fidelity-loop.md) |
 
 ### 1.5 Status after the 2026-11-01 corrections
 
@@ -327,17 +328,19 @@ that remain are named with what they need.
 | [M-17](#m-17) | **fixed** in the third pass | See 1.7.1 and 1.7.5. `robot sim multibody` now runs the corrected path by default |
 | [M-18](#m-18) | **fixed** | `crb`, `factor_m`, `solve_ld` |
 | [M-19](#m-19) | **fixed** | `CompositeState::rk4_step` with the Runge-Kutta-Munthe-Kaas correction, asserted higher order rather than merely better |
-| [M-20](#m-20) | **fixed** as the entry is worded, with a measured residual coverage gap | Battery schema v8 adds a plane force-balance, a friction-cone and a narrow-phase row (ADR 0008 amendment). None of the three reaches `World::build_rows`, so the battery abstained on the contact-point convention of [M-29](#m-29); see 1.8.2. The entry is not closed-and-forgotten |
+| [M-20](#m-20) | **fixed** | Battery schema v8 adds a plane force-balance, a friction-cone and a narrow-phase row (ADR 0008 amendment): the three rows the entry asked for exist. The residual coverage gap was separated as **[M-30](#m-30)** — no battery row reached `World::build_rows` — and M-30 is itself fixed by battery schema v9. Reconciled 2026-11-29; see 1.9 |
 | [M-21](#m-21) | **fixed** | `options::SimOptions` holds all seven knobs, rejects invalid values rather than clamping, and records every knob for a run record. `CcdConfig` is threaded through the narrow phase |
 | [M-22](#m-22) | **open** | See 1.6.2 |
 | [M-23](#m-23) | **fixed** | `cholesky_factor` / `cholesky_substitute`, one factorisation per solve |
 | [M-24](#m-24) | **fixed** | One factorisation plus `nv` back-substitutions |
 
-Entries [M-25](#m-25) to [M-29](#m-29) postdate both this table and the one in
+Entries [M-25](#m-25) to [M-30](#m-30) postdate both this table and the one in
 1.5, so neither table has a row for them and adding one to a superseded table
 would misdate it. Their state is carried in the entry itself and in the pass
-section that changed it: §1.7.6 for M-25 and M-26, and **§1.8 for M-29, which is
-fixed by the second of its two remedies and open on the first**.
+section that changed it: §1.7.6 for M-25 and M-26, **§1.8 for M-29, which is
+fixed by the second of its two remedies and open on the first**, and §1.9 for
+M-30, which was separated there and is **fixed** by battery schema v9 on the
+same day; its entry records the evidence.
 
 #### 1.6.1 What M-17 needs
 
@@ -688,8 +691,11 @@ and the step files now say so.
 
 All 20 cells of the fidelity battery are bitwise identical before and after,
 the three contact rows included, and the reason is that none of the three
-reaches `World::build_rows`. This is recorded in full under [M-20](#m-20),
-because it is that entry's gap rather than this change's result. Two points
+reaches `World::build_rows`. This is recorded in full under [M-30](#m-30),
+which is the entry that owns it; [M-20](#m-20), which asked only for contact,
+collision and constraint rows, is satisfied by the three rows existing
+(reconciled 2026-11-29, §1.9). It is a gap in the battery rather than a result
+of this change. Two points
 belong here. First, 20 unchanged cells are **not** a vindication of this change:
 the battery could not see the convention it moved. Second, the implementing unit
 deliberately did **not** move those checks' idealised contact points — in
@@ -706,6 +712,65 @@ Nothing changed about the joint-limit formulation: the posture shifted enough
 that a different set of joints sits inside its limit margin. Any future change
 to a contact convention should expect its before-and-after to include the limit
 rows, the row count and the posture, not only the contact forces.
+
+---
+
+### 1.9 Reconciliation, 2026-11-29: M-20 is fixed, and the residual is M-30
+
+This section records no new measurement and no new implementation. It settles a
+disagreement between three records about whether [M-20](#m-20) was open or
+closed, found by a step 09 checklist pass: [09](09-fidelity-tiers.md) said
+closed, `robot-sim/src/fidelity.rs` said open, and §1.6 of this appendix said
+"fixed as the entry is worded, with a measured residual coverage gap". Three
+records each defensible alone and contradictory together is worse than any one
+of them, and an implementation unit was blocked on which to believe.
+
+**M-20 is fixed.** The battery has the three contact, collision and constraint
+rows the entry asked for (`plane_normal_force_balance`, `friction_cone_bound`,
+`narrowphase_depth`, schema v8). The residual was separated as
+**[M-30](#m-30)**: no battery row reached `World::build_rows`, so the battery
+could not see the contact-row convention the stepper applies, and the 20
+unchanged cells across the [M-29](#m-29) change are a statement about the
+battery's coverage rather than evidence about that change. **M-30 is itself
+fixed, 2026-11-29, by battery schema v9**: `stepped_world_row_application_point`
+steps a one-sphere `World` and compares the contact row the stepper built
+against a midpoint-of-witnesses oracle.
+
+That paragraph is the wording all records of this question now carry, verbatim.
+Its last sentence was added later the same day, when schema v9 landed; the
+sentences before it are unchanged in substance, with the residual's state words
+moved to the past tense they now need.
+
+Why fixed rather than open, and why not "fixed with an unnamed residual":
+
+- M-20's register row is a statement of fact about what the battery contains —
+  "has no contact, collision or constraint row". That fact stopped being true at
+  schema v8. An entry held open on text that is false is an entry a reader
+  cannot work from: it describes a battery that does not exist, and the obvious
+  response to it is to add rows that are already there.
+- The residual is a different gap with a different fix. "The battery has no
+  contact row" is closed by writing a contact row; "no battery row reaches
+  `World::build_rows`" is closed by writing a row that steps a `World`. Carrying
+  both in one register row is precisely what let each of the three records quote
+  one half of it and read as contradicting the others.
+- A residual with no identifier is a residual nobody schedules. M-30 is the next
+  free number in the register and is an implementation task against step 04, so
+  it is routed by section 4's "all others" rule and opens no Appendix B
+  question: nothing about it is a decision.
+- The §1.6 position was taken on the reasoning that silently reversing a
+  recorded state is worse than recording the residual. That reasoning is
+  endorsed, not overturned: nothing here flips `fixed` to `open`. What it adds
+  is that recording the residual inside the fixed entry was not enough, because
+  a residual without its own row cannot be cited, and three records then cited
+  the same row for opposite states.
+
+What this section decided was **not** about the battery's schema, tiers or
+tolerances, and not about `fidelity.rs`. The one record it left out of
+agreement was the doc comments on `plane_normal_force_balance` and
+`narrowphase_depth`, which read "M-20 stays open": correcting a comment is a
+code change and needed its own unit. That unit was the schema-v9 change later
+the same day, and those comments now record the v8 and v9 state instead, so no
+record of this question is left disagreeing.
 
 ## 2. Entries
 
@@ -1473,9 +1538,21 @@ which M-29 does not move. **No row in the battery reaches
 `World::build_rows`**, which is where the convention lives and where every
 simulated contact row is built. The battery therefore abstained: it neither
 vindicated nor condemned the change, and a report of 20 unchanged cells is not
-evidence about it. The residual gap is a row that steps a `World` and reads the
-contact row the stepper actually built; until there is one, this entry is fixed
-as worded and is not evidence that the contact path is covered.
+evidence about it.
+
+**State, reconciled 2026-11-29 (§1.9).** **M-20 is fixed.** The battery has the
+three contact, collision and constraint rows the entry asked for
+(`plane_normal_force_balance`, `friction_cone_bound`, `narrowphase_depth`,
+schema v8). The residual was separated as **[M-30](#m-30)**: no battery row
+reached `World::build_rows`, so the battery could not see the contact-row
+convention the stepper applies, and the 20 unchanged cells across the
+[M-29](#m-29) change are a statement about the battery's coverage rather than
+evidence about that change. **M-30 is itself fixed, 2026-11-29, by battery
+schema v9**: `stepped_world_row_application_point` steps a one-sphere `World`
+and compares the contact row the stepper built against a midpoint-of-witnesses
+oracle. Nothing in *this* entry is evidence that the contact *path* is covered;
+that claim belongs to M-30, and it is M-30's own entry that carries the
+measurements for it.
 
 ### M-21
 
@@ -1893,6 +1970,130 @@ between it and the plane**. That is correct, and
 `collision::tests::a_plane_sample_contact_is_the_midpoint_of_its_two_witnesses`
 asserts it.
 
+### M-30
+
+**No fidelity-battery row reaches `World::build_rows`, so the battery cannot
+see the contact-row convention the stepper applies.** Severity: **gap**
+(**fixed** 2026-11-29 by battery schema v9; see **State** at the end of this
+entry). Owning step: [04](04-fidelity-loop.md).
+
+This is the residual left by [M-20](#m-20) and separated from it on 2026-11-29
+(§1.9). M-20 asked for contact, collision and constraint rows and schema v8
+supplied three; this entry is the narrower claim that none of the three
+exercises the path a simulated contact row is actually built on. It was
+satisfied the same day by schema v9, which adds one row that does.
+
+What the three v8 rows did instead. `plane_normal_force_balance` and
+`friction_cone_bound` call `solver::contact_rows` **directly**, on a hand-written
+scenario whose own origin *is* the contact point, with no second surface and so
+no witnesses; `narrowphase_depth` is geometry only and reads `Contact::depth`.
+Evidence: **code_inspected**. Nothing between the narrow phase and the solver —
+contact detection, the pair filter and class parameters, the contact-point
+convention, the `contact_slots` budget and its dropped-contact count, the
+per-row identity record — is on any battery row's path.
+
+What makes this measurable rather than a matter of taste. The [M-29](#m-29)
+change moved the contact point of every contact row the stepper builds, and the
+implementing unit measured all 20 cells of the schema-v8 battery as bitwise
+identical before and after (§1.8.2; that measurement is that unit's, taken one
+run each on its own host, and is not promoted beyond the state §1.3 assigns it).
+A battery whose cells are invariant under a change to the convention every one
+of its contact rows is supposed to be about is not covering that convention.
+Twenty unchanged cells were therefore not a vindication of M-29 and would not be
+a vindication of the next such change either.
+
+Why this is not M-20 restated. M-20 is closed by rows existing; this is closed
+by a row *stepping a world*. The two have different fixes, and holding them in
+one register row is what let [09](09-fidelity-tiers.md), `fidelity.rs` and
+§1.6 of this appendix each cite the same entry for a different state.
+
+**What would close it, in implementable terms** (kept as recorded before the
+fix; the **State** paragraphs below record how each item is met). A battery
+check that:
+
+1. builds a `World` from a fixture under declared `SimOptions` — the smallest
+   sufficient one is a single collision shape resting on the ground plane, not
+   the G1 — and **steps it**, so that contact detection and `World::build_rows`
+   both run;
+2. reads back the contact row the stepper built, not a row the check assembled:
+   the row's application point and the normal's lever arm about the body's
+   centre of mass, from the per-row identity record (`ContextIdentity`'s
+   `point`, `witness_a`, `witness_b`) and the step report;
+3. compares them against a hand-derived oracle in step 04's sense — for a sphere
+   of radius `r` resting on a plane, the application point is the midpoint of
+   the two witnesses, which is `depth/2` above the shape's lowest point and
+   `depth/2` below the plane, with the total normal force `m g` at rest;
+4. carries tier-indexed tolerances and a schema bump like every other row, with
+   the ADR 0008 amendment that adding a row requires.
+
+The acceptance condition, stated so it cannot be satisfied by a row that would
+have abstained again: **the recorded cell must change beyond its own tolerance
+when the contact point is moved back to the pre-M-29 convention** — that is,
+substituting `point_a` for `Contact::point()` in `World::build_rows` must make
+the new row fail. A row whose only oracle is the total normal force `m g` does
+**not** close this entry, because `m g` is invariant under any choice of
+application point; the quantity under test has to be the point or the lever arm.
+A check that can be falsified by the convention it is about is the whole of what
+is missing.
+
+This is an implementation task against step 04, not a decision, so it is routed
+by section 4's "all others" rule and opens no Appendix B question.
+
+**State: fixed 2026-11-29 by battery schema v9.** At that change the battery
+moved to `shared-analytic-v9` with `SCHEMA_VERSION = 9` and eleven checks, and
+the v9 reader refused v5 to v8 reports (ADR
+[0008](../../../docs/decisions/0008-fidelity-report-schema.md), "Amendment:
+schema v9"). The current schema version is **10**, whose reader refuses v5 to
+v9; v10 moved no check, no tolerance and no horizon and kept the battery
+identifier `shared-analytic-v9`, so nothing in this entry is affected by it.
+The new check `stepped_world_row_application_point`, system
+`sphere_on_ground_stepped_world`, satisfies all four numbered requirements
+above: it builds a one-sphere `World` (radius 0.125 m, mass 2.0 kg, plane at
+0.25 m, released with the sphere's lowest point exactly on the plane, every
+length binary-exact) under declared `SimOptions`, **steps it**, and compares
+the stepper's own `ContactIdentity` record — `witness_a`, `witness_b`, `point`,
+and the normal's lever arm about the centre of mass — against the hand-derived
+midpoint oracle, reading `q` before each step because `build_rows` builds rows
+at the state the step starts from. The tolerance is 1e-12 m at both declared
+tiers, through the existing `series_tolerance` mechanism; the equality at the
+two tiers is derived, not assumed, because the compared relation is a geometric
+identity whose error floor is rounding (below 1e-15 m: sixteen operations on
+lengths of order 0.375 m, whose ULP is 5.6e-17 m) and does not scale with `dt`,
+and the tolerance sits eight orders below the quantity under test (`depth/2` =
+1.88e-4 m at rest).
+
+The entry's clause about `m g` is honoured: the weight balance of the same
+fixture is asserted in the row's **test**, not in the archival cell, because
+`m g` is invariant under the choice of application point. A run that never
+reaches the plane reports `NaN`, not 0.0, so the abstention this entry was
+written about cannot be recorded as a pass.
+
+Measured cells: exactly 0.0 at the `reference` and `coarse` tiers, and 1.4e-17 m
+at a deliberately gross 200 ms tier. The acceptance condition was demonstrated
+rather than asserted: substituting `point_a` for `Contact::point()` at both
+sites in `World::build_rows`, in a scratch copy of the tree, moves the cell to
+**1.8924957937507814e-4 m** (reference) and **1.890059110141451e-4 m**
+(coarse) — failing at both tiers by 1.89e8 times its own tolerance — while the
+other twenty cells stay bitwise identical, and the weight check **passes**
+under the same substitution, which is this entry's `m g` clause confirmed by
+experiment. The repository's `world.rs` was not touched. The permanent in-tree
+guard is
+`the_stepped_world_row_fails_under_the_pre_m29_application_point`, which feeds
+the row's own comparison the `ContactIdentity::witness_a` that *is* the
+`point_a` the pre-M-29 builder passed and asserts it misses the midpoint by
+exactly `depth/2` to 1e-18; the row itself is guarded by
+`the_stepped_world_row_is_the_midpoint_of_its_witnesses_at_both_declared_tiers`.
+Evidence: **code_inspected** for what the row covers, and the cells above are
+the implementing unit's own measurements, one run each on its host (dev profile,
+13th Gen Intel i5-1334U), held at the state §1.3 assigns such numbers and not
+promoted.
+
+What this does not claim. The fixture is one sphere on a plane, not the G1:
+`fidelity::SCOPE` is still `analytic-subset` and the `[[contact]]` rows still
+report G1 contact as not measured. What is now covered is the contact-point
+convention and the per-row identity record on the path `World::step` takes, at
+the two declared tiers.
+
 ## 3. Cross-cutting observations
 
 Three patterns run through the entries above and are worth stating once rather
@@ -1904,7 +2105,11 @@ Of 24 entries, eleven (M-04 to M-12, M-16, M-20) are in contact, collision or
 the constraint path, and one more (M-15) is the pipeline that feeds it. This
 matches what `docs/example-system-mapping.md` §2.4 says of itself — "the area
 the example treats most fully, and the one where this repository is weakest" —
-and it is also the region with no archival oracle coverage ([M-20](#m-20)). The
+and it is also the region with no archival oracle coverage ([M-20](#m-20); as
+of schema v8 the battery has three contact and collision rows, so what remains
+of that observation was [M-30](#m-30) — none of those three steps a `World` —
+and schema v9 adds the one row that does, so the battery now reaches the
+stepper's contact path as well as the contact rows M-20 asked for). The
 ordering suggested by that coincidence is to extend the battery before, or
 alongside, fixing the entries, so that each fix is measured rather than asserted.
 

@@ -236,6 +236,32 @@ yields a schema-valid transition with a finite registry reward, widths
 match the 29-drive action space, and the update genuinely moves the policy
 parameters.
 
+**The actor on this path no longer reads privileged state.** §9.2 requires
+that "exported actors must pass an observation audit proving no privileged
+inputs remain". `robot-tasks` declared the audit (`actor_audit`) and marks
+`base_linear_velocity` and `base_height` privileged in every task — an IMU
+measures neither — but nothing invoked it, and this test used to size
+*both* networks at `HumanoidEnv::observation_width()`, the full width. The
+actor was therefore trained on both entries; run against the actor it
+actually built, the audit failed with
+`["base_linear_velocity", "base_height"]`. The path now collects through
+`robot_tasks::env::DeployableEnv`, which projects the observation onto the
+deployable entries and runs the audit where that projection is built, and
+`the_actor_of_the_humanoid_training_path_reads_no_privileged_entry` runs
+`actor_audit` against the name set derived from the policy network's own
+`input_width()` — not a hand-written list — while asserting that the two
+entries are still *declared* privileged, since relabelling them would be a
+worse defect than the one being fixed.
+
+**The critic is not yet asymmetric, and that is the residue.** §9.2 permits
+a critic that reads simulator-only state; `DeployableEnv::inner()` still
+offers the full observation, but `PpoAgent` carries one observation per
+transition and feeds it to both networks, so on this path the value
+network is sized at the actor's width too. A genuine asymmetric critic
+needs a second, wider critic observation in `PpoAgent` and in
+`robot_types::transition::Transition`; neither change was made here, and
+no result depends on it, because nothing humanoid is trained.
+
 **Nothing humanoid is trained.** Two smoke-scale iterations verify the
 seams; a policy that stands is a compute-scale run (hours of CPU at the
 rollout tier, or the GPU-batched backend `SIMULATION_SPECS.md` targets)
@@ -251,9 +277,43 @@ state (networks, log-std, both Adam moment sets, normalizer, config, counters,
 RNG, parameter groups) plus a `manifest.toml` written last as the commit point.
 The current schema is version 2 (ADR 0007); version-1 checkpoints are rejected.
 
-- `save(dir, &agent, &rng)` records the source revision as `"unknown"`.
-- `save_with_metadata(dir, &agent, &rng, Some(revision))` records a caller-supplied revision. An empty revision is rejected before anything is written.
-- `load(dir)` returns `(PpoAgent, Rng)`. `load_with_metadata(dir)` also returns a `CheckpointMetadata` with the recorded `source_revision`. Manifests written before the field existed report `"unknown"`.
+- `save(dir, &agent, &rng)` takes no revision, so it records
+  `SourceRevision::NotRecorded` with that as the reason. It used to write the
+  string `"unknown"`.
+- `save_with_metadata(dir, &agent, &rng, &revision)` takes a
+  `robot_artifacts::manifest::SourceRevision` — a state, not an optional
+  string — so a caller with nothing to record chooses between a stated reason
+  and `Absent` at the call site. A blank or `"unknown"` revision is now
+  unrepresentable rather than refused on the way out:
+  `SourceRevision::determined` refuses it when the state is built.
+- `load(dir)` returns `(PpoAgent, Rng)`. `load_with_metadata(dir)` also returns
+  a `CheckpointMetadata` whose `source_revision` is one of the three states.
+
+### Source revision is a state, not a string
+
+SPECS.md §13 requires every run to record its source revision. This manifest
+held it as a `String` that defaulted to `"unknown"` — a value that read
+identically whether the revision could not be determined, was deliberately not
+recorded, or was simply never supplied. It is now the same three-state
+`SourceRevision` `robot_artifacts::manifest::Environment` uses, written as one
+key per state, so no key can hold a placeholder:
+
+| State | In `manifest.toml` | Written by |
+| --- | --- | --- |
+| `Determined(rev)` | `source_revision = "<rev>"` | `save_with_metadata` with a revision |
+| `NotRecorded { reason }` | `source_revision_not_recorded = "<reason>"` | `save`, naming itself as the entry point that takes none |
+| `Absent` | neither key | nothing — it is what a manifest written before the field existed reads as |
+
+Nothing here determines a revision: ADR 0003's dependency closure admits no
+process launch for `git` and this crate reads no environment variable or
+lockfile, so a revision arrives from the caller or an absence is recorded as an
+absence. A manifest still carrying `source_revision = "unknown"` is refused by
+name (`CheckpointError::Manifest` quoting
+`ManifestError::PlaceholderSourceRevision`) rather than read as any of the
+three, and so is a manifest naming both keys at once. The chunk format is
+unchanged, and a determined revision still uses the key it always used, so the
+manifest stays at schema version 2; **ADR 0007 item 7 still describes the
+`"unknown"` default and needs the records change this did not make.**
 
 Loading is all-or-nothing. Every chunk is checked against its manifest digest and schema, and the policy and value topologies are checked against the observation width and the scalar value output. Parameter-group tables are checked against their networks. The agent is built only after all checks pass. `save` refuses to overwrite an existing manifest. The generation counter lives in the `counters` chunk, not the manifest.
 
@@ -271,8 +331,9 @@ checked again on save, and re-validated on load.
 
 ## Testing
 
-`cargo test -p robot-learn`: 92 library tests plus the
-`humanoid_training_path` integration test (one of the 92, `child_process_reads_checkpoint`, is a helper that only does work when spawned by `checkpoint_is_loaded_by_a_separate_process`). They cover: every gradient (backprop through `Mlp`, the Gaussian policy's log-probability with respect to both mean and log-std) checked against central finite differences; Adam checked against a convex quadratic; GAE checked against a hand-computed trajectory, the truncation/termination distinction, and the cross-episode bootstrap case above; the rollout buffer's capacity-exhaustion and schema-rejection paths; the
+`cargo test -p robot-learn`: 94 library tests plus the two
+`humanoid_training_path` integration tests — the smoke-scale PPO path and
+the §9.2 privileged-input audit over the actor it builds (one of the 94, `child_process_reads_checkpoint`, is a helper that only does work when spawned by `checkpoint_is_loaded_by_a_separate_process`). They cover: every gradient (backprop through `Mlp`, the Gaussian policy's log-probability with respect to both mean and log-std) checked against central finite differences; Adam checked against a convex quadratic; GAE checked against a hand-computed trajectory, the truncation/termination distinction, and the cross-episode bootstrap case above; the rollout buffer's capacity-exhaustion and schema-rejection paths; the
 capacity accounting above (`every_refused_push_is_counted_so_a_truncated_rollout_is_visible`,
 `capacity_counters_survive_a_clear_and_exclude_schema_rejections`,
 `a_fresh_buffer_reports_no_capacity_loss`,
@@ -287,4 +348,4 @@ that something went wrong, `a_rollout_that_fits_its_buffer_reports_every_request
 and `collect_rollout_stops_cleanly_at_buffer_capacity`, which now also
 asserts `RolloutStop::CapacityExhausted { capacity: 10 }` and the one
 counted refusal); the ring, sampler and
-sum-tree tests described above; the checkpoint round trip, the resumed-training bit-equivalence test, the separate-process load, and the rejection tests for schema version, missing chunk, swapped digest, corrupt chunk, truncated manifest and topology mismatch; parameter-group round trip and out-of-bounds rejection on load; a PPO update in which a frozen policy group stays bit-identical while unfrozen parameters change; invalid group tables leaving the agent unchanged; and the two PPO-level tests described above. `GaussianPolicy`'s deterministic trait action and allocation-free sampled action are checked against their existing reference paths. `robot-nn` adds mask tests for `Mlp::frozen_mask`.
+sum-tree tests described above; the checkpoint round trip, the resumed-training bit-equivalence test, the separate-process load, and the rejection tests for schema version, missing chunk, swapped digest, corrupt chunk, truncated manifest and topology mismatch; the three revision states — that `save` writes its stated reason and no `source_revision` key, that a manifest naming neither key loads as `Absent` rather than as `"unknown"`, and that the `"unknown"` placeholder and both keys at once are each refused by name (`a_manifest_naming_no_revision_key_loads_as_absent_rather_than_unknown`, `a_manifest_carrying_the_unknown_placeholder_is_refused_by_name`, `a_manifest_naming_both_revision_keys_is_refused_as_a_contradiction`); parameter-group round trip and out-of-bounds rejection on load; a PPO update in which a frozen policy group stays bit-identical while unfrozen parameters change; invalid group tables leaving the agent unchanged; and the two PPO-level tests described above. `GaussianPolicy`'s deterministic trait action and allocation-free sampled action are checked against their existing reference paths. `robot-nn` adds mask tests for `Mlp::frozen_mask`.

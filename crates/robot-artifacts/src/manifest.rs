@@ -351,7 +351,43 @@ pub struct ArtifactManifest {
     /// Evidence state of the claims this artifact carries.
     pub evidence: EvidenceState,
     /// Free-form, namespaced annotations preserved across a round trip.
+    ///
+    /// Each key MUST be a bare key as [`is_bare_annotation_key`] defines it,
+    /// because an annotation key becomes a TOML key on disk and only a bare key
+    /// survives the trip back. The field stays public for construction, so the
+    /// invariant is checked rather than assumed: build an entry through
+    /// [`ArtifactManifest::set_annotation`], which refuses an unwritable key at
+    /// the call site, or ask [`ArtifactManifest::unwritable_annotation_key`]
+    /// before writing. A key that got past both never reaches a file —
+    /// [`ArtifactManifest::to_toml`] refuses to serialize it — and one already
+    /// on disk, written by an older build or by hand, is refused on read by
+    /// [`ManifestError::UnreadableAnnotation`] rather than dropped.
     pub annotations: Vec<(String, String)>,
+}
+
+/// Whether `key` is a bare key this crate's TOML subset writes and reads back.
+///
+/// An annotation key is written verbatim as a TOML key, so the admissible set
+/// is not a matter of taste: it is exactly what the reader accepts as one key.
+/// `crate::toml`'s `bare_key` consumes a non-empty run of ASCII alphanumerics,
+/// `_` and `-`, refuses a leading `"` as the unsupported `quoted key`
+/// construct, and treats `.` as the separator between the keys of a dotted
+/// path — so `robot-sim.battery` is read back as a *table* `robot-sim`
+/// containing `battery`, not as one annotation named `robot-sim.battery`.
+/// Anything else (a space, a quote, a non-ASCII byte, the empty key) ends the
+/// key where the reader would stop and leaves the rest as syntax it refuses.
+///
+/// This is the "validation before access" of SPECS.md Section 7.5 applied to
+/// the writer: a manifest is also untrusted input when it is read back
+/// (Section 13), and a record that cannot be read back is not a run record.
+/// The test `the_admissible_annotation_key_is_exactly_what_the_reader_accepts`
+/// derives the agreement from the reader rather than restating the rule.
+#[must_use]
+pub fn is_bare_annotation_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
 /// Why a manifest was rejected.
@@ -408,6 +444,29 @@ pub enum ManifestError {
         /// The field name.
         field: String,
     },
+    /// An annotation key cannot be written and read back by this TOML subset.
+    ///
+    /// Refused where the key is supplied, so the caller learns it at the call
+    /// site that chose the key rather than from an annotation that is missing
+    /// two function calls later. See [`is_bare_annotation_key`].
+    UnwritableAnnotationKey {
+        /// The key that was supplied.
+        key: String,
+    },
+    /// An `[annotations]` entry on disk was not a string.
+    ///
+    /// The read-side counterpart of
+    /// [`ManifestError::UnwritableAnnotationKey`]: a dotted key written by an
+    /// older build (or by hand) parses as a nested table, so the entry is
+    /// refused by name instead of being filtered out of the annotations a
+    /// reader gets back.
+    UnreadableAnnotation {
+        /// The key as the reader saw it — for a dotted key, the part before
+        /// the first `.`, which is the table the rest ended up inside.
+        key: String,
+        /// What the entry held instead of a string.
+        found: &'static str,
+    },
 }
 
 impl fmt::Display for ManifestError {
@@ -441,6 +500,16 @@ impl fmt::Display for ManifestError {
                 write!(f, "manifest version {found}, this build reads {reader}")
             }
             Self::UnknownField { field } => write!(f, "unknown manifest field {field:?}"),
+            Self::UnwritableAnnotationKey { key } => write!(
+                f,
+                "annotation key {key:?} is not a bare key ([A-Za-z0-9_-]+); the manifest TOML \
+                 subset would not read it back as this key"
+            ),
+            Self::UnreadableAnnotation { key, found } => write!(
+                f,
+                "annotation {key:?} is a {found}, expected a string; a dotted annotation key \
+                 reads back as a nested table rather than as the key it was written under"
+            ),
         }
     }
 }
@@ -490,9 +559,65 @@ fn read_source_revision(env: &Table) -> Result<SourceRevision, ManifestError> {
 }
 
 impl ArtifactManifest {
-    /// Serializes to the manifest TOML subset.
+    /// Sets an annotation, refusing a key that could not be read back.
+    ///
+    /// This is where an annotation key is supposed to enter a manifest: the
+    /// refusal happens at the call site that chose the key, naming the key,
+    /// rather than surfacing as an annotation missing from a later
+    /// [`ArtifactManifest::from_toml`]. An existing entry with the same key is
+    /// replaced in place, so the annotation order a round trip preserves is the
+    /// order the keys were first set in.
+    pub fn set_annotation(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<(), ManifestError> {
+        let key = key.into();
+        if !is_bare_annotation_key(&key) {
+            return Err(ManifestError::UnwritableAnnotationKey { key });
+        }
+        let value = value.into();
+        match self.annotations.iter_mut().find(|(k, _)| *k == key) {
+            Some(entry) => entry.1 = value,
+            None => self.annotations.push((key, value)),
+        }
+        Ok(())
+    }
+
+    /// The first annotation key [`to_toml`](Self::to_toml) could not write
+    /// readably, if any.
+    ///
+    /// The same shape as [`Environment::unnamed_field`]: a check a caller that
+    /// built `annotations` by field assignment can run before writing, instead
+    /// of discovering the problem from a manifest it cannot read back.
     #[must_use]
-    pub fn to_toml(&self) -> String {
+    pub fn unwritable_annotation_key(&self) -> Option<&str> {
+        self.annotations
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .find(|k| !is_bare_annotation_key(k))
+    }
+
+    /// Serializes to the manifest TOML subset, refusing a manifest this crate
+    /// could not read back.
+    ///
+    /// An annotation whose key is not a bare key ([`is_bare_annotation_key`])
+    /// is [`ManifestError::UnwritableAnnotationKey`] here, naming the key, as
+    /// it is in [`ArtifactManifest::set_annotation`]. The two are one refusal
+    /// at the two ways a key gets in: the setter catches the call site that
+    /// chose the key, and this catches an `annotations` field assigned
+    /// directly, so a manifest [`ArtifactManifest::from_toml`] would refuse
+    /// cannot be written at all rather than be published and found unreadable
+    /// later. That is SPECS.md Section 7.5's "validation before access" applied
+    /// to the writer of a record Section 13 requires to stay readable.
+    /// [`ArtifactManifest::unwritable_annotation_key`] answers the same
+    /// question without building the text.
+    pub fn to_toml(&self) -> Result<String, ManifestError> {
+        if let Some(key) = self.unwritable_annotation_key() {
+            return Err(ManifestError::UnwritableAnnotationKey {
+                key: key.to_owned(),
+            });
+        }
         let mut root = Table::new();
         root.insert(
             "schema_version",
@@ -575,7 +700,7 @@ impl ArtifactManifest {
             root.insert("annotations", Value::Table(annotations));
         }
 
-        toml::to_string(&root)
+        Ok(toml::to_string(&root))
     }
 
     /// Parses a manifest, rejecting unknown core fields.
@@ -673,16 +798,24 @@ impl ArtifactManifest {
             }
             None => None,
         };
-        let held_out = lineage_table
-            .get("held_out")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|i| i.as_str().map(str::to_owned))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        // Absent `held_out` is an empty exclusion list; a `held_out` of the
+        // wrong type, or one entry of the wrong type, is refused by key rather
+        // than filtered away. SPECS.md Section 9.7.2 item 3 wants held-out
+        // exclusion tested, and a silently shortened exclusion list is a
+        // manifest that understates what it excluded.
+        let mut held_out = Vec::new();
+        if lineage_table.get("held_out").is_some() {
+            for item in lineage_table.require_array("held_out")? {
+                let text = item.as_str().ok_or_else(|| {
+                    ManifestError::Toml(TomlError::WrongType {
+                        key: "lineage.held_out".to_owned(),
+                        expected: "string",
+                        found: item.type_name(),
+                    })
+                })?;
+                held_out.push(text.to_owned());
+            }
+        }
 
         let env_table = root.require_table("environment")?;
         let environment = Environment {
@@ -702,15 +835,24 @@ impl ArtifactManifest {
             return Err(ManifestError::UnnamedEnvironment { field });
         }
 
-        let annotations = root
-            .get("annotations")
-            .and_then(Value::as_table)
-            .map(|t| {
-                t.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.to_owned(), s.to_owned())))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        // No `[annotations]` table is no annotations; one that is not a table,
+        // or one entry that is not a string, is refused by name. Dropping such
+        // an entry is how a dotted annotation key used to vanish: the writer
+        // emitted `robot-sim.battery = "…"`, the reader parsed a nested table
+        // `robot-sim`, and the filter below discarded it with an `Ok` on both
+        // sides (SPECS.md Section 7.5, validation before access).
+        let mut annotations = Vec::new();
+        if root.get("annotations").is_some() {
+            for (key, value) in root.require_table("annotations")?.iter() {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| ManifestError::UnreadableAnnotation {
+                        key: key.to_owned(),
+                        found: value.type_name(),
+                    })?;
+                annotations.push((key.to_owned(), text.to_owned()));
+            }
+        }
 
         Ok(Self {
             schema_version,
@@ -731,9 +873,13 @@ impl ArtifactManifest {
     }
 
     /// The manifest's own identity, over its serialized form.
-    #[must_use]
-    pub fn manifest_id(&self) -> ContentId {
-        ContentId::of(self.to_toml().as_bytes())
+    ///
+    /// Fallible for the one reason [`to_toml`](Self::to_toml) is: a manifest
+    /// that cannot be written readably has no serialized form to be the
+    /// identity of, and a promotion recorded against a digest of bytes nothing
+    /// will ever read is a worse record than a refusal.
+    pub fn manifest_id(&self) -> Result<ContentId, ManifestError> {
+        Ok(ContentId::of(self.to_toml()?.as_bytes()))
     }
 }
 
@@ -956,10 +1102,244 @@ mod tests {
     #[test]
     fn manifests_round_trip_through_toml() {
         let m = manifest(ArtifactKind::PolicyBundle, EvidenceState::ReproducedInSim);
-        let text = m.to_toml();
+        let text = m.to_toml().unwrap();
         let back = ArtifactManifest::from_toml(&text).unwrap();
         assert_eq!(back, m, "round trip changed the manifest:\n{text}");
-        assert_eq!(m.manifest_id(), back.manifest_id());
+        assert_eq!(m.manifest_id().unwrap(), back.manifest_id().unwrap());
+    }
+
+    #[test]
+    fn a_dotted_annotation_key_is_refused_where_it_is_set_not_lost_on_read() {
+        // The defect: `to_toml` wrote `robot-sim.battery = "…"` verbatim, the
+        // subset read `.` as the table separator, and `from_toml` returned an
+        // empty annotation list with `Ok` on both calls.
+        let mut m = manifest(ArtifactKind::Episode, EvidenceState::Unverified);
+        assert_eq!(
+            m.set_annotation("robot-sim.battery", "b-001"),
+            Err(ManifestError::UnwritableAnnotationKey {
+                key: "robot-sim.battery".to_owned()
+            }),
+            "the refusal belongs at the call site that chose the key"
+        );
+        assert_eq!(
+            m.annotations,
+            vec![("operator".to_owned(), "freya".to_owned())],
+            "a refused annotation is not half-set"
+        );
+
+        // And a manifest that was built by field assignment, as the one that
+        // hit this was, says so before it is written.
+        m.annotations
+            .push(("robot-sim.battery".to_owned(), "b-001".to_owned()));
+        assert_eq!(
+            m.unwritable_annotation_key(),
+            Some("robot-sim.battery"),
+            "the check must name the offending key"
+        );
+
+        // What the old writer put on disk is still refused on read, so a
+        // manifest written by that build, or by hand, is not silently
+        // shortened. The line is injected rather than serialized, because
+        // `to_toml` no longer writes it (see
+        // `an_unwritable_annotation_key_cannot_be_serialized_at_all`).
+        let text = manifest(ArtifactKind::Episode, EvidenceState::Unverified)
+            .to_toml()
+            .unwrap()
+            .replace(
+                "operator = \"freya\"",
+                "operator = \"freya\"\nrobot-sim.battery = \"b-001\"",
+            );
+        assert_eq!(
+            ArtifactManifest::from_toml(&text),
+            Err(ManifestError::UnreadableAnnotation {
+                key: "robot-sim".to_owned(),
+                found: "table",
+            }),
+            "an annotation that cannot be read back is refused, not dropped:\n{text}"
+        );
+    }
+
+    #[test]
+    fn an_unwritable_annotation_key_cannot_be_serialized_at_all() {
+        // The last way an unreadable manifest could still be published: the
+        // `annotations` field assigned directly, past `set_annotation`, and
+        // written by a `to_toml` that could not refuse.
+        let mut m = manifest(ArtifactKind::Episode, EvidenceState::Unverified);
+        m.annotations
+            .push(("robot-sim.battery".to_owned(), "b-001".to_owned()));
+        let refusal = ManifestError::UnwritableAnnotationKey {
+            key: "robot-sim.battery".to_owned(),
+        };
+        assert_eq!(m.to_toml(), Err(refusal.clone()));
+        // And no identity either: a digest of bytes nothing can read back is
+        // not the identity of a run record.
+        assert_eq!(m.manifest_id(), Err(refusal));
+
+        // The refusal is about the key, not about having annotations: the same
+        // manifest without it writes and reads back.
+        m.annotations.pop();
+        let text = m.to_toml().expect("every remaining key is a bare key");
+        assert_eq!(ArtifactManifest::from_toml(&text).unwrap(), m);
+    }
+
+    #[test]
+    fn a_hyphen_namespaced_annotation_round_trips_and_keeps_its_order() {
+        let mut m = manifest(ArtifactKind::Episode, EvidenceState::Unverified);
+        m.annotations.clear();
+        m.set_annotation("robot-sim-battery", "b-001").unwrap();
+        m.set_annotation("robot_sim_scope", "whole-body").unwrap();
+        m.set_annotation("A9", "9").unwrap();
+        // Setting a key again replaces it in place rather than appending.
+        m.set_annotation("robot-sim-battery", "b-002").unwrap();
+        assert_eq!(m.unwritable_annotation_key(), None);
+        let text = m.to_toml().unwrap();
+        let back = ArtifactManifest::from_toml(&text).unwrap();
+        assert_eq!(
+            back.annotations,
+            vec![
+                ("robot-sim-battery".to_owned(), "b-002".to_owned()),
+                ("robot_sim_scope".to_owned(), "whole-body".to_owned()),
+                ("A9".to_owned(), "9".to_owned()),
+            ],
+            "annotations round trip in the order they were set:\n{text}"
+        );
+        assert_eq!(back, m);
+    }
+
+    #[test]
+    fn the_admissible_annotation_key_is_exactly_what_the_reader_accepts() {
+        // Derived from the reader, not from a rule stated twice: for each
+        // candidate, write a one-key table through `toml::to_string` and ask
+        // whether parsing it back yields that one key with its value.
+        let candidates = [
+            "battery",
+            "robot-sim-battery",
+            "robot_sim_scope",
+            "A9",
+            "9",
+            "-",
+            "_",
+            "robot-sim.battery",
+            "a.b.c",
+            ".leading",
+            "trailing.",
+            "has space",
+            "has\"quote",
+            "has\\backslash",
+            "has[bracket]",
+            "has=equals",
+            "has#hash",
+            "ünïcode",
+            "",
+        ];
+        for key in candidates {
+            let mut table = Table::new();
+            table.insert(key, Value::String("v".to_owned()));
+            let text = toml::to_string(&table);
+            let reads_back_as_one_key = toml::parse(&text).is_ok_and(|parsed| {
+                parsed.len() == 1 && parsed.get(key).and_then(Value::as_str) == Some("v")
+            });
+            assert_eq!(
+                is_bare_annotation_key(key),
+                reads_back_as_one_key,
+                "is_bare_annotation_key disagrees with the reader about {key:?}, written as:\n\
+                 {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_annotations_table_of_the_wrong_shape_is_refused_by_key() {
+        let m = manifest(ArtifactKind::Episode, EvidenceState::Unverified);
+        // `annotations` present but not a table at all.
+        let text = m
+            .to_toml()
+            .unwrap()
+            .replace("\n[annotations]\noperator = \"freya\"\n", "")
+            .replace("kind = ", "annotations = 7\nkind = ");
+        assert_eq!(
+            ArtifactManifest::from_toml(&text),
+            Err(ManifestError::Toml(TomlError::WrongType {
+                key: "annotations".to_owned(),
+                expected: "table",
+                found: "integer",
+            })),
+            "written:\n{text}"
+        );
+        // An entry of the wrong type names the entry, not the table.
+        let text = m
+            .to_toml()
+            .unwrap()
+            .replace("operator = \"freya\"", "operator = 7");
+        assert_eq!(
+            ArtifactManifest::from_toml(&text),
+            Err(ManifestError::UnreadableAnnotation {
+                key: "operator".to_owned(),
+                found: "integer",
+            })
+        );
+    }
+
+    #[test]
+    fn a_held_out_entry_of_the_wrong_type_is_refused_rather_than_dropped() {
+        // Same class as the annotation defect: the exclusion list used to be
+        // read with a `filter_map`, so a manifest claiming `held_out =
+        // ["session-9", 7]` came back excluding one session instead of being
+        // refused (SPECS.md Section 9.7.2 item 3).
+        let m = manifest(ArtifactKind::Episode, EvidenceState::Unverified);
+        let text = m.to_toml().unwrap().replace(
+            "held_out = [\"session-9\"]",
+            "held_out = [\"session-9\", 7]",
+        );
+        assert_eq!(
+            ArtifactManifest::from_toml(&text),
+            Err(ManifestError::Toml(TomlError::WrongType {
+                key: "lineage.held_out".to_owned(),
+                expected: "string",
+                found: "integer",
+            }))
+        );
+        let text = m
+            .to_toml()
+            .unwrap()
+            .replace("held_out = [\"session-9\"]", "held_out = \"session-9\"");
+        assert_eq!(
+            ArtifactManifest::from_toml(&text),
+            Err(ManifestError::Toml(TomlError::WrongType {
+                key: "held_out".to_owned(),
+                expected: "array",
+                found: "string",
+            }))
+        );
+        // An absent list is still an empty list, not a refusal.
+        let text = m
+            .to_toml()
+            .unwrap()
+            .replace("held_out = [\"session-9\"]\n", "");
+        assert!(
+            ArtifactManifest::from_toml(&text).is_ok_and(|back| back.lineage.held_out.is_empty())
+        );
+    }
+
+    #[test]
+    fn the_annotation_refusals_name_the_key_in_their_message() {
+        assert_eq!(
+            ManifestError::UnwritableAnnotationKey {
+                key: "robot-sim.battery".to_owned()
+            }
+            .to_string(),
+            "annotation key \"robot-sim.battery\" is not a bare key ([A-Za-z0-9_-]+); the \
+             manifest TOML subset would not read it back as this key"
+        );
+        assert_eq!(
+            ManifestError::UnreadableAnnotation {
+                key: "robot-sim".to_owned(),
+                found: "table",
+            }
+            .to_string(),
+            "annotation \"robot-sim\" is a table, expected a string; a dotted annotation key \
+             reads back as a nested table rather than as the key it was written under"
+        );
     }
 
     #[test]
@@ -968,7 +1348,9 @@ mod tests {
         // last sub-table the writer emitted.
         let text = format!(
             "surprise = 1\n{}",
-            manifest(ArtifactKind::Episode, EvidenceState::Unverified).to_toml()
+            manifest(ArtifactKind::Episode, EvidenceState::Unverified)
+                .to_toml()
+                .unwrap()
         );
         assert!(matches!(
             ArtifactManifest::from_toml(&text),
@@ -987,7 +1369,7 @@ mod tests {
             "the refusal must name the field"
         );
         assert_eq!(
-            ArtifactManifest::from_toml(&m.to_toml()),
+            ArtifactManifest::from_toml(&m.to_toml().unwrap()),
             Err(ManifestError::UnnamedEnvironment {
                 field: "environment_lock"
             })
@@ -997,7 +1379,7 @@ mod tests {
     #[test]
     fn a_determined_revision_round_trips_under_the_key_it_always_used() {
         let m = manifest(ArtifactKind::Checkpoint, EvidenceState::Unverified);
-        let text = m.to_toml();
+        let text = m.to_toml().unwrap();
         assert!(
             text.contains("source_revision = \"git:d67a672\""),
             "a determined revision keeps the pre-1.1 on-disk key:\n{text}"
@@ -1020,7 +1402,7 @@ mod tests {
         let mut m = manifest(ArtifactKind::Checkpoint, EvidenceState::Unverified);
         m.environment.source_revision =
             SourceRevision::not_recorded("built from an exported tarball, not a checkout").unwrap();
-        let text = m.to_toml();
+        let text = m.to_toml().unwrap();
         assert!(
             text.contains(
                 "source_revision_not_recorded = \"built from an exported tarball, not a checkout\""
@@ -1044,7 +1426,7 @@ mod tests {
     fn a_revision_the_caller_never_supplied_round_trips_as_absent() {
         let mut m = manifest(ArtifactKind::Checkpoint, EvidenceState::Unverified);
         m.environment.source_revision = SourceRevision::Absent;
-        let text = m.to_toml();
+        let text = m.to_toml().unwrap();
         assert!(
             !text.contains("source_revision"),
             "absence is the missing key, not a magic value:\n{text}"
@@ -1089,6 +1471,7 @@ mod tests {
         // could mean any of the three states.
         let text = manifest(ArtifactKind::Checkpoint, EvidenceState::Unverified)
             .to_toml()
+            .unwrap()
             .replace("\"git:d67a672\"", "\"unknown\"")
             .replace("schema_version = \"1.1\"", "schema_version = \"1.0\"");
         assert_eq!(
@@ -1116,6 +1499,7 @@ mod tests {
     fn a_pre_1_1_manifest_with_a_real_revision_still_reads() {
         let text = manifest(ArtifactKind::Episode, EvidenceState::Unverified)
             .to_toml()
+            .unwrap()
             .replace("schema_version = \"1.1\"", "schema_version = \"1.0\"");
         let back = ArtifactManifest::from_toml(&text).unwrap();
         assert_eq!(back.schema_version, SchemaVersion::new(1, 0));
@@ -1133,6 +1517,7 @@ mod tests {
         );
         let text = manifest(ArtifactKind::Episode, EvidenceState::Unverified)
             .to_toml()
+            .unwrap()
             .replace(
                 "source_revision = \"git:d67a672\"",
                 "source_revision = \"git:d67a672\"\nsource_revision_not_recorded = \"no checkout\"",
@@ -1147,6 +1532,7 @@ mod tests {
     fn a_revision_key_of_the_wrong_type_is_refused_by_key() {
         let text = manifest(ArtifactKind::Episode, EvidenceState::Unverified)
             .to_toml()
+            .unwrap()
             .replace("source_revision = \"git:d67a672\"", "source_revision = 7");
         assert_eq!(
             ArtifactManifest::from_toml(&text),
@@ -1165,7 +1551,7 @@ mod tests {
         let promote = |ledger: &mut PromotionLedger, m: &ArtifactManifest| {
             ledger.promote(
                 m,
-                m.manifest_id(),
+                m.manifest_id().unwrap(),
                 Some(ContentId::of(b"report")),
                 true,
                 EvidenceState::ReproducedInSim,
@@ -1207,6 +1593,7 @@ mod tests {
     fn unknown_kinds_and_states_are_rejected() {
         let text = manifest(ArtifactKind::Episode, EvidenceState::Unverified)
             .to_toml()
+            .unwrap()
             .replace("\"episode\"", "\"something-else\"");
         assert!(matches!(
             ArtifactManifest::from_toml(&text),
@@ -1215,6 +1602,7 @@ mod tests {
 
         let text = manifest(ArtifactKind::Episode, EvidenceState::Unverified)
             .to_toml()
+            .unwrap()
             .replace("\"unverified\"", "\"cross_sim_agreement\"");
         assert!(matches!(
             ArtifactManifest::from_toml(&text),
@@ -1226,6 +1614,7 @@ mod tests {
     fn a_malformed_content_identity_is_rejected() {
         let text = manifest(ArtifactKind::Episode, EvidenceState::Unverified)
             .to_toml()
+            .unwrap()
             .replace("content = \"sha256:", "content = \"md5:");
         assert!(matches!(
             ArtifactManifest::from_toml(&text),
@@ -1240,6 +1629,7 @@ mod tests {
     fn a_future_manifest_version_is_refused() {
         let text = manifest(ArtifactKind::Episode, EvidenceState::Unverified)
             .to_toml()
+            .unwrap()
             .replace("schema_version = \"1.1\"", "schema_version = \"1.9\"");
         assert!(matches!(
             ArtifactManifest::from_toml(&text),
@@ -1254,7 +1644,7 @@ mod tests {
         assert!(matches!(
             ledger.promote(
                 &m,
-                m.manifest_id(),
+                m.manifest_id().unwrap(),
                 None,
                 true,
                 EvidenceState::ReproducedInSim,
@@ -1271,7 +1661,7 @@ mod tests {
         assert!(matches!(
             ledger.promote(
                 &m,
-                m.manifest_id(),
+                m.manifest_id().unwrap(),
                 Some(ContentId::of(b"report")),
                 false,
                 EvidenceState::ReproducedInSim,
@@ -1288,7 +1678,7 @@ mod tests {
         assert!(matches!(
             ledger.promote(
                 &m,
-                m.manifest_id(),
+                m.manifest_id().unwrap(),
                 Some(ContentId::of(b"report")),
                 true,
                 EvidenceState::ValidatedOnHardware,
@@ -1313,7 +1703,7 @@ mod tests {
         ledger
             .promote(
                 &first,
-                first.manifest_id(),
+                first.manifest_id().unwrap(),
                 Some(ContentId::of(b"report-1")),
                 true,
                 EvidenceState::ReproducedInSim,
@@ -1331,7 +1721,7 @@ mod tests {
         ledger
             .promote(
                 &second,
-                second.manifest_id(),
+                second.manifest_id().unwrap(),
                 Some(ContentId::of(b"report-2")),
                 true,
                 EvidenceState::ReproducedInSim,

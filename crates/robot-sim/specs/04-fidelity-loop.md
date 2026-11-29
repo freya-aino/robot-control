@@ -2,13 +2,22 @@
 
 [Index](README.md) · [Appendix A](appendix-a-citations.md) · [Appendix B](appendix-b-open-questions.md)
 
-**Status**: Partially implemented in plan Step 4 and Step 5. `crates/robot-sim/src/oracle.rs` provides `pendulum_closed_form`, `energy_drift` and `compare_series` (std only, unit-tested). The archival battery in `crates/robot-sim/src/fidelity.rs` is at schema v8
-(`shared-analytic-v8`): **ten** analytic checks, rows carrying real sample
-indices, and v5 to v7 reports refused. Schema v7 added the measured G1
+**Status**: Partially implemented in plan Step 4 and Step 5. `crates/robot-sim/src/oracle.rs` provides `pendulum_closed_form`, `energy_drift` and `compare_series` (std only, unit-tested). The archival battery in `crates/robot-sim/src/fidelity.rs` is at schema v10
+(battery identifier `shared-analytic-v9`, which v10 deliberately does not move):
+**eleven** analytic checks, rows carrying real sample indices, and v5 to v9
+reports refused. Schema v7 added the measured G1
 zero-torque probe rows (section 2.6), recorded as `fail` when they fail without
-changing `all_pass`; schema v8 adds the three contact and collision rows the
+changing `all_pass`; schema v8 added the three contact and collision rows the
 battery had none of — `plane_normal_force_balance`, `friction_cone_bound` and
-`narrowphase_depth` (ADR 0008 amendment, Appendix D M-20 closed). Scalar tolerances retain their original meanings, and the trajectory's pointwise absolute/relative tolerances are recorded by tier (section 2.5). No the reference simulator output, trace, binding or profile exists in this repository, and none is part of this spec.
+`narrowphase_depth` (ADR 0008 amendment, Appendix D M-20 closed); schema v9 added
+`stepped_world_row_application_point`, the first battery row whose path reaches
+`World::build_rows` — it builds a one-sphere `World` under declared `SimOptions`,
+steps it, and compares the contact row the stepper built against the
+midpoint-of-witnesses oracle (ADR 0008 "Amendment: schema v9", Appendix D M-30
+fixed); schema **v10** changed no check, no tolerance and no horizon — it is an
+admissibility change to the `[[contact]]` rows, which no longer derive G1
+applicability from a tier's timestep (ADR 0008 "Amendment: schema v10"), and it
+is why the schema version and the battery identifier now differ. Scalar tolerances retain their original meanings, and the trajectory's pointwise absolute/relative tolerances are recorded by tier (section 2.5). No the reference simulator output, trace, binding or profile exists in this repository, and none is part of this spec.
 
 **Numbering in this file.** "plan Step N" refers to the implementation plan (Steps 1 to 7). "spec NN" refers to the step file `NN-*.md` in this directory. Section numbers (1 to 5) refer to this file.
 
@@ -41,7 +50,7 @@ Rules that follow from the table:
 - Three v5 metrics looked at the final sample only. v6 `energy_drift` uses the guarded oracle's maximum over samples (and records its index); `articulated_energy_drift` and `free_fall` still look at the final step. A divergence that recovers by the end is not seen by those final-step metrics.
 - `aba_rne_closed_form` is a closed-form comparison, not the RNE-to-ABA round trip defined in section 2. Its two terms are in different units under one tolerance; a v6 change would split them.
 - The battery's `energy_drift` check now uses the guarded `energy_drift` in `oracle.rs` (section 2.2), and reports its worst-step index.
-- The G1 floating-base ground-contact path is not in this battery. ADR 0010 qualifies the timestep range `[5e-5, 4e-4]` s for the 2 s stance. The `reference` tier (100 µs) is inside that range, so its G1 contact status is `not_measured`. The `coarse` tier (1 ms) is outside it, so its status is `not_applicable`. No status here says that G1 contact is qualified.
+- The G1 floating-base ground-contact path is not in this battery, and since schema v10 every tier's G1 contact status is `not_measured` for the reason that holds at every timestep: there is no G1 contact check. Until v10 the status was derived from the tier timestep against ADR 0010's qualified range `[5e-5, 4e-4]` s, which made the `coarse` tier (1 ms) `not_applicable`; that window was measured on the retired penalty path rather than on `world::World`, so it bounded nothing about the path a current run takes, and it is gone (ADR 0008 "Amendment: schema v10"). No status here says that G1 contact is qualified.
 - Known failing row: the G1 floating-base fall at `dt = 5e-4` lies above the validated range. It is measured by the probe in section 2.6 and reported as a `fail` row with its step and error kind. It is not `#[ignore]`d and not removed, and the battery's `all_pass` is unaffected.
 
 ## 2. Oracle definitions (v6, specified here, implemented in plan Step 4)
@@ -94,7 +103,7 @@ Step 4 runs the pendulum trajectory oracle at both declared tiers. Its v6 check 
 | Hand-derived values | per test | hand-derived | per test | set in each test | rule in section 3; these are test assertions, not battery rows |
 | G1 zero-torque fall, floating base, sphere ground, `dt = 5e-4` s (section 2.6) | one fixed scenario (no tier) | measured probe: `SingularJointInertia` at a step, or pass | first failing step (recorded window 2100 to 2400, 4000-step cap) and error kind | none; recorded `fail` row | measured probe row, not a battery check |
 
-### 2.6 G1 zero-torque probe (schema v7, retained at v8)
+### 2.6 G1 zero-torque probe (schema v7, retained at v8, v9 and v10)
 
 - Scenario: the floating G1 (`robot_model::fixtures::unitree_g1_29dof_floating_base`), zero applied torque, sphere ground with the `G1_PROBE_GROUND` constants in `fidelity.rs` (formerly `robot-cli`'s `FLOATING_GROUND`; the probe runs the legacy sphere-penalty path, not `world`), start pose with the pelvis 5 mm above the first contact height, `dt = 5e-4` s, at most 4000 steps. The scenario runner is `fidelity.rs` (`g1_zero_torque_probe`, which calls the private `g1_zero_torque_fall`). The algorithm module `articulated.rs` holds only the array-based dynamics. The row's `scenario` key is `g1-zero-torque-dt-5e-4`. It is one fixed scenario, not a per-tier run, so the report does not imply the coarse tier was measured.
 - Setup failures (fixture load, no contact sphere, a dynamics error during setup) are `ProbeError` values and fail the battery. They are never recorded as a `pass` row. A non-finite `q` or `qd` during the fall is `NotFinite`, not `SingularJointInertia`.
@@ -131,9 +140,39 @@ Step 4 runs the pendulum trajectory oracle at both declared tiers. Its v6 check 
 - Resolved in Step 4: `sn` is the Landen recursion in `oracle.rs`, checked against an RK4 integration and a hand-derived power series of `K(m)`. The linear regime of section 2.3 was not used and has no tolerance.
 - No cross-engine comparison against the reference simulator itself is requested here. Any such comparison is subject to the `SPECS.md` Section 2.1 exception procedure.
 
-## Status of the battery (updated 2026-11-01)
+## Status of the battery (updated 2026-11-29)
 
-Schema **v8** (`shared-analytic-v8`) adds the three rows the Challenges section
+Schema **v10** is current: `SCHEMA_VERSION = 10`, eleven checks, v5 to v9
+reports refused, and the battery identifier still `shared-analytic-v9`. It is
+the first version in ADR 0008's history that is **not** a battery change —
+every check, canonical tolerance and horizon is bit-for-bit what v9 produced —
+and what moved is what the reader admits as a canonical `[[contact]]` row:
+`contact_applicability` no longer compares a tier's timestep against a G1
+stance window and is `not_measured` at every tier, with the retired window's
+provenance carried in the row's own `reason` text. Section 5's refresh rule is
+satisfied by the record, not by a new suffix: the ADR 0008 amendment
+("Amendment: schema v10") states why a dt-derived verdict was gated on a
+property of retired code, why no window measured on the live `world::World`
+path replaces it, and why the two version numbers are independent from here on.
+This spec's oracle definitions, tolerance table and derivation rules are
+unchanged by v10.
+
+Schema **v9** (`shared-analytic-v9`, `SCHEMA_VERSION = 9`, eleven checks, v5 to
+v8 reports refused) added `stepped_world_row_application_point`: a one-sphere
+`World` built from a fixture under declared `SimOptions` and **stepped**, with
+the stepper's own `ContactIdentity` record compared against a hand-derived
+oracle — for a sphere at rest on a plane the application point is the midpoint
+of the two witnesses, `depth/2` from each, and the normal's lever arm about the
+centre of mass follows from it. It is a hand-derived reference value, which is
+one of the three oracle kinds this step already admits. Section 5's refresh rule
+is satisfied: new `BATTERY`, new `SCHEMA_VERSION`, and the ADR 0008 amendment
+("Amendment: schema v9"), which carries the measured cells, the tolerance
+derivation (1e-12 m at both declared tiers) and the step budget. Appendix D
+**M-30** is fixed by this row; the total normal force `m g` is deliberately
+asserted in the row's test rather than in the archival cell, because `m g` is
+invariant under the choice of application point.
+
+Schema **v8** (`shared-analytic-v8`, recorded 2026-11-01) added the three rows the Challenges section
 below argued for: `plane_normal_force_balance` against the closed form `m g`,
 `friction_cone_bound` against the feasible set itself, and `narrowphase_depth`
 against a sphere closed form and the separating-axis depth of a box pair. All
@@ -148,7 +187,7 @@ tests had never produced because random orientations are never collinear.
 
 ## Challenges (as first recorded)
 
-[Appendix D](appendix-d-mathematical-challenges.md) M-20 (**gap**) is owned here, and Appendix D section 3.1 argues it is the entry that matters most of the twenty-four.
+[Appendix D](appendix-d-mathematical-challenges.md) M-20 was recorded as a **gap** owned here, and Appendix D section 3.1 argues it is the entry that matters most of the twenty-four. M-20 is fixed by schema v8 and its residual, **M-30**, by schema v9; both are owned here, and the paragraphs below are kept as first recorded.
 
 **As first recorded**, the battery's seven checks — `aba_rne_closed_form`,
 `articulated_energy_drift`, `energy_drift`, `free_fall`, `pd_equilibrium`,

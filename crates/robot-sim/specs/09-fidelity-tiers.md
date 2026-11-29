@@ -2,7 +2,10 @@
 
 [Index](README.md) · [Appendix A](appendix-a-citations.md) · [Appendix B](appendix-b-open-questions.md)
 
-**Status**: **Knobs implemented; named tiers still open.** `options::SimOptions`
+**Status**: **Knobs implemented; named tiers landed in 0.1.11-draft.** (This
+line read "named tiers still open" until 2026-11-29, which contradicted the body
+of this file and Appendix B S-03, resolved 2026-11-15 by the sweep below.)
+`options::SimOptions`
 carries every knob old Section 12 enumerates as a per-run parameter —
 `timestep`, `integrator`, `solver`, `solver_iterations`, `solver_tolerance`,
 `condim` (all four of the example's values), `contact_slots`, `margin`, `gap`,
@@ -42,9 +45,36 @@ because it selects how a model's declared drives are read rather than how
 accurately they are integrated. Whether it belongs in a named tier is open; see
 [05](05-passive-forces-and-actuators.md) and Appendix D M-28.
 
-The analytic fidelity harness (`fidelity.rs`) is at schema v8 and runs ten
-checks, now including a plane force balance, a friction-cone bound and a
-narrow-phase depth row (Appendix D M-20 closed, ADR 0008 amended).
+The analytic fidelity harness (`fidelity.rs`) is at schema v10 (battery
+identifier `shared-analytic-v9`, which v10 does not move: v10 changed no check,
+no tolerance and no horizon, only the admissibility of the `[[contact]]` rows —
+ADR 0008 "Amendment: schema v10") and runs eleven checks: a plane force balance, a
+friction-cone bound and a narrow-phase depth row since v8, and since v9 one row
+that builds a `World` under declared `SimOptions`, steps it and reads back the
+contact row the stepper built (ADR 0008 and its two amendments). This file
+previously said only "Appendix D M-20 closed", which was half the state.
+Reconciled with Appendix D section 1.9 on 2026-11-29, in that appendix's words:
+
+> **M-20 is fixed.** The battery has the three contact, collision and
+> constraint rows the entry asked for (`plane_normal_force_balance`,
+> `friction_cone_bound`, `narrowphase_depth`, schema v8). The residual was
+> separated as **[M-30](appendix-d-mathematical-challenges.md#m-30)**: no
+> battery row reached `World::build_rows`, so the battery could not see the
+> contact-row convention the stepper applies, and the 20 unchanged cells across
+> the [M-29](appendix-d-mathematical-challenges.md#m-29) change are a statement
+> about the battery's coverage rather than evidence about that change. **M-30 is
+> itself fixed, 2026-11-29, by battery schema v9**:
+> `stepped_world_row_application_point` steps a one-sphere `World` and compares
+> the contact row the stepper built against a midpoint-of-witnesses oracle.
+
+What that licenses here is narrow. One battery row now runs the stepper's
+contact path, so a claim about the **contact-point convention** at the two
+declared tiers has a battery cell behind it; the three v8 contact-force rows
+still call `solver::contact_rows` directly. No claim in this file about a knob's
+effect on G1 contact is supported by any battery cell: `fidelity::SCOPE` is
+still `analytic-subset` and the `[[contact]]` rows still report G1 contact as
+not measured. The `fidelity.rs` doc comments that read "M-20 stays open" were
+corrected by the schema-v9 unit, so this file and the code no longer disagree.
 
 **The named tiers exist (0.1.11-draft), and S-03 is resolved by the sweep it
 asked for.** The 2 s G1 floating stance
@@ -76,7 +106,10 @@ survives the G1's stiff distal joints.
 (`implicitfast` at 1 ms: 5.9x the reference's speed, full battery PASS),
 `reference` (**identical to `SimOptions::default()`**, so every existing
 measurement in this crate is a measurement of this tier), `acceptance` (RK4
-at 100 µs, for the long-horizon energy behaviour RK4 is kept for). A tier
+at 100 µs, for the long-horizon energy behaviour RK4 is kept for). The wall
+clocks and the "full battery PASS" in that sentence are cells of the same
+2026-11-15 sweep and were **not** re-measured after M-29 either, so they carry
+the same caveat as the ten unre-measured cells above. A tier
 is a pure `match` (the purity contract below), `--tier` seeds
 `robot sim multibody` with explicit knobs overriding, and the humanoid
 training environment (`robot_tasks::env::g1_stand`) runs the rollout tier.
@@ -96,7 +129,7 @@ not run configurations.
 
 **Done when**: Every knob in the §12.1 table is a queryable run parameter. Every named tier is a pure bundle of knobs. A caller can start from a tier and override one knob, and the resulting configuration is reported.
 
-**Open questions**: Appendix B S-03 (exact tier names and settings, grounded in a CPU fidelity sweep) is blocking for the named-tier item of this step. The knob enumeration is not blocked.
+**Open questions**: Appendix B S-03 (exact tier names and settings, grounded in a CPU fidelity sweep) was blocking for the named-tier item of this step and is **resolved 2026-11-15** by the sweep recorded above. No open question blocks this step. Appendix D **M-30**, which was open against it indirectly — the battery that any future tier claim about contact would rest on did not reach `World::build_rows` — is **fixed 2026-11-29** by battery schema v9, whose `stepped_world_row_application_point` does reach it at both declared tiers.
 
 **Status (updated 2026-11-01)**: the knobs of Section 12.1 **are** a per-run configuration, `robot_sim::options::SimOptions`. The seven Section 12.1 knobs, plus `limit_margin`, `warm_start`, `solref`, `solimp` and the `CcdConfig` budget, are explicit fields with documented defaults, invalid values are rejected rather than clamped (`condim` 2, 5 and anything above 6 are refused; 4 and 6 add torsional and rolling rows on the rotational Jacobian since 0.1.9-draft), and `record` returns every knob as text so a run can carry its own configuration -- which Section 12.1 requires and without which a fidelity claim cannot be audited. A tier is a plain bundle a caller can override one field of, which is the section's closing requirement. Appendix D M-21 is closed. The *named* tiers and their per-knob settings remain open under Appendix B S-03, which wants them grounded in a measured sweep rather than guessed.
 

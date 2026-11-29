@@ -1,14 +1,23 @@
 # 0008. Fidelity report schema and battery contract
 
-- Status: accepted; format selected before the writer; schema v8 (battery
-  identifier `shared-analytic-v8`, the contact, friction-cone and narrow-phase
-  rows of the amendment below) is current. Schema v7 (`[[probe]]` table for the
-  measured G1 zero-torque probe, `shared-analytic-v7`) was the Step 5 amendment;
-  v6 (seventh check `pendulum_trajectory`, per-check `sample`, `tolerance_abs`
-  and `tolerance_rel` columns) and v5 (`scope` key, per-tier `[[contact]]`
-  rows, `BatteryError::CheckFailed`) are the earlier baselines. The v8 reader
-  refuses v5, v6 and v7 reports.
-- Date: 2026-10-29 (v6 and v7 amendments); 2026-11-01 (v8 amendment).
+- Status: accepted; format selected before the writer; schema v10 (the
+  `[[contact]]` admissibility change of the third amendment below) is current.
+  Schema v10 is the **first version in this record's history that is not a
+  battery change**: the battery identifier stays `shared-analytic-v9`, because
+  the check set, the canonical tolerances and the horizons are untouched. The
+  two version numbers are from here on independent — `schema_version` versions
+  the report's format and its admissibility rules, `battery` versions the
+  measured content. Schema v9 (battery identifier `shared-analytic-v9`, the
+  stepped-`World` contact row of the second amendment below) was the previous
+  baseline; schema v8 (the contact, friction-cone and narrow-phase rows) before
+  it; schema v7 (`[[probe]]` table for the measured G1 zero-torque probe,
+  `shared-analytic-v7`) was the Step 5 amendment; v6 (seventh check
+  `pendulum_trajectory`, per-check `sample`, `tolerance_abs` and
+  `tolerance_rel` columns) and v5 (`scope` key, per-tier `[[contact]]` rows,
+  `BatteryError::CheckFailed`) are the earlier baselines.
+  The v10 reader refuses v5, v6, v7, v8 and v9 reports.
+- Date: 2026-10-29 (v6 and v7 amendments); 2026-11-01 (v8 amendment);
+  2026-11-29 (v9 and v10 amendments).
 - Scope: the archival battery is an **analytic subset**. It contains no
   ground-contact check, so no report qualifies the floating-base G1 contact path.
   The sphere/box contact check is deferred until it can be measured inside the
@@ -315,3 +324,177 @@ the expanding polytope's face budget, measured at 1.6e-4 on a deeply
 overlapping sphere pair at the default budget, which is a property of the method
 and is configurable through `robot_sim::options::CcdConfig`. Holding the battery
 to a bound the method cannot meet would make the row meaningless.
+
+
+## Amendment: schema v9, the row that steps a `World` (2026-11-29)
+
+`shared-analytic-v8` becomes `shared-analytic-v9`, `SCHEMA_VERSION` becomes 9,
+and a v9 reader refuses a v8 report, as each earlier bump has done. This is a
+check-set change, which this record's own rule says requires a new battery
+identifier and a new schema version.
+
+**What changed.** One check is added, taking the battery from ten to eleven:
+
+| Check | System | Oracle | Tolerance |
+| --- | --- | --- | --- |
+| `stepped_world_row_application_point` | `sphere_on_ground_stepped_world` | hand-derived: for a sphere of radius `r` at rest on the plane `z = h`, the witnesses are `(x, y, z - r)` and `(x, y, h)`, the application point is their midpoint (`depth/2` from each), and the normal's lever arm about the centre of mass is `(h - z - r)/2 = depth/2 - r` | 1e-12 m at both declared tiers |
+
+The row is the first in the battery to carry a tier-indexed tolerance that is
+equal at both tiers, and the equality is derived rather than left implicit: the
+compared relation is an exact geometric identity at any state, so its error
+floor is floating-point rounding (below 1e-15 m for lengths of 0.375 m) and does
+not scale with the timestep, while the resting penetration that sets the
+falsification gap is 3.78e-4 m at 100 us and at 1 ms alike. The row uses the
+existing v6 maximum-error row shape (`tolerance_abs`, `tolerance_rel = 0`, a
+`sample` index), so the serialized format is unchanged; what changed is that
+the reader now decides a row's shape from a declared table of series checks
+(`SERIES_CHECKS`) instead of the single name `pendulum_trajectory`, with a test
+holding that table against the per-tier declarations.
+
+**Why.** `crates/robot-sim/specs/appendix-d-mathematical-challenges.md` entry
+**M-30**, the residual separated from M-20 on 2026-11-29 (that appendix's
+section 1.9): none of the three v8 contact rows reaches `World::build_rows`, so
+the battery could not see the contact-row convention the stepper applies. All
+20 v8 cells were bitwise identical across the M-29 contact-point change, which
+is a statement about the battery's coverage rather than evidence about that
+change. This row builds a `World` from a one-sphere fixture under declared
+`SimOptions` and steps it, so contact detection and `World::build_rows` are on
+a battery row's path, and it reads back the `ContactIdentity` record the stepper
+wrote rather than a row the check assembled.
+
+**Evidence that it closes the entry.** M-30's acceptance condition is that the
+cell must move beyond its own tolerance when the application point is put back
+to the pre-M-29 convention. Substituting `point_a` for `Contact::point()` in
+`World::build_rows`, in a scratch copy of the tree, moves the cell from exactly
+0.0 to **1.8924957937507814e-4 m** at the `reference` tier (sample 1151) and
+**1.890059110141451e-4 m** at the `coarse` tier (sample 108) — a failure by
+eight orders of magnitude — while the other twenty cells stay bitwise
+identical. The substitution was then reverted.
+
+**The weight is deliberately not the cell.** `m g` is invariant under any choice
+of application point, so a row whose oracle is the total normal force cannot
+falsify the convention; M-30 says so explicitly. The weight balance of the same
+fixture is asserted in the module's own test to one percent (measured 7e-7
+relative), and `plane_normal_force_balance` keeps the archival force-balance
+cell. This also keeps the new cell in a single unit, metres.
+
+**Step budget.** The declared tiers now need 594 000 steps against v8's
+583 000: a 1 s horizon at each declared tier, 10 000 plus 1 000 steps. With the
+probe the total is 598 000, inside `MAX_BATTERY_STEPS`. Measured cost of the row
+itself: 43.7 ms (reference tier) and 3.4 ms (coarse tier), dev profile, 13th Gen
+Intel i5-1334U; the whole two-tier battery plus probe is 607 ms.
+
+**Naming.** The rule that no battery check may have "contact" in its name still
+holds and is still enforced by a test, so the row that is entirely about a
+contact row is named for the quantity it measures: the application point of the
+row a stepped `World` built.
+
+**What this row does not claim.** It is a one-sphere analytic fixture, not the
+G1, and it is not G1 ground-contact qualification: the `scope` key is still
+`analytic-subset` and the `[[contact]]` rows still say `not_measured` and
+`not_applicable`. It qualifies the contact-point convention and the per-row
+identity record on the path `World::step` takes, at the two declared tiers, and
+nothing more.
+
+
+## Amendment: schema v10, an admissibility change that is not a battery change (2026-11-29)
+
+`SCHEMA_VERSION` becomes 10, a v10 reader refuses a v9 report, and
+**`BATTERY` stays `shared-analytic-v9`**. Nothing measured changed: the check
+set, every canonical tolerance, every horizon and all twenty-two archival
+`[[check]]` cells are bit-for-bit what schema v9 produced. What changed is what
+the reader *admits* as a canonical `[[contact]]` row.
+
+**What changed: the `[[contact]]` rows no longer derive applicability from a
+timestep window.** `fidelity::contact_applicability` compared each declared
+tier's timestep against `dt in [5e-5, 4e-4] s` — the constants
+`G1_CONTACT_MIN_TIMESTEP_NANOS` and `G1_CONTACT_MAX_TIMESTEP_NANOS`, both
+removed — and recorded a tier outside it as `not_applicable`, meaning "G1
+contact is not qualified at this tier". The function is now dt-independent: it
+returns `not_measured` at every tier, for the reason that holds at every
+timestep, with the provenance of the retired window carried in the row's own
+`reason` text. Decision item 5a above, which derives the status "only from the
+tier timestep against the ADR 0010 validated G1 stance range", is superseded by
+this amendment and kept as history.
+
+**Why.** That window is ADR 0010's, from its section "Stability and the
+measured dt range", and ADR 0010's own header says of it: *"The dt-range
+measurements below describe the retired penalty path, which is reached by no
+command."* The sweep stepped `MultibodyState::step_with_ground` against the
+sphere-penalty law of `contact::GroundContact`. The path every current run
+takes is `world::World` — composite dynamics, exact manifolds, the unified
+constraint solver — with a different contact law, a different integrator entry
+point and a different stability frontier. A window measured on one does not
+bound the other, so the verdict was gated on a property of retired code. No
+window measured on the live path has replaced it and none is invented here: a
+re-derivation would not move a single status, because what makes G1 contact
+unmeasured is the absence of a G1 contact *check* (`scope` is still
+`analytic-subset`), not the timestep. It would buy only the `not_applicable`
+label. The nearest live-path record, the G1 floating-stance sweep in
+`crates/robot-sim/specs/09-fidelity-tiers.md`, cannot stand in: it has no cell
+below 1e-4 s, so the retired window's lower bound would have to be invented;
+ten of its twelve cells predate the Appendix D M-29 contact-point change; and
+it judges a PD stance by pelvis drop and settled energy, which is not this
+battery's metric. The `reference` and `coarse` tiers are also a *measurement*
+axis — the timesteps the analytic battery is evaluated at — not run
+configurations, so a G1 stance stability frontier was never the right thing to
+judge their contact applicability by.
+
+**The one archival cell that flipped.** The `coarse` tier's `[[contact]]`
+status goes from `not_applicable` to `not_measured`. That is the removal of a
+claim, not the addition of one: `not_applicable` asserted a *non-qualification
+bound* — "G1 contact is not qualified at 1 ms" — that the live `World` path has
+never supported with a measurement, while `not_measured` states the fact that
+does hold at every timestep. `all_pass` reads `[[check]]` rows only and is
+unaffected; no `[[check]]`, `[[not_applicable]]` or `[[probe]]` row moved.
+
+**Why this is a schema bump.** The status flip changes what the reader accepts.
+An already-written `shared-analytic-v9` report carrying `status =
+"not_applicable"` on its coarse row is refused by `from_toml` for disagreeing
+with the canonical rows — under the same version label it was written with,
+which is exactly the archival hazard a version number exists to prevent. The
+report's *meaning*, and what a reader may accept, changed; so the version
+moved.
+
+**Why the battery suffix does not travel with it.** This record's own rule for
+the suffix is that it names what was measured: the check set, the check
+definitions, the horizons and the canonical tolerances. None of those changed,
+so `shared-analytic-v9` still names exactly the battery that produced these
+cells, and bumping it would assert a battery change that did not happen —
+making every v9 report look as if its numbers were superseded when they are
+byte-identical to the v10 ones. The two identifiers are therefore versioned
+independently from here on, with distinct meanings stated in
+`fidelity.rs`'s own documentation, which previously said the suffix "is bumped
+together with `SCHEMA_VERSION`" and now states the split: `SCHEMA_VERSION`
+versions the report's format **and its admissibility rules**, `BATTERY`
+versions the measured content. This is the first schema change in the project's
+history that is not a battery change; v2 through v9 each moved both.
+
+**`ContactStatus::NotApplicable` is retained in the API.** The variant still
+parses and still serializes as `not_applicable`, documented as retired and no
+longer produced by `contact_applicability`. That is deliberate: a stale v9 row
+smuggled into a v10 report must fail as *"contact rows do not match the
+canonical G1 contact applicability of the tiers"* — a reader-visible
+disagreement with a named status — rather than as an unparseable word, which
+would report a malformed file for what is actually a superseded claim. A test
+holds that path, and a second test asserts that six timesteps spanning and
+straddling the retired window (1 000, 49 999, 50 000, 400 000, 400 001 and
+10 000 000 ns) all give the same verdict.
+
+**A known limitation this amendment does not fix: the `[[probe]]` row.** The
+report's only *measured* G1 contact number is still the v7 probe, and it runs
+ADR 0010's penalty law — `MultibodyState::step_with_ground` with
+`G1_PROBE_GROUND` (`stiffness` 2e4, `normal_damping` 200, `friction` 0.8,
+`friction_regularization` 1e-3), the sweep's own parameters — at `dt = 5e-4` s,
+which is **outside** the `[5e-5, 4e-4]` window this module cited until today.
+So the one measured G1 row is a measurement of the retired law at a timestep
+that law's own ADR never validated. It is left bit-for-bit as recorded, because
+it is an archival measured row and re-running it under a different law would be
+a new measurement, not a correction of this one; the fact is documented on
+`G1_PROBE_GROUND` and recorded here so no reader takes the probe for live-path
+contact evidence. Re-siting the probe on the `World` path is a measurement, and
+therefore a future battery change with its own battery-identifier bump.
+
+**Cost.** No change: the declared tiers still need 594 000 steps, 598 000 with
+the probe, and the whole two-tier battery plus probe is 607 ms (dev profile,
+13th Gen Intel i5-1334U) as recorded in the v9 amendment.

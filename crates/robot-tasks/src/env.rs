@@ -22,6 +22,12 @@
 //! transmission a real robot offers; raw torques are deliberately not the
 //! action space here.
 //!
+//! **Privileged inputs**: the task declares which observation entries only a
+//! critic may read. [`HumanoidEnv`] produces the full observation — the
+//! critic's view — and [`DeployableEnv`] is that same environment projected
+//! onto the entries a deployable actor may read, with the audit of SPECS.md
+//! Section 9.2 run where that projection is built.
+//!
 //! **Control rate**: each [`Environment::step`] advances `substeps` physics
 //! steps under one held action, so the policy runs at
 //! `substeps x timestep` while the solver runs at its own validated
@@ -35,7 +41,7 @@ use robot_sim::world::{ActuationMode, State, World};
 use robot_types::rng::{Rng, SeedStream};
 use robot_types::transition::{RewardTerms, Termination};
 
-use crate::humanoid::{step_task, HumanoidState, HumanoidTask, StateExtractor, Status};
+use crate::humanoid::{step_task, HumanoidState, HumanoidTask, SpecError, StateExtractor, Status};
 
 /// What one control step produced, for the task closure.
 #[derive(Clone, Debug)]
@@ -66,6 +72,10 @@ pub enum EnvError {
     ZeroSubsteps,
     /// The initial state could not be read as a humanoid state.
     Extract(String),
+    /// The task's declared observation could not be read as the shared
+    /// observation contract, so the SPECS.md Section 9.2 audit could not be
+    /// run on it — or it ran and refused.
+    Observation(SpecError),
 }
 
 impl core::fmt::Display for EnvError {
@@ -77,6 +87,7 @@ impl core::fmt::Display for EnvError {
             }
             Self::ZeroSubsteps => f.write_str("substeps must be at least 1"),
             Self::Extract(e) => write!(f, "initial state: {e}"),
+            Self::Observation(e) => write!(f, "task observation: {e}"),
         }
     }
 }
@@ -193,6 +204,42 @@ impl<T: HumanoidTask> HumanoidEnv<T> {
     #[must_use]
     pub fn control_dt(&self) -> f64 {
         self.substeps as f64 * self.world.options().timestep.as_secs_f64()
+    }
+
+    /// The width of the observation a *deployable actor* may read: the
+    /// task's declared width less its privileged entries.
+    ///
+    /// SPECS.md Section 9.2: "An asymmetric critic may use simulator-only
+    /// state; exported actors must pass an observation audit proving no
+    /// privileged inputs remain." [`Environment::observation_width`] stays
+    /// the full width — that is the critic's view, and what [`step`] writes
+    /// — so the two are separate numbers a caller chooses between rather
+    /// than one number that silently means both.
+    ///
+    /// [`step`]: Environment::step
+    #[must_use]
+    pub fn actor_observation_width(&self) -> usize {
+        self.task.observation_spec().actor_width()
+    }
+
+    /// The names of the entries an actor may read, for the Section 9.2
+    /// audit ([`crate::humanoid::ObservationSpec::actor_audit`]).
+    #[must_use]
+    pub fn actor_entry_names(&self) -> Vec<&'static str> {
+        self.task.observation_spec().actor_entry_names()
+    }
+
+    /// Projects a full observation of this environment onto the actor's
+    /// entries, through the shared contract of `robot-types`.
+    ///
+    /// # Errors
+    ///
+    /// [`SpecError`] when the task's declaration is malformed, when `full`
+    /// is not [`Environment::observation_width`] wide or carries a
+    /// non-finite component, or when `out` is not
+    /// [`HumanoidEnv::actor_observation_width`] wide.
+    pub fn project_actor(&self, full: &[f64], out: &mut [f64]) -> Result<(), SpecError> {
+        self.task.observation_spec().project_actor(full, out)
     }
 
     fn observe(&self, s: &HumanoidState) -> Vec<f64> {
@@ -323,6 +370,155 @@ impl<T: HumanoidTask> Environment for HumanoidEnv<T> {
         PhysicsStep {
             observation: self.observation.clone(),
             physics_failure: false,
+        }
+    }
+}
+
+/// A [`HumanoidEnv`] seen as a deployable actor sees it: the observation is
+/// the task's deployable projection, so a policy trained through this
+/// environment reads no privileged entry.
+///
+/// SPECS.md Section 9.2: "An asymmetric critic may use simulator-only state;
+/// exported actors must pass an observation audit proving no privileged
+/// inputs remain." The audit runs in [`DeployableEnv::new`], on the
+/// projection this environment will actually hand a policy — not only in a
+/// test, and not on a hand-written list of names. The wrapped environment
+/// keeps the full observation ([`DeployableEnv::inner`],
+/// [`DeployableEnv::full_observation`]), which is the asymmetric critic's
+/// view; `robot-learn`'s PPO consumes one observation per transition and so
+/// trains its critic on this projection too, which is recorded in that
+/// crate's README rather than implied here.
+pub struct DeployableEnv<T: HumanoidTask> {
+    inner: HumanoidEnv<T>,
+    /// The full layout as the shared contract, whose `project_deployable`
+    /// is the one projection implementation (SPECS.md Section 9.2).
+    contract: robot_types::obs::ObservationSpec,
+    full: Vec<f64>,
+    actor: Vec<f64>,
+    /// Set when a reset's observation could not be projected, so `actor`
+    /// does not describe the state the policy is about to act on. The next
+    /// [`Environment::step`] reports it as a physics failure, for the same
+    /// reason [`HumanoidEnv`] carries `undescribed`.
+    unprojected: bool,
+}
+
+impl<T: HumanoidTask> DeployableEnv<T> {
+    /// Wraps `inner`, deriving and auditing the actor's observation.
+    ///
+    /// # Errors
+    ///
+    /// [`EnvError::Observation`] when the task's declaration is not a valid
+    /// contract or its deployable projection fails the Section 9.2 audit,
+    /// and [`EnvError::WidthMismatch`] when the projection's width and the
+    /// task's own [`crate::humanoid::ObservationSpec::actor_width`] disagree
+    /// — two implementations of "what the actor reads" that have drifted
+    /// apart, refused rather than averaged.
+    pub fn new(inner: HumanoidEnv<T>) -> Result<Self, EnvError> {
+        let spec = inner.task().observation_spec();
+        let contract = spec.contract().map_err(EnvError::Observation)?;
+        let projection = contract
+            .deployable_projection()
+            .map_err(|e| EnvError::Observation(SpecError::Contract(e)))?;
+        // The audit itself, on the observation this environment produces.
+        projection
+            .audit_deployable()
+            .map_err(|e| EnvError::Observation(SpecError::Audit(e)))?;
+        if projection.width() != spec.actor_width() {
+            return Err(EnvError::WidthMismatch {
+                expected: spec.actor_width(),
+                found: projection.width(),
+            });
+        }
+        let full = vec![0.0; inner.observation_width()];
+        let mut actor = vec![0.0; projection.width()];
+        let unprojected = contract.project_deployable(&full, &mut actor).is_err();
+        Ok(Self {
+            inner,
+            contract,
+            full,
+            actor,
+            unprojected,
+        })
+    }
+
+    /// The wrapped environment, whose [`Environment::observation_width`] is
+    /// the full width an asymmetric critic may read.
+    #[must_use]
+    pub fn inner(&self) -> &HumanoidEnv<T> {
+        &self.inner
+    }
+
+    /// The last full observation, privileged entries included — the critic's
+    /// view of the step this environment reported.
+    #[must_use]
+    pub fn full_observation(&self) -> &[f64] {
+        &self.full
+    }
+
+    /// The names of the entries this environment's observation carries, for
+    /// the Section 9.2 audit.
+    #[must_use]
+    pub fn actor_entry_names(&self) -> Vec<&'static str> {
+        self.inner.actor_entry_names()
+    }
+
+    /// The outcome channel of the wrapped environment, which
+    /// [`outcome_task_fn`] drains.
+    #[must_use]
+    pub fn outcome_cell(&self) -> OutcomeCell {
+        self.inner.outcome_cell()
+    }
+}
+
+impl<T: HumanoidTask> Environment for DeployableEnv<T> {
+    fn observation_width(&self) -> usize {
+        self.actor.len()
+    }
+
+    fn action_width(&self) -> usize {
+        self.inner.action_width()
+    }
+
+    fn reset(&mut self, seed: SeedStream, observation: &mut [f64]) {
+        self.inner.reset(seed, &mut self.full);
+        self.unprojected = match self
+            .contract
+            .project_deployable(&self.full, &mut self.actor)
+        {
+            Ok(()) => false,
+            // `project_deployable` writes nothing on error, so `actor` still
+            // holds the previous episode's values; the flag is what keeps
+            // them from being acted on.
+            Err(_) => true,
+        };
+        assert_eq!(
+            observation.len(),
+            self.actor.len(),
+            "reset buffer must be observation_width() wide"
+        );
+        observation.copy_from_slice(&self.actor);
+    }
+
+    fn step(&mut self, action: &[f64], dt: robot_types::time::Duration) -> PhysicsStep {
+        let failure = |observation: Vec<f64>| PhysicsStep {
+            observation,
+            physics_failure: true,
+        };
+        if self.unprojected {
+            return failure(self.actor.clone());
+        }
+        let out = self.inner.step(action, dt);
+        if self
+            .contract
+            .project_deployable(&out.observation, &mut self.actor)
+            .is_err()
+        {
+            return failure(self.actor.clone());
+        }
+        self.full = out.observation;
+        PhysicsStep {
+            observation: self.actor.clone(),
+            physics_failure: out.physics_failure,
         }
     }
 }
@@ -520,6 +716,76 @@ mod tests {
         let mut env = standing_env();
         let mut short = vec![0.0; env.observation_width() - 1];
         env.reset(SeedStream::new(1, 0), &mut short);
+    }
+
+    /// SPECS.md Section 9.2: "exported actors must pass an observation audit
+    /// proving no privileged inputs remain." The stand task marks
+    /// `base_linear_velocity` (3) and `base_height` (1) privileged, so the
+    /// actor's observation is four scalars narrower than the critic's, and
+    /// those are exactly the four values it drops.
+    #[test]
+    fn the_actor_view_drops_the_privileged_entries_and_passes_the_audit() {
+        use crate::humanoid::HumanoidTask;
+
+        let inner = standing_env();
+        let spec = inner.task().observation_spec();
+        let full_width = inner.observation_width();
+        let mut env = DeployableEnv::new(inner).expect("the stand task declares a valid contract");
+
+        assert_eq!(env.observation_width(), full_width - 4);
+        assert!(
+            spec.actor_audit(&env.actor_entry_names()).is_empty(),
+            "the actor's entries must contain no privileged entry"
+        );
+        assert_eq!(env.action_width(), 29, "the G1 declares 29 drives");
+
+        let mut actor = vec![0.0; env.observation_width()];
+        env.reset(SeedStream::new(9, 0), &mut actor);
+        let out = env.step(&vec![0.0; env.action_width()], Duration::from_millis(5));
+        assert!(!out.physics_failure);
+        let full = env.full_observation().to_vec();
+        assert_eq!(full.len(), full_width);
+        assert_eq!(out.observation, full[..full_width - 4]);
+        // The environment's projection and the one a caller can run on the
+        // same observation are the same projection.
+        let mut by_hand = vec![0.0; env.observation_width()];
+        env.inner()
+            .project_actor(&full, &mut by_hand)
+            .expect("the full observation projects");
+        assert_eq!(by_hand, out.observation);
+        // The critic still sees the entries the actor does not, and they are
+        // not zeros that would make the projection unobservable.
+        let (start, end) = spec
+            .contract()
+            .unwrap()
+            .span_of("base_height")
+            .expect("the stand task declares a base height");
+        assert_eq!((start, end), (full_width - 1, full_width));
+        assert!(
+            full[start] > 0.4,
+            "the critic's base height should be the standing pelvis height, found {}",
+            full[start]
+        );
+    }
+
+    #[test]
+    fn a_reset_that_cannot_be_projected_makes_the_next_step_a_failure() {
+        let mut env = DeployableEnv::new(standing_env()).unwrap();
+        let mut obs = vec![0.0; env.observation_width()];
+        env.reset(SeedStream::new(4, 0), &mut obs);
+        assert!(
+            !env.step(&vec![0.0; env.action_width()], Duration::ZERO)
+                .physics_failure
+        );
+        env.unprojected = true;
+        assert!(
+            env.step(&vec![0.0; env.action_width()], Duration::ZERO)
+                .physics_failure,
+            "an unprojected reset must report a physics failure, not act on \
+             the previous episode's observation"
+        );
+        env.reset(SeedStream::new(5, 0), &mut obs);
+        assert!(!env.unprojected);
     }
 
     #[test]

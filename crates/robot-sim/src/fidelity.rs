@@ -21,7 +21,9 @@ use robot_artifacts::store::{write_immutable, StoreError};
 use robot_artifacts::toml::{parse, to_string, Table, TomlError, Value};
 use robot_model::joint::{JointKind, JointLimits, JointSpec};
 use robot_model::kinematics::{forward_kinematics, KinematicsError};
-use robot_model::link::{InertiaTensor, LinkSpec, MassProperties};
+use robot_model::link::{
+    CollisionGeometry, CollisionShape, InertiaTensor, LinkSpec, MassProperties,
+};
 use robot_model::pose::RigidPose;
 use robot_model::profile::{FirmwareContract, RobotProfile, PROFILE_SCHEMA_VERSION};
 use robot_types::frames::{FrameId, GravityConvention, Vec3};
@@ -30,18 +32,36 @@ use robot_types::schema::ExtensionTable;
 use robot_types::time::Duration;
 use robot_types::units::{Kilograms, NewtonMetres, Radians, RadiansPerSecond, Range};
 
-/// Battery identifier written into every report. Its version suffix tracks
-/// the battery contents (check set, canonical tolerances, horizons) and is
-/// bumped together with [`SCHEMA_VERSION`] whenever those change.
-pub const BATTERY: &str = "shared-analytic-v8";
+/// Battery identifier written into every report. Its version suffix versions
+/// the measured content — the check set, the canonical tolerances and the
+/// horizons — and moves only when that content changes.
+///
+/// This suffix and [`SCHEMA_VERSION`] are versioned independently, and since
+/// schema v10 they differ. [`SCHEMA_VERSION`] versions the report's format
+/// *and its admissibility rules* — what the reader accepts as a canonical
+/// row; `BATTERY` versions the measured content. Schema v10 changed an
+/// admissibility rule and nothing else: the `[[contact]]` rows stopped
+/// deriving a status from a timestep window, so a row this reader used to
+/// accept is now refused, while no check, tolerance or horizon moved. The
+/// schema version therefore bumped and the battery suffix deliberately did
+/// not — bumping it would assert a battery change that did not happen. That
+/// is the first schema change in this project's history that is not a battery
+/// change; v2 through v9 were all battery changes and bumped both.
+pub const BATTERY: &str = "shared-analytic-v9";
 /// Scope written into every report. The archival battery covers the analytic
-/// subset only: it contains no ground-contact check, so no report qualifies
-/// the floating-base G1 contact path (ADR 0010). See [`contact_applicability`].
+/// subset only: it has no G1 ground-contact check at any timestep, so no
+/// report qualifies the floating-base G1 contact path — and since 2026-11-29
+/// no report claims a timestep window over it either. See
+/// [`contact_applicability`] for what the `[[contact]]` rows say and why.
 pub const SCOPE: &str = "analytic-subset";
 /// Schema identifier written into every report.
 pub const SCHEMA: &str = "robot-sim.fidelity-report";
-/// Schema version written into every report.
-pub const SCHEMA_VERSION: i64 = 8;
+/// Schema version written into every report. It versions the report's format
+/// together with the reader's admissibility rules, so a report written under
+/// different rules is refused rather than reinterpreted under these ones. The
+/// reader refuses v5 through v9. See [`BATTERY`] for why the two version
+/// numbers are no longer equal.
+pub const SCHEMA_VERSION: i64 = 10;
 /// File name the report is written under.
 pub const REPORT_FILE: &str = "fidelity.toml";
 /// Largest total number of integration steps [`run_battery`] accepts for one
@@ -57,7 +77,7 @@ pub const INTEGRATOR_SEMI_IMPLICIT_EULER: &str = "semi-implicit-euler";
 /// The only solver the battery can run.
 pub const SOLVER_EXPLICIT_ABA: &str = "explicit-articulated-body";
 /// The checks the battery runs at every tier, in run order.
-pub const CHECK_NAMES: [&str; 10] = [
+pub const CHECK_NAMES: [&str; 11] = [
     "pendulum_period",
     "pendulum_trajectory",
     "pd_equilibrium",
@@ -72,11 +92,20 @@ pub const CHECK_NAMES: [&str; 10] = [
     "plane_normal_force_balance",
     "friction_cone_bound",
     "narrowphase_depth",
+    // Schema v9 adds the one row that steps a `World`, so that contact
+    // detection and `World::build_rows` are on a battery row's path at all.
+    // Appendix D M-30 (section 1.9) records why the three v8 rows are not
+    // enough: all 20 v8 cells were bitwise identical across the M-29
+    // contact-point change, because none of them reaches the convention.
+    "stepped_world_row_application_point",
+    // Schema v10 adds no check. It is an admissibility change -- the
+    // `[[contact]]` rows no longer derive a status from a timestep window --
+    // which is why `BATTERY` stays `shared-analytic-v9`; see [`BATTERY`].
 ];
 /// The physical system each battery check exercises, in [`CHECK_NAMES`] order.
 /// A reader rejects any row whose `system` differs from this table, so a
 /// standalone pendulum result cannot be relabelled as articulated evidence.
-const CHECK_SYSTEMS: [&str; 10] = [
+const CHECK_SYSTEMS: [&str; 11] = [
     "standalone_pendulum",
     "standalone_pendulum",
     "standalone_pendulum",
@@ -87,7 +116,18 @@ const CHECK_SYSTEMS: [&str; 10] = [
     "free_body_plane",
     "free_body_plane",
     "convex_pair_geometry",
+    "sphere_on_ground_stepped_world",
 ];
+/// The checks whose row carries a v6 maximum-error tolerance (`tolerance_abs`
+/// and `tolerance_rel`) rather than a scalar `tolerance`, in [`CHECK_NAMES`]
+/// order.
+///
+/// The reader decides a row's shape before it has resolved the row's tier, so
+/// it needs the per-name fact rather than
+/// [`FidelityCheck::series_tolerance`]'s per-tier value; the two are kept in
+/// step by `built_in_registry_matches_archival_name_system_and_tolerance_tables`.
+const SERIES_CHECKS: [&str; 2] = ["pendulum_trajectory", "stepped_world_row_application_point"];
+
 /// Top-level keys a report may carry. Anything else is rejected.
 const REPORT_KEYS: [&str; 11] = [
     "schema",
@@ -120,11 +160,19 @@ const CONTACT_KEYS: [&str; 4] = ["tier", "system", "status", "reason"];
 
 /// The system label of the floating-base G1 ground-contact path.
 pub const G1_CONTACT_SYSTEM: &str = "g1_floating_base_ground_contact";
-/// Shortest timestep, in nanoseconds, of the validated G1 stance range
-/// (ADR 0010: dt in [5e-5, 4e-4] s for the 2 s qualification).
-pub const G1_CONTACT_MIN_TIMESTEP_NANOS: i64 = 50_000;
-/// Longest timestep, in nanoseconds, of the validated G1 stance range.
-pub const G1_CONTACT_MAX_TIMESTEP_NANOS: i64 = 400_000;
+
+// The timestep window `dt in [5e-5, 4e-4] s` (`G1_CONTACT_MIN_TIMESTEP_NANOS`
+// and `_MAX_`, removed 2026-11-29) used to gate [`contact_applicability`]. It
+// came from ADR 0010's "Stability and the measured dt range", whose own header
+// says those measurements "describe the retired penalty path, which is reached
+// by no command": they were measured through
+// `MultibodyState::step_with_ground` and the sphere-penalty law of
+// `contact::GroundContact`, not through the `World` constraint path that
+// `robot sim multibody --floating` and every current run take. No window
+// measured on the live path has replaced it, so this module states none; see
+// [`contact_applicability`] for what the rows say instead. The constants are
+// not kept as documentation because a named bound invites a caller to re-grow
+// the gate from it.
 
 const GRAVITY: f64 = 9.81;
 const PENDULUM_LENGTH: f64 = 1.0;
@@ -424,11 +472,15 @@ pub fn not_applicable_checks() -> Vec<NotApplicable> {
 /// Whether the floating-base G1 ground-contact path is qualified at a tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContactStatus {
-    /// The tier's timestep is outside the ADR 0010 validated range, so G1
-    /// contact is not qualified there and no contact result is expected.
+    /// Retired as a verdict, kept as a readable value: until 2026-11-29 a tier
+    /// whose timestep fell outside ADR 0010's penalty-path window was recorded
+    /// as not qualified. [`contact_applicability`] no longer produces it — see
+    /// that function for why no window gates the rows — so a report carrying it
+    /// is refused by the reader as disagreeing with the canonical rows, with
+    /// the status named rather than as an unparseable word.
     NotApplicable,
-    /// The timestep is inside the validated range, but the archival battery
-    /// has no G1 contact check, so the contact path is still not measured.
+    /// The archival battery has no G1 contact check at any timestep, so the
+    /// contact path is not measured at this tier.
     NotMeasured,
 }
 
@@ -511,6 +563,14 @@ const G1_PROBE_START_CLEARANCE: f64 = 0.005;
 const G1_PROBE_GRAVITY: f64 = 9.806_65;
 /// Ground contact of the G1 probe (formerly `robot-cli`'s `FLOATING_GROUND` values,
 /// which the legacy penalty path used).
+///
+/// The probe still *is* that path: [`g1_zero_torque_probe`] steps
+/// `MultibodyState::step_with_ground` with this `GroundContact`, so the one
+/// measured G1 row in the report is a measurement of the sphere-penalty law
+/// ADR 0010 retires, not of `world::World`. Its `dt = 5e-4` s was also outside
+/// the window that function's ADR validated. The row is left exactly as it is
+/// — it is an archival measured number — and
+/// [`contact_applicability`] no longer borrows that ADR's window for a verdict.
 const G1_PROBE_GROUND: GroundContact = GroundContact {
     stiffness: 2.0e4,
     normal_damping: 200.0,
@@ -683,39 +743,68 @@ pub struct ContactApplicability {
     pub reason: String,
 }
 
-/// The G1 contact applicability of each tier, derived only from its timestep.
-/// A coarse tier outside the ADR 0010 range is `NotApplicable`; a tier inside
-/// it is `NotMeasured`, because the analytic battery never runs a G1 contact
-/// check. No status here says that G1 contact is qualified.
+/// The G1 contact applicability of each tier: [`ContactStatus::NotMeasured`]
+/// at every tier, because the analytic battery runs no G1 contact check at any
+/// timestep. No status here says that G1 contact is qualified.
+///
+/// # Why no timestep window gates this
+///
+/// Until 2026-11-29 this function compared the tier's timestep against
+/// `dt in [5e-5, 4e-4] s` and called a tier outside it `NotApplicable` — "G1
+/// contact is not qualified at this tier". That window is ADR 0010's, from its
+/// section "Stability and the measured dt range", and ADR 0010's own header
+/// says the measurements "describe the retired penalty path, which is reached
+/// by no command". The sweep stepped `MultibodyState::step_with_ground` with
+/// the sphere-penalty law of `contact::GroundContact`; the path a run takes now
+/// is `world::World` — composite dynamics, exact manifolds and the unified
+/// constraint solver — which has a different contact law, a different
+/// integrator entry point and a different stability frontier. A window
+/// measured on one of them does not bound the other, so the verdict was gated
+/// on a property of retired code.
+///
+/// Three replacements were available and this is why the third was taken:
+///
+/// 1. **Re-derive the window by measurement on the `World` path.** It would be
+///    one scenario on one host, and it would not change a single status: a
+///    tier inside any such window is still `NotMeasured`, because what makes
+///    G1 contact unmeasured is the absence of a G1 contact *check*
+///    ([`SCOPE`] is `analytic-subset`), not the timestep. The measurement
+///    would buy only the `NotApplicable` label outside the window.
+/// 2. **Re-use the nearest live-path record**, the 2 s G1 floating-stance
+///    sweep in `specs/09-fidelity-tiers.md`. It is on the `World` path, but it
+///    has no cell below 1e-4 s, so the retired window's *lower* bound would
+///    have no counterpart and would have to be invented; ten of its twelve
+///    cells predate the Appendix D M-29 contact-point change; and it judges a
+///    PD stance by pelvis drop and settled energy, which is not this battery's
+///    metric at all.
+/// 3. **State no window** and let the row carry its own ignorance. G1 contact
+///    is not measured by this battery at any tier, which is a fact about the
+///    battery and needs no sweep to support it. SPECS.md section 9.1 asks for
+///    a qualification of the contact path; a report that says `not_measured`
+///    at every tier reports the gap, where a dt-derived `not_applicable`
+///    reported a bound nothing in the current code has measured.
+///
+/// The harness's `reference` and `coarse` tiers are also a *measurement* axis
+/// — the timesteps the analytic battery is evaluated at (ADR 0008) — not run
+/// configurations, so a G1 stance stability frontier was never the right thing
+/// to judge their contact applicability by.
 #[must_use]
 pub fn contact_applicability(tiers: &[Tier]) -> Vec<ContactApplicability> {
     tiers
         .iter()
-        .map(|tier| {
-            let nanos = tier.timestep.nanos();
-            let range = format!(
-                "[{}, {}] ns (ADR 0010)",
-                G1_CONTACT_MIN_TIMESTEP_NANOS, G1_CONTACT_MAX_TIMESTEP_NANOS
-            );
-            let (status, reason) = if (G1_CONTACT_MIN_TIMESTEP_NANOS..=G1_CONTACT_MAX_TIMESTEP_NANOS)
-                .contains(&nanos)
-            {
-                (
-                    ContactStatus::NotMeasured,
-                    format!("timestep {nanos} ns is inside the validated G1 contact range {range}, but the analytic battery has no G1 contact check; G1 contact is not measured at this tier"),
-                )
-            } else {
-                (
-                    ContactStatus::NotApplicable,
-                    format!("timestep {nanos} ns is outside the validated G1 contact range {range}; G1 contact is not qualified at this tier"),
-                )
-            };
-            ContactApplicability {
-                tier: tier.name.clone(),
-                system: G1_CONTACT_SYSTEM.to_owned(),
-                status,
-                reason,
-            }
+        .map(|tier| ContactApplicability {
+            tier: tier.name.clone(),
+            system: G1_CONTACT_SYSTEM.to_owned(),
+            status: ContactStatus::NotMeasured,
+            reason: format!(
+                "timestep {} ns: the archival battery runs no G1 contact check, so G1 contact \
+                 is not measured at this tier. No timestep window gates this row: the only \
+                 measured G1 contact dt range, ADR 0010 dt in [5e-5, 4e-4] s, was measured on \
+                 the sphere-penalty path that ADR 0010 retires as reached by no command, and \
+                 the live World constraint path has no range measured by this battery \
+                 (SPECS.md section 9.1)",
+                tier.timestep.nanos()
+            ),
         })
         .collect()
 }
@@ -841,7 +930,7 @@ impl FidelityReport {
         to_string(&root)
     }
 
-    /// Validates the v7 report layout without executing any simulation.
+    /// Validates the current report layout without executing any simulation.
     /// Declared reports require exactly [`declared_tiers`]; custom experiments
     /// must be explicitly labeled. Both modes require canonical check rows,
     /// tolerances, pass flags and not-applicable entries.
@@ -1360,7 +1449,7 @@ fn check_steps(checks: &[&dyn FidelityCheck], tiers: &[Tier]) -> Result<u128, Ba
 }
 
 /// The built-in checks, in [`CHECK_NAMES`] order.
-const BUILTIN_CHECKS: [&dyn FidelityCheck; 10] = [
+const BUILTIN_CHECKS: [&dyn FidelityCheck; 11] = [
     &PendulumPeriod,
     &PendulumTrajectory,
     &PdEquilibrium,
@@ -1371,6 +1460,7 @@ const BUILTIN_CHECKS: [&dyn FidelityCheck; 10] = [
     &PlaneNormalForceBalance,
     &FrictionConeBound,
     &NarrowphaseDepth,
+    &SteppedWorldRowApplicationPoint,
 ];
 
 /// Tolerance for the contact force-balance check: the total normal force must
@@ -1385,6 +1475,62 @@ const FRICTION_CONE_TOLERANCE: f64 = 1e-9;
 const NARROWPHASE_DEPTH_TOLERANCE: f64 = 1e-6;
 /// Horizon for the contact checks.
 const PLANE_HORIZON_NANOS: u64 = 2_000_000_000;
+
+/// Radius of the sphere in the stepped-`World` row, metres.
+///
+/// `0.125`, `0.25` ([`WORLD_ROW_GROUND_HEIGHT`]) and their sum are all
+/// exact in binary, so the release state has the sphere's lowest point exactly
+/// on the plane rather than a rounding step below it — which
+/// `World::rest_state_at` refuses as `BelowGround`, and which would otherwise
+/// put a `2.8e-17` m offset into the oracle's own arithmetic.
+const WORLD_ROW_RADIUS: f64 = 0.125;
+/// Mass of that sphere, kilograms. Its inertia is the solid sphere's own
+/// `2/5 m r^2`, so the fixture is a body and not a point mass with an invented
+/// tensor.
+const WORLD_ROW_MASS: f64 = 2.0;
+/// World height of the plane the sphere rests on, metres.
+///
+/// Deliberately not zero. Every quantity this row measures is an offset from
+/// the plane, and an oracle (or a row builder) that quietly assumed the plane
+/// was at the origin would agree with a correct one at `z = 0` and nowhere
+/// else.
+const WORLD_ROW_GROUND_HEIGHT: f64 = 0.25;
+/// Coulomb friction of that plane. At rest the tangential velocity is zero and
+/// so is the friction force; the coefficient is non-zero so that the row runs
+/// the pyramidal `condim = 3` path the stepper uses by default rather than a
+/// frictionless special case.
+const WORLD_ROW_FRICTION: f64 = 0.8;
+/// Horizon of the stepped-`World` row: long enough for the soft contact to
+/// settle at `solref` time constant 0.02 s, which is 50 time constants.
+const WORLD_ROW_HORIZON_NANOS: u64 = 1_000_000_000;
+/// Largest accepted application-point and lever-arm error at the `reference`
+/// tier (100 us), metres.
+///
+/// # Where the number comes from
+///
+/// The compared relation is an exact geometric identity at any state (see
+/// [`stepped_world_row_application_point`]), so the only error admitted is
+/// floating-point rounding, and the bound is derived from the fixture's
+/// geometry rather than from a run. The longest length entering either side is
+/// `h + r = 0.375` m, whose unit in the last place is `2^-53 * 0.5 = 5.6e-17`
+/// m; the narrow phase, the row builder and the oracle together apply fewer
+/// than sixteen additions, halvings and multiplications to those lengths, so
+/// the floor is below `1e-15` m. `1e-12` is three orders above that floor and
+/// eight orders **below** the quantity under test: the resting `depth/2` is
+/// `1.88e-4` m (measured, both declared tiers), which is what the pre-M-29
+/// convention would move the cell by. Measured: exactly `0.0` at both declared
+/// tiers, and `1.4e-17` m at a deliberately gross 200 ms tier.
+const WORLD_ROW_REFERENCE_TOLERANCE: f64 = 1e-12;
+/// The same at the `coarse` tier (1 ms), metres.
+///
+/// Equal to [`WORLD_ROW_REFERENCE_TOLERANCE`], and the equality is the
+/// derivation rather than an omission: the identity this row tests is
+/// geometric, so its error floor is rounding and does not scale with the
+/// timestep, and the resting penetration that sets the falsification gap is
+/// `3.78e-4` m at 100 us against `3.78e-4` m at 1 ms — the same to three
+/// figures. A row whose bound was loosened with the timestep would be claiming
+/// a timestep dependence this quantity does not have.
+const WORLD_ROW_COARSE_TOLERANCE: f64 = 1e-12;
 
 /// A free body resting on a plane through the unified solver: the total normal
 /// force must balance the weight.
@@ -1404,8 +1550,11 @@ const PLANE_HORIZON_NANOS: u64 = 2_000_000_000;
 /// a surface witness to the midpoint of the two witnesses, and every number in
 /// this battery, at both declared tiers, was **bitwise unchanged** by it — which
 /// is a statement about this battery's coverage and not a confirmation of the
-/// change. M-20 stays open for that reason: the row that would have caught M-29
-/// is a `World`-level ground-contact check, and the battery has none.
+/// change. Appendix D **M-30** (section 1.9) is the entry that owns that
+/// residual and states the reason: the row that would have caught M-29 is a
+/// `World`-level ground-contact check. Schema v9 adds it as
+/// [`stepped_world_row_application_point`]; M-20, which asked only for contact,
+/// collision and constraint rows, is satisfied by the three v8 rows existing.
 fn plane_normal_force_balance(dt: Duration) -> Result<Measurement, BatteryError> {
     use crate::composite::{com_vel, forward_dynamics, position, CompositeModel, CompositeState};
     use crate::solver::{contact_rows, default_solimp, default_solref, solve, SolverConfig};
@@ -1660,6 +1809,175 @@ fn narrowphase_depth(_dt: Duration) -> Result<Measurement, BatteryError> {
     Ok(Measurement::new(worst, worst_at))
 }
 
+/// A sphere resting on the ground plane of a **stepped `World`**: the row the
+/// stepper built must be applied midway between the two surfaces.
+///
+/// This is the row Appendix D **M-30** asks for, and the only battery row whose
+/// path includes contact detection and `World::build_rows`. The three schema-v8
+/// contact rows call [`crate::solver::contact_rows`] directly on a hand-written
+/// scenario (see [`plane_normal_force_balance`]), so all 20 of their cells were
+/// bitwise identical across the M-29 contact-point change — a statement about
+/// the battery's coverage, not evidence about that change. This row is
+/// falsifiable by exactly that convention.
+///
+/// # The fixture
+///
+/// One free body of mass [`WORLD_ROW_MASS`] carrying one sphere collider of
+/// radius [`WORLD_ROW_RADIUS`] at the link origin, released from rest with
+/// its lowest point exactly on a plane at [`WORLD_ROW_GROUND_HEIGHT`]. Not
+/// the G1: M-30 names a single collision shape on the ground plane as the
+/// smallest sufficient fixture, and a single sphere is the one configuration
+/// whose contact geometry is closed-form at every step.
+///
+/// Declared [`crate::options::SimOptions`]: the tier's timestep, semi-implicit
+/// Euler, the primal-Newton constraint solver, `condim = 3`, no margin, no gap,
+/// no contact-slot budget, warm start on, and the example's default `solref` and
+/// `solimp`. The tier's `solver` field names the smooth-dynamics method
+/// (`SOLVER_EXPLICIT_ABA`) and is not the constraint solver, exactly as it is
+/// for the v8 contact rows.
+///
+/// # The oracle, derived by hand
+///
+/// The sphere's centre is the free joint's own translation `(x, y, z)` and, with
+/// the centre of mass at the link origin and no rotation, is also the body's
+/// centre of mass. For a sphere against the horizontal plane `z = h`:
+///
+/// 1. the witness on the sphere is its lowest point, `(x, y, z - r)`;
+/// 2. the witness on the plane is that point projected onto the plane,
+///    `(x, y, h)`;
+/// 3. the penetration depth is their separation, `depth = h - (z - r)`;
+/// 4. the application point is the **midpoint of the two witnesses**,
+///    `(x, y, (z - r + h)/2)`, which is `depth/2` above the sphere's lowest
+///    point and `depth/2` below the plane
+///    (`docs/example-system-specs/04` and `05`, `collision::Contact::point`);
+/// 5. the normal is `+z`, so the lever arm of the normal about the centre of
+///    mass is `(application point - centre of mass) . n = (h - z - r)/2`, which
+///    is `depth/2 - r`: the pre-M-29 convention gives `-r` instead, and the two
+///    differ by `depth/2`.
+///
+/// The measured cell is the largest absolute error, in metres and over every
+/// contact of every step, of items 1, 2, 4 and 5 against what
+/// [`crate::world::ContactIdentity`] recorded — `witness_a`, `witness_b`,
+/// `point` and the lever arm computed from `point`. `World::build_rows` passes
+/// one `at` to both `solver::contact_rows` and the identity record, so the
+/// recorded point *is* the point the row's Jacobian was built at; reading the
+/// record is reading the row. That record is also what SPECS.md section 9.1
+/// requires of every contact ("each contact point MUST report its penetration
+/// and force, so that a run can show which shape touched the plane").
+///
+/// `q` is read **before** each step, because the rows are built at the state the
+/// step starts from; comparing against the integrated state would add a spurious
+/// `O(dt * v)` term and make the cell a measure of the integrator.
+///
+/// # Why the weight is not the cell
+///
+/// M-30's acceptance condition says it outright: `m g` is invariant under any
+/// choice of application point, so a row whose oracle is the total normal force
+/// cannot close the entry. The weight balance is checked against the same
+/// fixture in this module's own test
+/// (`the_stepped_world_row_carries_the_weight_at_both_declared_tiers`), to one
+/// percent of `m g`, and `plane_normal_force_balance` keeps the archival
+/// force-balance cell. Keeping it out of the cell also keeps the
+/// cell in one unit, which is the complaint step 04 records against
+/// `aba_rne_closed_form`.
+///
+/// # A run that never touched the plane fails
+///
+/// If no step produced a contact, the measurement is `NaN` rather than zero: a
+/// zero would be the abstention M-30 was written about, reported as a pass.
+fn stepped_world_row_application_point(dt: Duration) -> Result<Measurement, BatteryError> {
+    stepped_world_row(dt, WORLD_ROW_GROUND_HEIGHT)
+}
+
+/// [`stepped_world_row_application_point`] against a plane at `height`.
+///
+/// The sphere is always released with its lowest point at
+/// [`WORLD_ROW_GROUND_HEIGHT`], so the archival row's `height` puts it
+/// exactly in touch, and a lower plane releases it above one — which is how
+/// the no-contact case, reported as `NaN`, is reachable from a test rather than
+/// being an unexercised branch.
+fn stepped_world_row(dt: Duration, height: f64) -> Result<Measurement, BatteryError> {
+    use crate::options::{Integrator, SimOptions, SolverAlgorithm};
+    use crate::world::{Ground, World};
+
+    let name = "stepped_world_row_application_point";
+    let (r, h) = (WORLD_ROW_RADIUS, height);
+    let options = SimOptions {
+        timestep: dt,
+        integrator: Integrator::SemiImplicitEuler,
+        solver: SolverAlgorithm::Newton,
+        condim: 3,
+        ..SimOptions::default()
+    };
+    let profile = free_sphere_body(WORLD_ROW_MASS, r);
+    let mut world = World::from_profile(&profile, options).with_ground(Ground {
+        height: h,
+        friction: WORLD_ROW_FRICTION,
+    });
+    // The fixture declares exactly one `Free` joint at the root, so its
+    // position coordinates are `q[0..7]`, translation first (02 section 2.3).
+    // Asserted rather than assumed, because the oracle reads `q[0..3]` as the
+    // sphere's centre.
+    if world.nq() != 7 || world.nv() != 6 {
+        return Err(BatteryError::CheckFailed {
+            name: name.to_owned(),
+            message: format!(
+                "the resting-sphere fixture must be one free body: nq={} nv={}",
+                world.nq(),
+                world.nv()
+            ),
+        });
+    }
+    let mut state = world
+        .rest_state_at(&[[0.0, 0.0, WORLD_ROW_GROUND_HEIGHT + r, 1.0, 0.0, 0.0, 0.0]])
+        .map_err(|e| BatteryError::CheckFailed {
+            name: name.to_owned(),
+            message: format!("the sphere could not be placed on the plane: {e:?}"),
+        })?;
+    let tau = vec![0.0; world.nv()];
+    let steps = steps_for(WORLD_ROW_HORIZON_NANOS, dt);
+
+    let mut worst = 0.0f64;
+    let mut worst_at = 0usize;
+    let mut seen = 0usize;
+    for step in 0..steps {
+        let (x, y, z) = (state.q[0], state.q[1], state.q[2]);
+        let report = world
+            .step(&mut state, &tau)
+            .map_err(BatteryError::Composite)?;
+        // One contact point, however many rows the pyramid gave it.
+        for id in report
+            .contact_identity
+            .iter()
+            .filter(|id| id.row == id.first_row)
+        {
+            seen += 1;
+            let lowest = [x, y, z - r];
+            let on_plane = [x, y, h];
+            let midpoint = [x, y, 0.5 * ((z - r) + h)];
+            let mut error = 0.0f64;
+            for k in 0..3 {
+                error = error.max((id.witness_a[k] - lowest[k]).abs());
+                error = error.max((id.witness_b[k] - on_plane[k]).abs());
+                error = error.max((id.point[k] - midpoint[k]).abs());
+            }
+            // Item 5: the lever arm of the normal about the centre of mass.
+            let arm = (0..3)
+                .map(|k| (id.point[k] - [x, y, z][k]) * id.normal[k])
+                .sum::<f64>();
+            error = error.max((arm - 0.5 * (h - z - r)).abs());
+            if error > worst {
+                worst = error;
+                worst_at = step as usize;
+            }
+        }
+    }
+    if seen == 0 {
+        return Ok(Measurement::new(f64::NAN, steps as usize));
+    }
+    Ok(Measurement::new(worst, worst_at))
+}
+
 struct PlaneNormalForceBalance;
 
 impl FidelityCheck for PlaneNormalForceBalance {
@@ -1718,6 +2036,39 @@ impl FidelityCheck for NarrowphaseDepth {
     fn steps(&self, _tier: &Tier) -> u64 {
         // Geometry only: no integration, so no steps to budget.
         0
+    }
+}
+
+struct SteppedWorldRowApplicationPoint;
+
+impl FidelityCheck for SteppedWorldRowApplicationPoint {
+    fn name(&self) -> &'static str {
+        "stepped_world_row_application_point"
+    }
+    fn system(&self) -> &'static str {
+        system_of(self.name())
+    }
+    fn tolerance(&self) -> f64 {
+        WORLD_ROW_REFERENCE_TOLERANCE
+    }
+    /// Tier-indexed through the same mechanism the trajectory row uses: an
+    /// absolute pointwise bound with `rel = 0`, because the cell persists one
+    /// maximum raw error in metres and the step it occurred at.
+    fn series_tolerance(&self, tier: &Tier) -> Option<oracle::Tolerance> {
+        Some(oracle::Tolerance {
+            abs: if tier.timestep.nanos() <= 100_000 {
+                WORLD_ROW_REFERENCE_TOLERANCE
+            } else {
+                WORLD_ROW_COARSE_TOLERANCE
+            },
+            rel: 0.0,
+        })
+    }
+    fn measure(&self, tier: &Tier) -> Result<Option<Measurement>, BatteryError> {
+        Ok(Some(stepped_world_row_application_point(tier.timestep)?))
+    }
+    fn steps(&self, tier: &Tier) -> u64 {
+        steps_for(WORLD_ROW_HORIZON_NANOS, tier.timestep)
     }
 }
 
@@ -2230,6 +2581,43 @@ fn free_body(mass: f64, inertia: InertiaTensor) -> RobotProfile {
     wrap_profile(vec![joint], vec![world, body])
 }
 
+/// A single free body carrying one sphere collider at the link origin: the
+/// fixture of [`stepped_world_row_application_point`], and the smallest thing that
+/// can be rested on a `World`'s ground plane.
+///
+/// The inertia is the solid sphere's own `2/5 m r^2` about each axis, so the
+/// body is a sphere and not a point mass with an invented tensor.
+fn free_sphere_body(mass: f64, radius: f64) -> RobotProfile {
+    let world = empty_link(0, "world", MassProperties::MASSLESS);
+    let joint = JointSpec {
+        id: JointId::new(0),
+        name: Name::new("base").expect("valid literal"),
+        kind: JointKind::Free,
+        parent: LinkId::new(0),
+        child: LinkId::new(1),
+        origin: RigidPose::IDENTITY,
+        axis: Vec3::ZERO,
+        limits: JointLimits::unbounded(RadiansPerSecond(1000.0), NewtonMetres(1000.0)),
+        sign: 1.0,
+        zero_offset: 0.0,
+    };
+    let i = 0.4 * mass * radius * radius;
+    let ball = LinkSpec {
+        id: LinkId::new(1),
+        name: Name::new("ball").expect("valid literal"),
+        mass: MassProperties {
+            mass: Kilograms(mass),
+            center_of_mass: Vec3::ZERO,
+            inertia: InertiaTensor::diagonal(i, i, i),
+        },
+        collision: vec![CollisionShape {
+            geometry: CollisionGeometry::Sphere { radius },
+            pose: RigidPose::IDENTITY,
+        }],
+    };
+    wrap_profile(vec![joint], vec![world, ball])
+}
+
 fn empty_link(id: u32, name: &str, mass: MassProperties) -> LinkSpec {
     LinkSpec {
         id: LinkId::new(id),
@@ -2388,7 +2776,7 @@ fn read_check(t: &Table) -> Result<TierCheck, ReportError> {
             "check {name:?} is labelled {system:?}, its system is {canonical:?}"
         )));
     }
-    let series_tolerance = if name == "pendulum_trajectory" {
+    let series_tolerance = if SERIES_CHECKS.contains(&name) {
         if t.get("tolerance").is_some() {
             return Err(invalid(
                 "series check must not have scalar tolerance".to_owned(),
@@ -2595,6 +2983,18 @@ mod tests {
             assert_eq!(check.name(), CHECK_NAMES[index]);
             assert_eq!(check.system(), CHECK_SYSTEMS[index]);
             assert_eq!(canonical_tolerance(check.name()), Some(check.tolerance()));
+            // The reader's per-name series table and the per-tier declaration
+            // cannot drift apart: a row the battery gives a series tolerance at
+            // any declared tier is a row the reader must read as one.
+            let declared_series = declared_tiers()
+                .iter()
+                .any(|tier| check.series_tolerance(tier).is_some());
+            assert_eq!(
+                declared_series,
+                SERIES_CHECKS.contains(&check.name()),
+                "{} is series={declared_series} but the reader table disagrees",
+                check.name()
+            );
         }
         assert!(canonical_tolerance("custom_check").is_none());
     }
@@ -2628,11 +3028,13 @@ mod tests {
     }
 
     #[test]
-    fn v8_report_round_trips_the_per_check_sample_index() {
+    fn v10_report_round_trips_the_per_check_sample_index() {
         let report = declared();
         let text = report.to_toml();
-        assert!(text.contains("schema_version = 8"));
-        assert!(text.contains("battery = \"shared-analytic-v8\""));
+        assert!(text.contains("schema_version = 10"));
+        // The battery suffix stays at v9 across the v10 bump: v10 changed an
+        // admissibility rule, not the measured content. See `BATTERY`.
+        assert!(text.contains("battery = \"shared-analytic-v9\""));
         let parsed = FidelityReport::from_toml(&text).unwrap();
         assert_eq!(parsed, report);
         let stored = declared_check("reference", "aba_rne_closed_form");
@@ -2778,11 +3180,17 @@ mod tests {
     }
 
     #[test]
-    fn v8_reader_refuses_a_v7_report() {
+    fn v10_reader_refuses_a_v9_report() {
+        // A v9 report differs from a v10 one in `schema_version` alone, since
+        // the battery identifier is unchanged, and a v9 report may carry
+        // `status = "not_applicable"` on its coarse `[[contact]]` row. The
+        // version key is therefore the whole refusal, which is why it had to
+        // move when the admissibility rules changed. (An earlier battery
+        // identifier is refused separately by
+        // `reader_rejects_a_wrong_battery_name`.)
         let text = declared()
             .to_toml()
-            .replace("schema_version = 8", "schema_version = 7")
-            .replace("shared-analytic-v8", "shared-analytic-v7");
+            .replace("schema_version = 10", "schema_version = 9");
         assert!(matches!(
             FidelityReport::from_toml(&text),
             Err(ReportError::Invalid(_))
@@ -2898,6 +3306,178 @@ mod tests {
         // Semi-implicit Euler free fall has relative error exactly dt / t.
         assert!((fine.measured - 1e-4).abs() < 1e-9, "{}", fine.measured);
         assert!((coarse.measured - 1e-3).abs() < 1e-9, "{}", coarse.measured);
+    }
+
+    /// Appendix D **M-30**: the one battery row whose path includes contact
+    /// detection and `World::build_rows`. The cell is the application point and
+    /// the normal's lever arm against the hand-derived midpoint oracle.
+    #[test]
+    fn the_stepped_world_row_is_the_midpoint_of_its_witnesses_at_both_declared_tiers() {
+        for tier in declared_tiers() {
+            let c = declared_check(&tier.name, "stepped_world_row_application_point");
+            assert_eq!(c.system, "sphere_on_ground_stepped_world");
+            assert!(
+                c.pass,
+                "{} measured {} tol {}",
+                tier.name, c.measured, c.tolerance
+            );
+            // Not merely inside the bound: the identity is exact, so anything
+            // near the bound would mean the oracle and the row disagree about
+            // the convention rather than about rounding.
+            assert!(c.measured < 1e-15, "{} measured {}", tier.name, c.measured);
+            assert_eq!(
+                c.series_tolerance,
+                Some(oracle::Tolerance {
+                    abs: WORLD_ROW_REFERENCE_TOLERANCE,
+                    rel: 0.0
+                })
+            );
+        }
+    }
+
+    /// The `m g` half of M-30's oracle, kept out of the archival cell because
+    /// `m g` is invariant under the choice of application point and so cannot
+    /// falsify the convention. Here it says the scenario really is a sphere at
+    /// rest carrying its own weight, which is what makes the geometric cell a
+    /// statement about a resting contact.
+    #[test]
+    fn the_stepped_world_row_carries_the_weight_at_both_declared_tiers() {
+        for tier in declared_tiers() {
+            let (report, state, _) = stepped_world_settled(tier.timestep);
+            let weight = WORLD_ROW_MASS * 9.806_65;
+            assert_eq!(report.contacts, 1, "{}", tier.name);
+            // condim 3 with a non-zero friction coefficient: four pyramid
+            // edges, one contact point.
+            assert_eq!(report.rows, 4, "{}", tier.name);
+            assert_eq!(report.dropped_contacts, 0);
+            // One percent of `m g`: the soft constraint's steady-state force
+            // is the weight up to the residual the solver stops at, and the
+            // measured deviation is 7e-7 relative. One percent is a loose
+            // bound that still refuses a body that is bouncing or sinking.
+            let relative = (report.normal_force - weight).abs() / weight;
+            assert!(
+                relative <= 0.01,
+                "{} normal force {} against m g {weight}",
+                tier.name,
+                report.normal_force
+            );
+            // And it is resting: penetrating, slowly, in the margin the soft
+            // constraint settles at rather than bouncing or sinking.
+            let id = report.contact_identity[0];
+            assert!(id.depth > 0.0 && id.depth < 1e-3, "depth {}", id.depth);
+            assert!(state.qd.iter().all(|v| v.abs() < 1e-6), "qd {:?}", state.qd);
+        }
+    }
+
+    /// Appendix D **M-30**'s acceptance condition, as a permanent test: the
+    /// cell must move beyond its own tolerance when the application point goes
+    /// back to the pre-M-29 convention.
+    ///
+    /// The pre-M-29 `World::build_rows` passed `collision::Contact::point_a` as
+    /// the ground row's application point, and that value is still recorded, as
+    /// `ContactIdentity::witness_a`. Feeding the row's own comparison that
+    /// point instead of `point` is therefore exactly the substitution, measured
+    /// without a second copy of the stepper: it misses the midpoint by
+    /// `depth/2`, which is eight orders above the tolerance. The substitution
+    /// was also made in `World::build_rows` itself, in a scratch tree, and
+    /// failed the row at `1.890e-4` m against `1e-12` (reported with this
+    /// change).
+    #[test]
+    fn the_stepped_world_row_fails_under_the_pre_m29_application_point() {
+        let honest = stepped_world_row_application_point(Duration::from_micros(100)).unwrap();
+        assert!(honest.value <= WORLD_ROW_REFERENCE_TOLERANCE);
+        let (report, _, worst_half_depth) = stepped_world_settled(Duration::from_micros(100));
+        let id = report.contact_identity[0];
+        // The pre-M-29 point, with the oracle midpoint unchanged.
+        let midpoint = [
+            0.5 * (id.witness_a[0] + id.witness_b[0]),
+            0.5 * (id.witness_a[1] + id.witness_b[1]),
+            0.5 * (id.witness_a[2] + id.witness_b[2]),
+        ];
+        let substituted = (0..3)
+            .map(|k| (id.witness_a[k] - midpoint[k]).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            (substituted - id.depth / 2.0).abs() < 1e-18,
+            "the substitution should miss by exactly depth/2: {substituted} against {}",
+            id.depth / 2.0
+        );
+        assert!(
+            substituted > 1e8 * WORLD_ROW_REFERENCE_TOLERANCE,
+            "substituted error {substituted} is not beyond the tolerance by a margin"
+        );
+        // Over the whole run the worst case is the deepest step, deeper still.
+        assert!(worst_half_depth >= substituted);
+        assert!(
+            worst_half_depth > WORLD_ROW_REFERENCE_TOLERANCE,
+            "worst {worst_half_depth}"
+        );
+    }
+
+    /// A run that never reaches the plane reports `NaN`, not the zero error of
+    /// a row that saw nothing. That zero is the abstention M-30 was written
+    /// about, and it would have been recorded as a pass.
+    #[test]
+    fn a_stepped_world_row_that_never_touches_the_plane_is_not_a_pass() {
+        // Released 5.25 m above the plane; free fall covers 4.9 m in the
+        // horizon, so no step produces a contact.
+        let m = stepped_world_row(Duration::from_micros(100), -5.0).unwrap();
+        assert!(m.value.is_nan(), "{m:?}");
+        assert!(
+            !Check::for_series(
+                "stepped_world_row_application_point",
+                "sphere_on_ground_stepped_world",
+                oracle::Tolerance {
+                    abs: WORLD_ROW_REFERENCE_TOLERANCE,
+                    rel: 0.0
+                },
+                m
+            )
+            .pass
+        );
+    }
+
+    /// Steps the M-30 fixture over its horizon and returns the final step's
+    /// report, the final state, and the worst `depth/2` over the run (the size
+    /// of the pre-M-29 displacement at its largest).
+    fn stepped_world_settled(dt: Duration) -> (crate::world::StepReport, crate::world::State, f64) {
+        use crate::options::{Integrator, SimOptions, SolverAlgorithm};
+        use crate::world::{Ground, World};
+
+        let options = SimOptions {
+            timestep: dt,
+            integrator: Integrator::SemiImplicitEuler,
+            solver: SolverAlgorithm::Newton,
+            condim: 3,
+            ..SimOptions::default()
+        };
+        let profile = free_sphere_body(WORLD_ROW_MASS, WORLD_ROW_RADIUS);
+        let mut world = World::from_profile(&profile, options).with_ground(Ground {
+            height: WORLD_ROW_GROUND_HEIGHT,
+            friction: WORLD_ROW_FRICTION,
+        });
+        let mut state = world
+            .rest_state_at(&[[
+                0.0,
+                0.0,
+                WORLD_ROW_GROUND_HEIGHT + WORLD_ROW_RADIUS,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+            ]])
+            .expect("the sphere rests exactly on the plane");
+        let tau = vec![0.0; world.nv()];
+        let mut worst_half_depth = 0.0f64;
+        let mut last = None;
+        for _ in 0..steps_for(WORLD_ROW_HORIZON_NANOS, dt) {
+            let report = world.step(&mut state, &tau).expect("the fixture steps");
+            for id in &report.contact_identity {
+                worst_half_depth = worst_half_depth.max(id.depth / 2.0);
+            }
+            last = Some(report);
+        }
+        (last.expect("a non-empty horizon"), state, worst_half_depth)
     }
 
     #[test]
@@ -3329,10 +3909,12 @@ mod tests {
     fn declared_tiers_fit_the_battery_step_budget() {
         // Schema v8 adds the two contact checks, each over a 2 s horizon at
         // both declared tiers, which is where the increase from v7's 539 000
-        // comes from. The narrow-phase check integrates nothing.
+        // comes from. The narrow-phase check integrates nothing. Schema v9's
+        // stepped-`World` row adds a 1 s horizon at each tier: 10 000 + 1 000
+        // steps, 583 000 to 594 000.
         let required = battery_steps(&declared_tiers()).unwrap();
-        assert_eq!(required, 583_000);
-        assert_eq!(required + u128::from(G1_PROBE_MAX_STEPS), 587_000);
+        assert_eq!(required, 594_000);
+        assert_eq!(required + u128::from(G1_PROBE_MAX_STEPS), 598_000);
         assert!(required <= u128::from(MAX_BATTERY_STEPS));
     }
 
@@ -3356,9 +3938,10 @@ mod tests {
     #[test]
     fn explicit_step_limit_is_enforced_exactly() {
         let coarse = [declared_tiers()[1].clone()];
-        // v7's 49 000 plus the two schema-v8 plane-contact checks, each a 2 s
-        // horizon at the coarse tier's 1 ms step.
-        let required = 53_000 + G1_PROBE_MAX_STEPS;
+        // v7's 49 000, plus the two schema-v8 plane-contact checks at a 2 s
+        // horizon each, plus the schema-v9 stepped-`World` row at a 1 s
+        // horizon, all at the coarse tier's 1 ms step.
+        let required = 54_000 + G1_PROBE_MAX_STEPS;
         assert!(matches!(
             run_battery_with_limit(&coarse, required - 1),
             Err(BatteryError::StepBudget {
@@ -3421,9 +4004,15 @@ mod tests {
         let reference = contact.iter().find(|c| c.tier == "reference").unwrap();
         let coarse = contact.iter().find(|c| c.tier == "coarse").unwrap();
         assert_eq!(reference.status, ContactStatus::NotMeasured);
-        assert_eq!(coarse.status, ContactStatus::NotApplicable);
-        assert!(coarse.reason.contains("outside"), "{}", coarse.reason);
+        // Not `NotApplicable`: the coarse row said "not qualified at this
+        // tier" on the strength of ADR 0010's penalty-path dt window, which
+        // that ADR's header retires as "reached by no command". Both rows now
+        // report the fact that holds at every timestep -- the battery runs no
+        // G1 contact check -- and each row names the retired provenance.
+        assert_eq!(coarse.status, ContactStatus::NotMeasured);
         for c in contact {
+            assert!(c.reason.contains("No timestep window gates this row"));
+            assert!(c.reason.contains("ADR 0010"), "{}", c.reason);
             assert_eq!(c.system, G1_CONTACT_SYSTEM);
             assert!(!c.reason.contains("qualified at") || c.reason.contains("not qualified"));
         }
@@ -3434,7 +4023,11 @@ mod tests {
         // read as claiming it. Schema v8 adds plane-contact and friction rows
         // to the battery, and they are named for what they measure
         // (`plane_normal_force_balance`, `friction_cone_bound`) precisely so
-        // this guard keeps its meaning.
+        // this guard keeps its meaning. Schema v9's row is the one that steps a
+        // `World` and reads back a real contact record, and it is named
+        // `stepped_world_row_application_point` for the same reason: the
+        // quantity it measures is the row's application point, and no battery
+        // name may read as a claim about the `[[contact]]` rows.
         assert!(CHECK_NAMES.iter().all(|name| !name.contains("contact")));
     }
 
@@ -3450,38 +4043,41 @@ mod tests {
     }
 
     #[test]
-    fn contact_range_bounds_follow_adr_0010() {
-        let at = |nanos: i64| {
-            contact_applicability(&[Tier::semi_implicit("t", Duration::from_nanos(nanos))])[0]
-                .status
+    fn contact_applicability_is_not_gated_by_any_timestep_window() {
+        let row = |nanos: i64| {
+            contact_applicability(&[Tier::semi_implicit("t", Duration::from_nanos(nanos))])
+                .remove(0)
         };
-        assert_eq!(
-            at(G1_CONTACT_MIN_TIMESTEP_NANOS - 1),
-            ContactStatus::NotApplicable
-        );
-        assert_eq!(
-            at(G1_CONTACT_MIN_TIMESTEP_NANOS),
-            ContactStatus::NotMeasured
-        );
-        assert_eq!(
-            at(G1_CONTACT_MAX_TIMESTEP_NANOS),
-            ContactStatus::NotMeasured
-        );
-        assert_eq!(
-            at(G1_CONTACT_MAX_TIMESTEP_NANOS + 1),
-            ContactStatus::NotApplicable
-        );
+        // The four timesteps the retired ADR 0010 window used to separate
+        // (49 999 / 50 000 ns and 400 000 / 400 001 ns), plus one far below and
+        // one far above it. Every one of them is the same verdict, because the
+        // battery has no G1 contact check at any of them.
+        for nanos in [1_000, 49_999, 50_000, 400_000, 400_001, 10_000_000] {
+            let row = row(nanos);
+            assert_eq!(
+                row.status,
+                ContactStatus::NotMeasured,
+                "timestep {nanos} ns changed the verdict"
+            );
+            assert_eq!(row.system, G1_CONTACT_SYSTEM);
+            assert!(row.reason.contains(&format!("timestep {nanos} ns")));
+            assert!(!row.reason.contains("inside"), "{}", row.reason);
+            assert!(!row.reason.contains("validated"), "{}", row.reason);
+        }
     }
 
     #[test]
-    fn reader_rejects_contact_rows_that_disagree_with_the_tier_timesteps() {
+    fn reader_rejects_contact_rows_that_disagree_with_the_canonical_rows() {
         let mut report = declared();
-        report.contact[1].status = ContactStatus::NotMeasured;
+        // The retired dt-window verdict is still a parseable status, so a
+        // report that carries it is refused for disagreeing with the canonical
+        // rows rather than for an unreadable word.
+        report.contact[1].status = ContactStatus::NotApplicable;
         assert_rejected(&report.to_toml());
         let mut dropped = declared();
         dropped.contact.clear();
         assert_rejected(&dropped.to_toml());
-        let text = honest_text().replace("status = \"not_applicable\"", "status = \"qualified\"");
+        let text = honest_text().replace("status = \"not_measured\"", "status = \"qualified\"");
         assert_rejected(&text);
     }
 

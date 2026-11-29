@@ -9,6 +9,19 @@
 //!
 //! Every `f64` is stored as a `DType::F64` value, so the bits survive the
 //! round trip exactly. Counters and RNG words are stored as `DType::U8` bytes.
+//!
+//! **Source revision.** SPECS.md Section 13 requires every run to record its
+//! source revision, and this manifest used to do it with a `String` that
+//! defaulted to `"unknown"` — a value that read identically whether the
+//! revision was undeterminable, deliberately unrecorded, or simply never
+//! supplied. It is now a [`SourceRevision`], the same three-state record
+//! `robot_artifacts::manifest::Environment` keeps, written as one key per
+//! state: `source_revision` for a determined revision,
+//! `source_revision_not_recorded` for a stated absence, and neither key for
+//! [`SourceRevision::Absent`]. Nothing here determines a revision — ADR 0003's
+//! dependency closure admits no process launch for it — so a revision arrives
+//! from the caller or an absence is recorded as an absence. A manifest still
+//! carrying the `"unknown"` placeholder is refused by name.
 
 use std::fmt;
 use std::fs;
@@ -20,6 +33,7 @@ use crate::optimizer::{AdamConfig, AdamState};
 use crate::ppo::{PpoAgent, PpoConfig};
 use robot_artifacts::chunk::{Chunk, ChunkLimits, DType, Layout};
 use robot_artifacts::hash::{digest_parts, ContentId, Digest};
+use robot_artifacts::manifest::SourceRevision;
 use robot_artifacts::store::write_atomic;
 use robot_artifacts::toml::{self, Table, TomlError, TomlLimits, Value};
 use robot_nn::layer::{Activation, Linear};
@@ -32,6 +46,14 @@ const SCHEMA: &str = "robot-learn.checkpoint";
 const SCHEMA_VERSION: i64 = 2;
 const SCHEMA_TAG: &[u8] = b"robot-learn.checkpoint.v2";
 const MANIFEST: &str = "manifest.toml";
+/// Manifest key holding a determined revision, the one this field always used.
+const REVISION_KEY: &str = "source_revision";
+/// Manifest key holding the reason no revision was determined.
+const REVISION_NOT_RECORDED_KEY: &str = "source_revision_not_recorded";
+/// Reason [`save`] records, naming the entry point that takes no revision
+/// rather than leaving the field to a placeholder (SPECS.md Section 13).
+const SAVE_WITHOUT_REVISION: &str = "saved through robot_learn::checkpoint::save, which takes no \
+                                     revision; this build determines none";
 
 /// Floats in the `config` chunk: six PPO scalars, then two Adam configs of four.
 const CONFIG_LEN: usize = 14;
@@ -94,9 +116,12 @@ impl core::error::Error for CheckpointError {}
 /// Provenance recorded in a checkpoint's manifest alongside its state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointMetadata {
-    /// The source revision the checkpoint was saved under, or `"unknown"`
-    /// when the writer did not supply one.
-    pub source_revision: String,
+    /// What this checkpoint knows about the revision it was saved under.
+    ///
+    /// A state rather than a string (SPECS.md Section 13): see the module
+    /// documentation for why the `"unknown"` text this field used to carry is
+    /// now refused instead of written.
+    pub source_revision: SourceRevision,
 }
 
 /// Writes `agent` and `rng` as a new checkpoint in `dir`.
@@ -104,30 +129,36 @@ pub struct CheckpointMetadata {
 /// Refuses to write over an existing checkpoint: the chunks are written before
 /// the manifest, so overwriting would leave a window in which the old manifest
 /// names new chunk bytes. Each checkpoint goes to a fresh directory.
+///
+/// This entry point takes no revision, so it records
+/// [`SourceRevision::NotRecorded`] with that as the stated reason — an agent
+/// does not own the revision of the program that trained it, and this build
+/// determines none. A caller that knows the revision uses
+/// [`save_with_metadata`].
 pub fn save(dir: &Path, agent: &PpoAgent, rng: &Rng) -> Result<(), CheckpointError> {
-    save_with_metadata(dir, agent, rng, None)
+    let revision = SourceRevision::not_recorded(SAVE_WITHOUT_REVISION)
+        .map_err(|e| CheckpointError::Manifest(e.to_string()))?;
+    save_with_metadata(dir, agent, rng, &revision)
 }
 
-/// Writes a checkpoint with an optional repository source revision.
+/// Writes a checkpoint with the revision state its producer can vouch for.
 ///
-/// When `source_revision` is `None`, the manifest records `"unknown"`. The
-/// convenience [`save`] function uses this default because an agent does not
-/// own the revision of the program that trained it.
+/// `source_revision` is a [`SourceRevision`] rather than an optional string, so
+/// a caller with nothing to record chooses between a stated reason and
+/// [`SourceRevision::Absent`] at the call site instead of leaving the field to
+/// a placeholder. Blank and `"unknown"` revisions are unrepresentable:
+/// [`SourceRevision::determined`] refuses them when the state is built.
 pub fn save_with_metadata(
     dir: &Path,
     agent: &PpoAgent,
     rng: &Rng,
-    source_revision: Option<&str>,
+    source_revision: &SourceRevision,
 ) -> Result<(), CheckpointError> {
     if dir.join(MANIFEST).exists() {
         return Err(CheckpointError::Io {
             path: dir.display().to_string(),
             message: "a checkpoint already exists here; use a fresh directory".to_owned(),
         });
-    }
-    let source_revision = source_revision.unwrap_or("unknown");
-    if source_revision.is_empty() {
-        return Err(invalid("source revision must not be empty"));
     }
     agent
         .policy
@@ -151,7 +182,19 @@ pub fn save_with_metadata(
     let mut manifest = Table::new();
     manifest.insert("schema", Value::String(SCHEMA.to_owned()));
     manifest.insert("schema_version", Value::Integer(SCHEMA_VERSION));
-    manifest.insert("source_revision", Value::String(source_revision.to_owned()));
+    // One key per state, as `robot_artifacts::manifest` writes it: a determined
+    // revision keeps the key this manifest always used, a stated absence goes
+    // under its own key with its reason, and `Absent` writes neither. No key
+    // can then hold a placeholder.
+    match source_revision {
+        SourceRevision::Determined(revision) => {
+            manifest.insert(REVISION_KEY, Value::String(revision.clone()));
+        }
+        SourceRevision::NotRecorded { reason } => {
+            manifest.insert(REVISION_NOT_RECORDED_KEY, Value::String(reason.clone()));
+        }
+        SourceRevision::Absent => {}
+    }
     manifest.insert("seed", Value::String(rng.origin().seed.to_string()));
     manifest.insert("obs_width", Value::Integer(agent.normalizer.width() as i64));
     manifest.insert("policy_widths", widths_value(&policy_widths));
@@ -174,8 +217,10 @@ pub fn load(dir: &Path) -> Result<(PpoAgent, Rng), CheckpointError> {
 }
 
 /// Reads a checkpoint like [`load`], and also returns its recorded
-/// [`CheckpointMetadata`]. Checkpoints written before the source revision
-/// was recorded report `"unknown"`.
+/// [`CheckpointMetadata`]. A manifest that names neither revision key — every
+/// checkpoint written before the field existed — reports
+/// [`SourceRevision::Absent`]; one carrying the historical `"unknown"`
+/// placeholder is refused by name rather than read as any of the three states.
 pub fn load_with_metadata(
     dir: &Path,
 ) -> Result<(PpoAgent, Rng, CheckpointMetadata), CheckpointError> {
@@ -184,18 +229,7 @@ pub fn load_with_metadata(
         .map_err(|_| CheckpointError::Manifest("manifest is not UTF-8".to_owned()))?;
     let manifest = toml::parse_with_limits(&text, TomlLimits::default()).map_err(manifest_error)?;
     check_header(&manifest)?;
-    let source_revision = match manifest.get("source_revision") {
-        Some(_) => manifest
-            .require_str("source_revision")
-            .map_err(manifest_error)?
-            .to_owned(),
-        None => "unknown".to_owned(),
-    };
-    if source_revision.is_empty() {
-        return Err(CheckpointError::Manifest(
-            "source_revision must not be empty".to_owned(),
-        ));
-    }
+    let source_revision = read_source_revision(&manifest)?;
 
     let digests = manifest.require_table("chunks").map_err(manifest_error)?;
     let names_match =
@@ -699,6 +733,41 @@ fn read_u64s(values: &[f64], count: usize) -> Result<Vec<u64>, CheckpointError> 
     Ok(words)
 }
 
+/// Reads the revision state out of a checkpoint manifest.
+///
+/// The state is which key is present, exactly as in
+/// `robot_artifacts::manifest`, and every refusal names the key it refused:
+/// both keys at once is a contradiction, and `"unknown"` under [`REVISION_KEY`]
+/// is the historical placeholder, refused through
+/// [`SourceRevision::determined`] because reading it as a revision would
+/// launder the ambiguity SPECS.md Section 13 asks a run record to resolve.
+fn read_source_revision(manifest: &Table) -> Result<SourceRevision, CheckpointError> {
+    let determined = match manifest.get(REVISION_KEY) {
+        Some(_) => Some(manifest.require_str(REVISION_KEY).map_err(manifest_error)?),
+        None => None,
+    };
+    let not_recorded = match manifest.get(REVISION_NOT_RECORDED_KEY) {
+        Some(_) => Some(
+            manifest
+                .require_str(REVISION_NOT_RECORDED_KEY)
+                .map_err(manifest_error)?,
+        ),
+        None => None,
+    };
+    match (determined, not_recorded) {
+        (Some(_), Some(_)) => Err(CheckpointError::Manifest(format!(
+            "{REVISION_KEY} and {REVISION_NOT_RECORDED_KEY} are both present; a revision is \
+             either determined or not"
+        ))),
+        (Some(text), None) => {
+            SourceRevision::determined(text).map_err(|e| CheckpointError::Manifest(e.to_string()))
+        }
+        (None, Some(reason)) => SourceRevision::not_recorded(reason)
+            .map_err(|e| CheckpointError::Manifest(e.to_string())),
+        (None, None) => Ok(SourceRevision::Absent),
+    }
+}
+
 fn check_header(manifest: &Table) -> Result<(), CheckpointError> {
     let schema = manifest.require_str("schema").map_err(manifest_error)?;
     if schema != SCHEMA {
@@ -902,7 +971,19 @@ mod tests {
 
         save(&dir, &agent, &rng).unwrap();
         let manifest_text = fs::read_to_string(dir.join(MANIFEST)).unwrap();
-        assert!(manifest_text.contains("source_revision = \"unknown\""));
+        // This assertion read `source_revision = "unknown"` until the field
+        // became a state: `save` takes no revision, so it now records the
+        // reason it has none under its own key, and no key holds a placeholder.
+        assert!(
+            manifest_text.contains(&format!(
+                "{REVISION_NOT_RECORDED_KEY} = \"{SAVE_WITHOUT_REVISION}\""
+            )),
+            "save must state why it recorded no revision:\n{manifest_text}"
+        );
+        assert!(
+            !manifest_text.contains(&format!("{REVISION_KEY} =")),
+            "no key may hold a placeholder revision:\n{manifest_text}"
+        );
         let (loaded, mut loaded_rng) = load(&dir).unwrap();
 
         assert_eq!(loaded.policy.mean_net, agent.policy.mean_net);
@@ -1144,36 +1225,100 @@ mod tests {
     fn supplied_source_revision_is_written_and_empty_revision_is_rejected() {
         let dir = scratch_dir("source-revision");
         let rng = Rng::new(SeedStream::new(3, 0));
-        save_with_metadata(&dir, &agent(), &rng, Some("abc123")).unwrap();
+        let revision = SourceRevision::determined("abc123").unwrap();
+        save_with_metadata(&dir, &agent(), &rng, &revision).unwrap();
         let manifest = fs::read_to_string(dir.join(MANIFEST)).unwrap();
         assert!(manifest.contains("source_revision = \"abc123\""));
         let (_, _, metadata) = load_with_metadata(&dir).unwrap();
-        assert_eq!(metadata.source_revision, "abc123");
+        assert_eq!(metadata.source_revision, revision);
+        assert_eq!(metadata.source_revision.revision(), Some("abc123"));
         let _ = fs::remove_dir_all(&dir);
 
-        let empty_dir = scratch_dir("empty-source-revision");
-        assert!(matches!(
-            save_with_metadata(&empty_dir, &agent(), &rng, Some("")),
-            Err(CheckpointError::Invalid(_))
-        ));
-        assert!(!empty_dir.join(MANIFEST).exists());
-        let _ = fs::remove_dir_all(&empty_dir);
+        // An empty revision is now unrepresentable rather than refused at the
+        // write: the state cannot be built, so no caller can reach `save_with_metadata`
+        // with one.
+        assert!(SourceRevision::determined("").is_err());
+        assert!(SourceRevision::determined(SourceRevision::PLACEHOLDER).is_err());
     }
 
     #[test]
-    fn older_manifest_without_source_revision_loads_with_unknown_provenance() {
+    fn a_manifest_naming_no_revision_key_loads_as_absent_rather_than_unknown() {
         let dir = scratch_dir("legacy-source-revision");
         save(&dir, &agent(), &Rng::new(SeedStream::new(3, 0))).unwrap();
         let path = dir.join(MANIFEST);
         let manifest = fs::read_to_string(&path).unwrap();
         fs::write(
             &path,
-            manifest.replace("source_revision = \"unknown\"\n", ""),
+            manifest.replace(
+                &format!("{REVISION_NOT_RECORDED_KEY} = \"{SAVE_WITHOUT_REVISION}\"\n"),
+                "",
+            ),
         )
         .unwrap();
 
+        // Every checkpoint written before the field existed looks like this.
+        // The state it reports is `Absent` -- nothing was supplied and no
+        // reason was given -- which a reader can tell from the stated absence
+        // `save` writes and from a determined revision (SPECS.md Section 13).
         let (_, _, metadata) = load_with_metadata(&dir).unwrap();
-        assert_eq!(metadata.source_revision, "unknown");
+        assert_eq!(metadata.source_revision, SourceRevision::Absent);
+        assert_eq!(metadata.source_revision.state(), "absent");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_manifest_carrying_the_unknown_placeholder_is_refused_by_name() {
+        let dir = scratch_dir("placeholder-source-revision");
+        save(&dir, &agent(), &Rng::new(SeedStream::new(3, 0))).unwrap();
+        let path = dir.join(MANIFEST);
+        let manifest = fs::read_to_string(&path).unwrap();
+        // What every checkpoint of this crate wrote until the field became a
+        // state. It is unreadable because it could mean any of the three.
+        fs::write(
+            &path,
+            manifest.replace(
+                &format!("{REVISION_NOT_RECORDED_KEY} = \"{SAVE_WITHOUT_REVISION}\""),
+                &format!("{REVISION_KEY} = \"unknown\""),
+            ),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                load_with_metadata(&dir),
+                Err(CheckpointError::Manifest(ref m))
+                    if m.contains("placeholder") && m.contains("unknown")
+            ),
+            "the refusal must name the placeholder it refused"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_manifest_naming_both_revision_keys_is_refused_as_a_contradiction() {
+        let dir = scratch_dir("conflicting-source-revision");
+        save_with_metadata(
+            &dir,
+            &agent(),
+            &Rng::new(SeedStream::new(3, 0)),
+            &SourceRevision::determined("git:abc1234").unwrap(),
+        )
+        .unwrap();
+        let path = dir.join(MANIFEST);
+        let manifest = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            manifest.replace(
+                &format!("{REVISION_KEY} = \"git:abc1234\""),
+                &format!(
+                    "{REVISION_KEY} = \"git:abc1234\"\n{REVISION_NOT_RECORDED_KEY} = \"no checkout\""
+                ),
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            load_with_metadata(&dir),
+            Err(CheckpointError::Manifest(ref m)) if m.contains("both present")
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 

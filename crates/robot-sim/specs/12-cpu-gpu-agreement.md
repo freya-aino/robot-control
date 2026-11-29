@@ -13,8 +13,10 @@
 
 **Status**: Partial (step 7). The CPU reference is no longer unoracled for
 contact, which was this step's deepest problem: the fidelity battery is at
-schema v8 with a plane force-balance, a friction-cone bound and a narrow-phase
-depth row (Appendix D M-20 closed), and the two CPU solvers cross-check each
+schema v10 (eleven checks, battery identifier `shared-analytic-v9`) with a plane force-balance, a friction-cone bound and
+a narrow-phase depth row (Appendix D M-20 closed) and a stepped-`World` row,
+`stepped_world_row_application_point`, that reaches `World::build_rows` (M-30
+fixed), and the two CPU solvers cross-check each
 other to 1e-8 on the acceleration. A GPU backend therefore now has something to
 agree *with* on contact, which it did not before.
 

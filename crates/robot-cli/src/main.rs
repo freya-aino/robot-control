@@ -48,7 +48,10 @@ const USAGE: &[(&str, &str)] = &[
         "sim multibody",
         "robot sim multibody [--steps N] [--dt SECONDS] [--floating] [--zero-torque] [--out DIR] [--scene FILE] [--actuation drives|damping|zero] [--limit-margin RAD] [--integrator euler|implicitfast|implicit|rk4] [--tier rollout|reference|acceptance]",
     ),
-    ("sim fidelity", "robot sim fidelity [--out DIR]"),
+    (
+        "sim fidelity",
+        "robot sim fidelity [--out DIR] [--manifest --run-id ID --toolchain T --host TRIPLE --environment-lock REV --dependency-lock DIGEST [--source-revision REV]]",
+    ),
     (
         "eval",
         "robot eval <summarize|run|--bundle> ...",
@@ -189,13 +192,7 @@ fn run_sim(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("qualify") => run_qualify(&args[1..]),
         Some("multibody") => run_multibody(&args[1..]),
-        Some("fidelity") => {
-            let out = match parse_flag::<PathBuf>(&args[1..], "--out") {
-                Ok(out) => out,
-                Err(message) => return invalid_flag(&message),
-            };
-            commands::sim::fidelity(out.as_deref())
-        }
+        Some("fidelity") => run_fidelity(&args[1..]),
         Some(other) => unknown_subcommand("sim", other),
         None => usage_error(
             "robot sim <qualify|multibody|fidelity> [--steps N] [--dt SECONDS] [--floating] [--zero-torque] [--out DIR] [--scene FILE] [--actuation drives|damping|zero] [--limit-margin RAD] [--integrator euler|implicitfast|implicit|rk4] [--tier rollout|reference|acceptance]",
@@ -220,6 +217,96 @@ fn run_qualify(flags: &[String]) -> i32 {
         Err(message) => return invalid_flag(&message),
     };
     commands::sim::qualify(steps, dt_seconds)
+}
+
+/// The environment flags a run manifest needs, in the order they are reported
+/// missing. SPECS.md §13 requires each of them of every run, and nothing in
+/// this build determines any of them (ADR 0003), so each is supplied on the
+/// command line or there is no manifest to write.
+const RUN_RECORD_FLAGS: [&str; 5] = [
+    "--run-id",
+    "--toolchain",
+    "--host",
+    "--environment-lock",
+    "--dependency-lock",
+];
+
+fn run_fidelity(flags: &[String]) -> i32 {
+    let out = match parse_flag::<PathBuf>(flags, "--out") {
+        Ok(out) => out,
+        Err(message) => return invalid_flag(&message),
+    };
+    let wants_manifest = flags.iter().any(|a| a == "--manifest");
+    // Each flag is read before anything is decided, so a valueless one is
+    // refused by name whether or not `--manifest` was asked for.
+    let mut values: Vec<Option<String>> = Vec::with_capacity(RUN_RECORD_FLAGS.len());
+    for flag in RUN_RECORD_FLAGS {
+        match parse_flag::<String>(flags, flag) {
+            Ok(value) => values.push(value),
+            Err(message) => return invalid_flag(&message),
+        }
+    }
+    let source_revision = match parse_flag::<String>(flags, "--source-revision") {
+        Ok(value) => value,
+        Err(message) => return invalid_flag(&message),
+    };
+    if !wants_manifest {
+        // Not ignored: a run record half-given and silently dropped is how a
+        // run ends up with no manifest and an operator who thinks it has one.
+        if let Some((flag, _)) = RUN_RECORD_FLAGS
+            .iter()
+            .zip(&values)
+            .find(|(_, value)| value.is_some())
+        {
+            return invalid_flag(&format!(
+                "{flag} needs --manifest, which writes the run record"
+            ));
+        }
+        if source_revision.is_some() {
+            return invalid_flag("--source-revision needs --manifest, which writes the run record");
+        }
+        return commands::sim::fidelity(out.as_deref(), None);
+    }
+    let Some(dir) = out.as_deref() else {
+        return invalid_flag(
+            "--manifest needs --out DIR: the run manifest is written beside the report it records",
+        );
+    };
+    // A flag given with blank text names nothing, so it counts as missing.
+    let missing: Vec<&str> = RUN_RECORD_FLAGS
+        .iter()
+        .zip(&values)
+        .filter(|(_, value)| !value.as_ref().is_some_and(|v| !v.trim().is_empty()))
+        .map(|(flag, _)| *flag)
+        .collect();
+    if !missing.is_empty() {
+        return invalid_flag(&format!(
+            "--manifest needs {}: SPECS.md Section 13 requires each of them, and this build \
+             determines no provenance",
+            missing.join(", ")
+        ));
+    }
+    let named: Vec<&str> = values.iter().filter_map(Option::as_deref).collect();
+    // The width is matched rather than indexed: the five flags above and the
+    // five fields below are the same five, or this refuses instead of guessing.
+    let [run_id, toolchain, host, environment_lock, dependency_lock] = named.as_slice() else {
+        return invalid_flag(&format!(
+            "the run record needs {} values, {} were named",
+            RUN_RECORD_FLAGS.len(),
+            named.len()
+        ));
+    };
+    commands::sim::fidelity(
+        Some(dir),
+        Some(&commands::sim::RunRecord {
+            run_id,
+            source_revision: source_revision.as_deref(),
+            toolchain,
+            host,
+            environment_lock,
+            dependency_lock,
+        }),
+    )
 }
 
 fn run_multibody(flags: &[String]) -> i32 {
@@ -519,6 +606,93 @@ mod tests {
     #[test]
     fn sim_fidelity_runs_the_declared_battery_and_passes() {
         assert_eq!(sim(&["fidelity"]), 0);
+    }
+
+    /// A directory the fidelity manifest tests point `--out` at. Nothing is
+    /// written to it: every case below is refused before the battery runs.
+    fn unused_out_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("robot-cli-fidelity-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_run_manifest_needs_an_out_directory_to_be_written_beside() {
+        assert_eq!(
+            sim(&[
+                "fidelity",
+                "--manifest",
+                "--run-id",
+                "r",
+                "--toolchain",
+                "t",
+                "--host",
+                "h",
+                "--environment-lock",
+                "l",
+                "--dependency-lock",
+                "d",
+            ]),
+            EXIT_USAGE
+        );
+    }
+
+    #[test]
+    fn a_run_manifest_refuses_to_be_written_with_a_field_it_was_not_given() {
+        let dir = unused_out_dir("missing-fields");
+        let path = dir.display().to_string();
+        // Each of the five is required of every run by SPECS.md Section 13, and
+        // this build determines none of them, so each absent one is refused by
+        // name rather than filled in.
+        assert_eq!(sim(&["fidelity", "--out", &path, "--manifest"]), EXIT_USAGE);
+        // Given, but blank: a flag that names nothing counts as missing.
+        assert_eq!(
+            sim(&[
+                "fidelity",
+                "--out",
+                &path,
+                "--manifest",
+                "--run-id",
+                "r",
+                "--toolchain",
+                "   ",
+                "--host",
+                "h",
+                "--environment-lock",
+                "l",
+                "--dependency-lock",
+                "d",
+            ]),
+            EXIT_USAGE
+        );
+        // Typed with nothing after it, refused by name like every other flag.
+        assert_eq!(
+            sim(&["fidelity", "--out", &path, "--manifest", "--toolchain"]),
+            EXIT_USAGE
+        );
+        assert!(!dir.exists(), "nothing is written by a refused invocation");
+    }
+
+    #[test]
+    fn a_run_record_flag_without_the_manifest_flag_is_refused_not_ignored() {
+        let dir = unused_out_dir("record-without-manifest");
+        let path = dir.display().to_string();
+        for flag in [
+            "--run-id",
+            "--toolchain",
+            "--host",
+            "--environment-lock",
+            "--dependency-lock",
+            "--source-revision",
+        ] {
+            assert_eq!(
+                sim(&["fidelity", "--out", &path, flag, "value"]),
+                EXIT_USAGE,
+                "{flag} without --manifest"
+            );
+        }
+        assert!(!dir.exists());
     }
 
     #[test]
