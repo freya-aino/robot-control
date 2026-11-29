@@ -18,7 +18,11 @@
 //! drift from the seams it designates work for. [`discovery`] is the offline
 //! part of the attached-agent robot discovery method of SPECS.md Section 7.7,
 //! which that section places under U1 and therefore here, out of reach of the
-//! control path.
+//! control path. [`sampling`] is the U2 half of the same section: the
+//! assisted-sampling discipline of SPECS.md Section 9.5 — what a proposal may
+//! be, how it enters through the Section 9.3 algorithm interface, and what is
+//! recorded about where it came from — behind its own feature, which is off by
+//! default and separate from every U1 gate.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -32,5 +36,6 @@ pub mod inventory;
 pub mod knowledge_base;
 pub mod ledger;
 pub mod publish;
+pub mod sampling;
 pub mod services_gate;
 pub mod sources_gate;
