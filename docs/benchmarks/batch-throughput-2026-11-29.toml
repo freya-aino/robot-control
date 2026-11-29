@@ -1,0 +1,179 @@
+# Environment steps per second for the CPU batch runner, first recorded
+# run. SPECS.md Section 9.1 ("Estimate training duration from measured
+# environment steps per second and required experiment sizes before
+# expanding scale") and spec checklist items 9.1.5 and 9.1.6.
+#
+# Produced by `robot_learn::throughput`, run as:
+#   HOSTNAME=$(hostname) \
+#   ROBOT_BENCH_PENDULUM_INSTANCES=16 ROBOT_BENCH_PENDULUM_TIMESTEPS=2000 \
+#   ROBOT_BENCH_G1_INSTANCES=4 ROBOT_BENCH_G1_TIMESTEPS=200 \
+#   cargo test -p robot-learn --release --test batch_throughput_run \
+#       -- --nocapture --test-threads=1
+# The workspace gate runs the same two tests at the smaller default sizes
+# recorded under [gate] below.
+#
+# WHAT THIS SHOWS
+#   The measured cost of one environment step of `robot_sim::batch::BatchEnv`
+#   — the CPU vectorized runner of Section 9.1 — on two environments that
+#   bracket the cost by five orders of magnitude: the pendulum (one
+#   integration per environment step) and the vendored Unitree G1 standing
+#   in `robot-sim`'s world (five 1 ms `implicitfast` steps with the full
+#   contact problem per environment step). For each, physics alone and a
+#   full PPO collection phase (policy sampling, normalization, transition
+#   records) are measured separately. Before this run no environment
+#   steps-per-second figure existed anywhere in the workspace.
+#
+#   The number the project needs is `g1_stand.collection.env_steps_per_s`:
+#   75.9 environment steps per second for a batch of four. At that rate a
+#   1e8-environment-step experiment is 1.32e6 s, about 366 hours or 15
+#   days, on one core of this machine — which is the Section 9.1 estimate,
+#   and is exactly why that section calls GPU batching a separate
+#   deliverable.
+#
+# WHAT THIS DOES NOT SHOW
+#   1. Not a designated host. Open question C-08 (benchmark machine) is
+#      unresolved, so `no0` below is an undesignated development machine and
+#      nothing here is a runtime target met or missed. SPECS.md Section 9.1:
+#      "Performance is not budgeted on the current development machine...
+#      no run on the current machine may be reported as meeting a runtime
+#      target." This file therefore records rates and a division, and
+#      states no verdict. Checklist item 9.1.6 stays `[~]` for this reason
+#      alone.
+#   2. Not a scaling claim. The runner steps its instances in one
+#      sequential loop on one thread; there is no thread or SIMD
+#      parallelism and `robot_sim::batch`'s own documentation says so. The
+#      per-step cost is therefore nearly flat in batch size (G1: 6325 us at
+#      two instances, 5438 us at four), so total throughput scales with
+#      instances only because more work is done, not because a batch is
+#      cheaper per unit. No run above 16 instances was measured.
+#   3. The two G1 rows are not a decomposition of one cost. `stepping`
+#      holds a zero action and `collection` applies sampled policy targets,
+#      so the robot is in a different state and the contact solver does a
+#      different amount of work. The 2.4x difference between them is mostly
+#      physics, not learner overhead; the pendulum rows, where the physics
+#      is identical under either action, are where the learner's own cost
+#      is visible (0.047 us stepping against 1.264 us collecting).
+#   4. No optimizer cost. `PpoAgent::update` is not in any figure here. A
+#      training-duration estimate that needs it must add it; folding it
+#      into a per-step rate would make the rate wrong for every other
+#      epoch count.
+#   5. Small samples on the G1 side. 800 environment steps, one run, no
+#      distribution. The earlier gate-size run (40 steps) reported
+#      `collection` as *faster* than `stepping`, which is how little 40
+#      steps resolve; the first run of all, without the warm-up the test
+#      now does, reported 16,789 us per step against 5,438 here. Both
+#      facts are recorded rather than the best number selected.
+#   6. Nothing about GPU batching, which is `robot-sim-gpu` and is not
+#      exercised here at all.
+
+schema = "batch-throughput/1"
+host = "no0"
+cpu = "13th Gen Intel(R) Core(TM) i5-1334U, 12 threads"
+kernel = "6.18.56"
+toolchain = "cargo 1.99.1 (5f94df478 2026-08-27)"
+profile = "release"
+date = "2026-11-29"
+clock = "HostMonotonic"
+threads = 1
+host_designated = false
+open_question = "C-08"
+
+# The pendulum of `robot_sim::env::PendulumEnv`: one semi-implicit Euler
+# step per environment step, a two-value observation and one torque.
+[pendulum.stepping]
+label = "pendulum-stepping"
+instances = 16
+timesteps = 8000
+substeps_per_env_step = 1
+env_steps = 128000
+physics_steps = 128000
+elapsed_s = 0.006037
+env_steps_per_s = 21204024.126204
+us_per_env_step = 0.047161
+
+[pendulum.collection]
+label = "pendulum-collection"
+instances = 16
+timesteps = 2000
+substeps_per_env_step = 1
+env_steps = 32000
+physics_steps = 32000
+elapsed_s = 0.040437
+env_steps_per_s = 791354.100344
+us_per_env_step = 1.263657
+
+# The vendored G1 standing on the plane under its declared drives
+# (`robot_tasks::env::g1_stand` behind the Section 9.2 observation audit of
+# `DeployableEnv`): 29 drives, five 1 ms `implicitfast` solver steps per
+# 5 ms control step.
+[g1_stand.stepping]
+label = "g1-stand-stepping"
+instances = 4
+timesteps = 200
+substeps_per_env_step = 5
+env_steps = 800
+physics_steps = 4000
+elapsed_s = 4.350579
+env_steps_per_s = 183.883575
+us_per_env_step = 5438.223623
+
+[g1_stand.collection]
+label = "g1-stand-collection"
+instances = 4
+timesteps = 200
+substeps_per_env_step = 5
+env_steps = 800
+physics_steps = 4000
+elapsed_s = 10.541019
+env_steps_per_s = 75.893989
+us_per_env_step = 13176.274058
+
+# The Section 9.1 estimate: the measured collection rate divided into two
+# stated experiment sizes. Division, not a prediction — it assumes the rate
+# holds at a scale this run did not reach.
+[estimate]
+basis = "g1_stand.collection"
+env_steps_per_s = 75.893989
+seconds_for_1e6_env_steps = 13176.3
+hours_for_1e8_env_steps = 366.01
+excludes = "PpoAgent::update, env construction, GPU batching"
+
+# The same two tests at the sizes every workspace gate runs, in the default
+# dev profile. Kept so the gate's figures are not mistaken for the recorded
+# ones, and so the cost of the unoptimized build is visible: the G1 is 2.5x
+# slower to step and the pendulum collection 8x slower.
+[gate]
+profile = "dev"
+command = "cargo test -p robot-learn --test batch_throughput_run -- --nocapture"
+
+[gate.pendulum.stepping]
+instances = 4
+timesteps = 2000
+env_steps = 8000
+elapsed_s = 0.001695
+env_steps_per_s = 4720268.064023
+us_per_env_step = 0.211852
+
+[gate.pendulum.collection]
+instances = 4
+timesteps = 500
+env_steps = 2000
+elapsed_s = 0.020069
+env_steps_per_s = 99658.261854
+us_per_env_step = 10.034291
+
+[gate.g1_stand.stepping]
+instances = 2
+timesteps = 20
+env_steps = 40
+elapsed_s = 0.545044
+env_steps_per_s = 73.388505
+us_per_env_step = 13626.1122
+
+[gate.g1_stand.collection]
+instances = 2
+timesteps = 20
+env_steps = 40
+elapsed_s = 0.753138
+env_steps_per_s = 53.11111
+us_per_env_step = 18828.45215

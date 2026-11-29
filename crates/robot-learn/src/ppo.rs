@@ -13,7 +13,7 @@
 //! stated here rather than silently omitted.
 
 use crate::backprop::backward;
-use crate::gae::compute_gae;
+use crate::gae::compute_gae_by_env;
 use crate::gaussian_policy::GaussianPolicy;
 use crate::optimizer::{AdamConfig, AdamState};
 use crate::replay::{CapacityAccounting, TransitionStore};
@@ -462,11 +462,20 @@ impl PpoAgent {
 
         let rewards: Vec<f64> = transitions.iter().map(|t| t.reward.total()).collect();
         let terminations: Vec<Termination> = transitions.iter().map(|t| t.termination).collect();
-        let (advantages, returns) = compute_gae(
+        // Per environment, not over the whole buffer in order: a batched
+        // collection (`crate::batch_rollout`, SPECS.md Section 9.1's CPU
+        // vectorized environments) writes the buffer timestep-major, so
+        // adjacent records belong to different trajectories. A
+        // single-instance rollout carries one `env_id` and
+        // `compute_gae_by_env` is then bit-identical to `compute_gae` over
+        // the whole buffer, so this changes no single-environment result.
+        let env_ids: Vec<EnvId> = transitions.iter().map(|t| t.env_id).collect();
+        let (advantages, returns) = compute_gae_by_env(
             &rewards,
             &values,
             &next_values,
             &terminations,
+            &env_ids,
             self.config.gamma,
             self.config.lambda,
         );
