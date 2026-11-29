@@ -14,12 +14,22 @@
 //!   modeled as a random walk; its error `δb` is the error state's other
 //!   three components.
 //! * **Contact/motion assumption:** the accelerometer correction assumes the
-//!   body is not undergoing large linear acceleration. This filter does not
-//!   use ground contact directly — that is `contact::ContactClassifier`'s
-//!   job — it gates on specific-force magnitude instead, which is a weaker
-//!   but dependency-free proxy; a caller qualifying this against a specific
-//!   robot should test whether contact-conditioned gating is actually
-//!   needed.
+//!   body is not undergoing large linear acceleration. Two conditions
+//!   enforce that. The specific-force magnitude gate is a proxy for
+//!   "approximately static" and is always applied; it is dependency-free
+//!   but weak, and it wrongly admits a swing-phase or jumping sample whose
+//!   magnitude happens to sit in the band while the body genuinely
+//!   accelerates. The explicit [`ContactSupport`] condition exists because
+//!   of that:
+//!   [`AttitudeFilter::correct_with_accelerometer_in_contact`] refuses the
+//!   update outright for [`ContactSupport::Airborne`] and passes `Supported`
+//!   and `Unknown` through to the magnitude and Mahalanobis gates.
+//!   [`ContactSupport::from_confidences`] derives the condition from
+//!   `contact::ContactClassifier` outputs. With no contact information
+//!   (`Unknown`, which [`AttitudeFilter::correct_with_accelerometer`] uses)
+//!   only the magnitude proxy decides, so that limit remains. Which
+//!   contact sites count as support on a given robot stays with the
+//!   integrating crate.
 //! * **Covariance propagation and gating:** both delegate to
 //!   [`crate::linear_kf::KalmanFilter`], so the numerical machinery is the
 //!   one already validated against analytic cases in that module.
@@ -226,20 +236,12 @@ impl AttitudeFilter {
         let delta = Quat::from_rotation_vector(omega_hat * dt_s);
         self.q = self.q.mul(delta).normalized();
 
-        // Error-state transition: small-angle approximation of exp(-[ω]_x dt).
-        let wx = skew(omega_hat);
-        let mut f = Matrix::identity(6);
-        for r in 0..3 {
-            for c in 0..3 {
-                f[(r, c)] -= wx[(r, c)] * dt_s;
-                f[(r, c + 3)] = if r == c { -dt_s } else { 0.0 };
-            }
-        }
-        let mut q_proc = Matrix::zeros(6, 6);
-        for i in 0..3 {
-            q_proc[(i, i)] = self.config.gyro_noise_variance * dt_s;
-            q_proc[(i + 3, i + 3)] = self.config.bias_random_walk_variance * dt_s;
-        }
+        let f = error_state_transition(omega_hat, dt_s);
+        let q_proc = process_noise(
+            self.config.gyro_noise_variance,
+            self.config.bias_random_walk_variance,
+            dt_s,
+        );
         self.kf.predict(&f, &q_proc)?;
         Ok(())
     }
@@ -364,6 +366,96 @@ fn skew(v: Vec3) -> Matrix {
         .expect("3x3 skew matrix has nine entries")
 }
 
+/// The hand-derived error-state transition matrix `F` over `[δθ, δb]` for a
+/// step of `dt_s` seconds at the bias-corrected rate `omega_hat`.
+///
+/// Derivation, in this module's conventions (`q_true = q ⊗ exp(δθ/2)` as a
+/// quaternion, i.e. `δθ` is a body-frame rotation vector, and
+/// `b_true = b + δb`, so the true rate is `omega_hat - δb`). Writing the
+/// nominal step as `exp(ω̂ dt)` and the true step as `exp((ω̂ - δb) dt)`,
+///
+/// ```text
+/// exp(δθ⁺) = exp(-ω̂ dt) exp(δθ) exp((ω̂ - δb) dt)
+///          ≈ exp(exp(-[ω̂]ₓ dt) δθ) exp(-δb dt)
+/// ```
+///
+/// to first order in the error, so `δθ⁺ ≈ exp(-[ω̂]ₓ dt) δθ - δb dt` and
+/// `δb⁺ = δb` (the bias is a random walk, whose error is driven only by
+/// process noise). `F` uses the small-angle truncations
+/// `exp(-[ω̂]ₓ dt) ≈ I - [ω̂]ₓ dt` and `J_r(ω̂ dt) dt ≈ I dt`, both of which
+/// drop terms of order `(|ω̂| dt)²`; `error_state_transition_matches_central_
+/// finite_differences_of_the_exact_propagation` measures that residual, and
+/// a companion test confirms it shrinks quadratically with `dt` rather than
+/// linearly, which is what a sign or transpose slip would do.
+///
+/// Validated against central finite differences of the exact nonlinear error
+/// propagation in this module's tests, per SPECS.md Section 11.2: "Autodiff
+/// Jacobians are optional and require validation, as do hand-derived
+/// Jacobians."
+fn error_state_transition(omega_hat: Vec3, dt_s: f64) -> Matrix {
+    let wx = skew(omega_hat);
+    let mut f = Matrix::identity(6);
+    for r in 0..3 {
+        for c in 0..3 {
+            f[(r, c)] -= wx[(r, c)] * dt_s;
+            f[(r, c + 3)] = if r == c { -dt_s } else { 0.0 };
+        }
+    }
+    f
+}
+
+/// The discrete process-noise covariance of the error state `[δθ, δb]` over
+/// `dt_s` seconds, for a gyro white-noise variance of
+/// `gyro_noise_variance` (rad²/s² per second of integration) and a bias
+/// random-walk variance of `bias_random_walk_variance` (rad²/s² per second).
+///
+/// Derivation, stated because SPECS.md Section 11.2 requires this module to
+/// specify its covariance propagation. The continuous error dynamics of this
+/// module's model are
+///
+/// ```text
+/// δθ' = -[ω̂]ₓ δθ - δb - n_g,    δb' = n_b
+/// ```
+///
+/// with `n_g` the gyro's white noise (variance `σ_g²` per second) and `n_b`
+/// the bias random walk's (variance `σ_b²` per second). Over one step the
+/// two drivers enter different halves of the state and nothing couples them,
+/// so to first order in `dt` the discretization is the block diagonal
+///
+/// ```text
+/// Q = [[σ_g² dt · I₃,        0      ],
+///      [     0,       σ_b² dt · I₃ ]]
+/// ```
+///
+/// Both blocks carry `dt` to the **first** power, and each block sees only
+/// its own variance: the gyro noise drives the attitude error and nothing
+/// else over the step, the bias walk drives the bias error and nothing else.
+/// This is the "simple white-noise variance scaled by `dt`" that
+/// [`AttitudeFilterConfig::gyro_noise_variance`]'s units describe.
+///
+/// What this first-order form drops, named rather than hidden: the exact
+/// (Van Loan) discretization of the same model also carries the bias walk
+/// into the attitude block as `σ_b² dt³/3` and couples the two blocks by
+/// `-σ_b² dt²/2`, plus the `O((|ω̂| dt)²)` effect of `-[ω̂]ₓ` on the gyro
+/// block. At the rates and steps this filter runs (`dt` of order 1 ms,
+/// `σ_b²` of order 1e-7) those terms are below `σ_g² dt` by nine orders of
+/// magnitude or more, which is why the first-order form is the one built.
+///
+/// Checked element-wise against that closed form in this module's tests,
+/// together with the two structural properties a tolerance cannot express —
+/// linearity in `dt`, and that each block responds to its own variance
+/// alone. The attitude consistency tests cannot supply that guard: they
+/// compare the reported covariance against the error spread, and a `Q` wrong
+/// by a constant factor scales both.
+fn process_noise(gyro_noise_variance: f64, bias_random_walk_variance: f64, dt_s: f64) -> Matrix {
+    let mut q = Matrix::zeros(6, 6);
+    for i in 0..3 {
+        q[(i, i)] = gyro_noise_variance * dt_s;
+        q[(i + 3, i + 3)] = bias_random_walk_variance * dt_s;
+    }
+    q
+}
+
 /// The measurement Jacobian `d(predicted_up)/d(δθ)` at `predicted_up`,
 /// returned as a 3x6 matrix (the trailing three columns, with respect to
 /// bias, are zero: the bias does not directly affect the predicted
@@ -448,6 +540,264 @@ mod tests {
             assert!(
                 (numeric - analytic_col).norm() < 1e-3,
                 "axis {axis}: numeric {numeric:?} vs analytic {analytic_col:?}"
+            );
+        }
+    }
+
+    /// The exact nonlinear error-state propagation that `F` linearizes: the
+    /// error state `[δθ, δb]` carried one step of `dt_s` at the
+    /// bias-corrected rate `omega_hat`, with no approximation beyond
+    /// floating point. `δθ` is the body-frame rotation vector of
+    /// `q_next⁻¹ ⊗ q_true_next`, and the true rate is `omega_hat - δb`
+    /// because the true bias is `b + δb` (the convention
+    /// `inject_and_reset` uses).
+    fn exact_error_propagation(q: Quat, omega_hat: Vec3, dt_s: f64, error: [f64; 6]) -> [f64; 6] {
+        let delta_theta = Vec3::new(error[0], error[1], error[2]);
+        let delta_bias = Vec3::new(error[3], error[4], error[5]);
+        let q_true = q.mul(Quat::from_rotation_vector(delta_theta)).normalized();
+        let q_true_next = q_true
+            .mul(Quat::from_rotation_vector((omega_hat - delta_bias) * dt_s))
+            .normalized();
+        // Exactly the nominal step `propagate` takes.
+        let q_next = q
+            .mul(Quat::from_rotation_vector(omega_hat * dt_s))
+            .normalized();
+        let next = q_next
+            .conjugate()
+            .mul(q_true_next)
+            .normalized()
+            .to_rotation_vector();
+        [
+            next.x,
+            next.y,
+            next.z,
+            delta_bias.x,
+            delta_bias.y,
+            delta_bias.z,
+        ]
+    }
+
+    /// The worst element-wise gap between the hand-derived `F` and a central
+    /// finite difference of [`exact_error_propagation`], at an attitude well
+    /// away from identity and a rate with three distinct non-zero
+    /// components — a sign slip or a transpose of the antisymmetric
+    /// `-[ω̂]ₓ dt` generator is invisible at zero rate, on the diagonal, and
+    /// for any rate with repeated or zero components.
+    fn worst_transition_discrepancy(dt_s: f64, h: f64) -> f64 {
+        let q = Quat::from_axis_angle(Vec3::new(0.3, -0.5, 0.2), Radians(0.6)).unwrap();
+        let omega_hat = Vec3::new(0.7, -1.3, 2.1);
+        let f = error_state_transition(omega_hat, dt_s);
+        let mut worst = 0.0_f64;
+        for col in 0..6 {
+            let mut plus = [0.0; 6];
+            let mut minus = [0.0; 6];
+            plus[col] = h;
+            minus[col] = -h;
+            let g_plus = exact_error_propagation(q, omega_hat, dt_s, plus);
+            let g_minus = exact_error_propagation(q, omega_hat, dt_s, minus);
+            for row in 0..6 {
+                let numeric = (g_plus[row] - g_minus[row]) / (2.0 * h);
+                worst = worst.max((numeric - f[(row, col)]).abs());
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn error_state_transition_matches_central_finite_differences_of_the_exact_propagation() {
+        // `measurement_jacobian` has had this guard since its first (wrong-
+        // signed) draft; `propagate`'s hand-built F had none, and SPECS.md
+        // Section 11.2 requires hand-derived Jacobians to be validated too.
+        //
+        // Perturbation: h = 1e-6, the same choice as
+        // `measurement_jacobian_matches_central_finite_differences`, and for
+        // the same reason — the central difference's truncation is O(h²)
+        // ≈ 1e-12 and its round-off is O(eps/h) ≈ 1e-10, so h sits in the
+        // flat part of that trade and neither term is visible below.
+        //
+        // Tolerance: 1e-4, and unlike the measurement check this is not
+        // round-off driven but set by F's own documented small-angle
+        // truncation. At dt = 1 ms with |ω̂| ≈ 2.6 rad/s the dropped
+        // (|ω̂| dt)² terms are at most |ω̂|² dt²/2 ≈ 3.3e-6, while a sign
+        // flip or a transpose of the -[ω̂]ₓ dt block moves an off-diagonal
+        // element by 2|ω̂_i| dt ≥ 1.4e-3. 1e-4 therefore sits an order of
+        // magnitude above the approximation that is meant to be there and
+        // an order below the smallest error that must not be.
+        let worst = worst_transition_discrepancy(1e-3, 1e-6);
+        assert!(
+            worst < 1e-4,
+            "worst element-wise F discrepancy {worst:e} exceeds the small-angle truncation budget"
+        );
+        // The residual must also be non-zero: an identically zero gap would
+        // mean the finite difference never exercised the nonlinearity, and
+        // the test would be asserting nothing.
+        assert!(
+            worst > 1e-9,
+            "the finite difference saw no nonlinearity at all ({worst:e})"
+        );
+    }
+
+    #[test]
+    fn the_error_state_transition_residual_shrinks_quadratically_as_the_step_halves() {
+        // F's only error is meant to be the (|ω̂| dt)² truncation of
+        // exp(-[ω̂]ₓ dt) and of the bias block's right Jacobian, so halving
+        // dt must cut the worst discrepancy by about four. A sign or
+        // transpose slip in -[ω̂]ₓ dt is linear in dt and would cut it by
+        // about two, so this separates "approximate on purpose" from
+        // "wrong" in a way a single tolerance cannot.
+        let coarse = worst_transition_discrepancy(2e-3, 1e-6);
+        let fine = worst_transition_discrepancy(1e-3, 1e-6);
+        let ratio = coarse / fine;
+        assert!(
+            (3.0..5.0).contains(&ratio),
+            "expected ~4x quadratic shrinkage, got {ratio} (coarse {coarse:e}, fine {fine:e})"
+        );
+    }
+
+    /// The closed-form error-state process noise, built independently of
+    /// [`process_noise`]: two scaled 3x3 identity blocks placed on the `δθ`
+    /// and `δb` halves of the state with `Matrix` operations, so the check
+    /// agrees with the implementation only if the block *placement* and the
+    /// power of `dt` match, not because it retypes the same loop.
+    fn closed_form_process_noise(
+        gyro_noise_variance: f64,
+        bias_random_walk_variance: f64,
+        dt_s: f64,
+    ) -> Matrix {
+        let gyro_block = Matrix::identity(3).scaled(gyro_noise_variance * dt_s);
+        let bias_block = Matrix::identity(3).scaled(bias_random_walk_variance * dt_s);
+        let mut q = Matrix::zeros(6, 6);
+        for row in 0..3 {
+            for col in 0..3 {
+                q[(row, col)] = gyro_block[(row, col)];
+                q[(row + 3, col + 3)] = bias_block[(row, col)];
+            }
+        }
+        q
+    }
+
+    #[test]
+    fn the_process_noise_matrix_matches_the_closed_form_gyro_and_bias_walk_blocks() {
+        // SPECS.md Section 11.2: "Compare observable-state error and
+        // covariance consistency against analytic or synthetic truth." The
+        // attitude consistency tests are the synthetic half and they are the
+        // guard least able to catch this matrix: they ask whether the
+        // reported covariance matches the error spread, and a `Q` wrong by a
+        // factor scales both sides. This is the analytic half, and it is an
+        // algebraic identity rather than an approximation.
+        //
+        // The two variances are deliberately far apart (0.041 against
+        // 0.0027, a factor of ~15): with equal variances a swap of the gyro
+        // and bias-walk blocks would be undetectable, which is one of the
+        // only two ways this diagonal construction can be wrong. The other
+        // is the power of `dt`, which the three widely separated steps and
+        // the linearity check below pin down.
+        //
+        // Tolerance: 4 ulps, relative. `process_noise` and
+        // `closed_form_process_noise` reach each diagonal entry by different
+        // routes (a direct product against a scaled identity), so the only
+        // admissible difference is rounding in that one multiplication.
+        // Structural zeros are held to exact zero: no rounding can turn a
+        // zero into a non-zero, and every off-diagonal entry of this model is
+        // structurally zero — the three axes are independent and the
+        // first-order discretization couples δθ to δb not at all.
+        let tolerance = 4.0 * f64::EPSILON;
+        let gyro_noise_variance = 0.041;
+        let bias_random_walk_variance = 0.0027;
+        let mut worst_relative = 0.0_f64;
+        for dt_s in [1e-3, 5e-3, 1.0 / 3.0] {
+            let q = process_noise(gyro_noise_variance, bias_random_walk_variance, dt_s);
+            let expected =
+                closed_form_process_noise(gyro_noise_variance, bias_random_walk_variance, dt_s);
+            for row in 0..q.rows() {
+                for col in 0..q.cols() {
+                    if expected[(row, col)] == 0.0 {
+                        assert_eq!(
+                            q[(row, col)],
+                            0.0,
+                            "q_proc[({row}, {col})] at dt = {dt_s} must be exactly zero: the \
+                             three axes are independent and the first-order discretization has \
+                             no δθ-δb cross term"
+                        );
+                        continue;
+                    }
+                    let relative =
+                        (q[(row, col)] - expected[(row, col)]).abs() / expected[(row, col)].abs();
+                    assert!(
+                        relative < tolerance,
+                        "q_proc[({row}, {col})] at dt = {dt_s}: {} vs closed form {}, relative \
+                         gap {relative:e} exceeds {tolerance:e} of rounding",
+                        q[(row, col)],
+                        expected[(row, col)]
+                    );
+                    worst_relative = worst_relative.max(relative);
+                }
+            }
+        }
+        // Reported so a future change can see what the margin actually is.
+        println!("worst relative gap against the closed form: {worst_relative:e}");
+    }
+
+    #[test]
+    fn the_process_noise_matrix_is_linear_in_the_step_and_separates_the_two_variances() {
+        // Two consequences of `Q = diag(σ_g² dt · I₃, σ_b² dt · I₃)` that a
+        // tolerance on a single evaluation cannot express, and that between
+        // them kill both failure modes of this construction:
+        //
+        //  - linearity in `dt`: doubling the step doubles every entry. Any
+        //    other power of `dt` — the `dt²` a mis-copied white-noise-
+        //    acceleration block would bring — scales by 4 or more instead.
+        //    Asserted exactly: `2·(v·dt)` and `v·(2·dt)` differ only by a
+        //    scaling by a power of two, which is exact in binary floating
+        //    point, so bit equality is the right assertion and a weaker one
+        //    would admit a near-linear wrong answer.
+        //  - variance separation: perturbing the gyro variance alone must
+        //    move the δθ block and leave the δb block bit-identical, and the
+        //    converse. This holds whatever the two variances are, so it
+        //    kills a swap independently of their values — unlike the
+        //    element-wise check, which needs them distinct.
+        let gyro_noise_variance = 0.041;
+        let bias_random_walk_variance = 0.0027;
+        let dt_s = 5e-3;
+        let q = process_noise(gyro_noise_variance, bias_random_walk_variance, dt_s);
+
+        let doubled_step =
+            process_noise(gyro_noise_variance, bias_random_walk_variance, 2.0 * dt_s);
+        for row in 0..6 {
+            for col in 0..6 {
+                assert_eq!(
+                    doubled_step[(row, col)],
+                    2.0 * q[(row, col)],
+                    "doubling dt did not double q_proc[({row}, {col})]: the entry is not linear \
+                     in the step"
+                );
+            }
+        }
+
+        let gyro_changed =
+            process_noise(2.0 * gyro_noise_variance, bias_random_walk_variance, dt_s);
+        let bias_changed =
+            process_noise(gyro_noise_variance, 2.0 * bias_random_walk_variance, dt_s);
+        for i in 0..3 {
+            assert!(
+                gyro_changed[(i, i)] > q[(i, i)],
+                "axis {i}: the δθ block did not respond to the gyro variance"
+            );
+            assert_eq!(
+                gyro_changed[(i + 3, i + 3)],
+                q[(i + 3, i + 3)],
+                "axis {i}: the δb block moved when only the gyro variance changed, so the two \
+                 variances are not separated across the blocks"
+            );
+            assert!(
+                bias_changed[(i + 3, i + 3)] > q[(i + 3, i + 3)],
+                "axis {i}: the δb block did not respond to the bias random-walk variance"
+            );
+            assert_eq!(
+                bias_changed[(i, i)],
+                q[(i, i)],
+                "axis {i}: the δθ block moved when only the bias random-walk variance changed, \
+                 so the two variances are not separated across the blocks"
             );
         }
     }

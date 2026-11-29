@@ -31,6 +31,56 @@ use crate::linear_kf::{FilterError, KalmanFilter};
 /// The 3-degree-of-freedom chi-square value at 0.999.
 pub const CHI2_3_999: f64 = 16.266;
 
+/// The discrete process-noise covariance of the double integrator over `t`
+/// seconds, for acceleration noise of standard deviation `sigma_acc`
+/// (m/s²), as the 6x6 block for the `[p; v]` state of three independent
+/// axes.
+///
+/// Derivation, stated because SPECS.md Section 11.2 requires this module to
+/// specify its covariance propagation: on one axis the unmodelled
+/// acceleration over the interval is a single scalar `a ~ N(0, σ²)` held
+/// constant for `t` (the discrete white-noise-acceleration model named in
+/// this module's header, which is what `q_acc`'s units — a standard
+/// deviation, not a spectral density — describe). Its contribution to the
+/// state at the end of the interval is `g a` with `g = [t²/2, t]ᵀ`, so the
+/// per-axis covariance is the rank-one
+///
+/// ```text
+/// σ² g gᵀ = [[σ² t⁴/4, σ² t³/2],
+///            [σ² t³/2, σ² t²  ]]
+/// ```
+///
+/// The cross term is `σ² t³/2` exactly because position and velocity are
+/// driven by the *same* scalar: a dropped or halved cross term would make
+/// the pair less than perfectly correlated, which this model does not say.
+/// The three axes are independent, so this 2x2 pattern appears on each
+/// `(i, i + 3)` pair and every other entry is exactly zero.
+///
+/// This hand derivation is checked element-wise against that closed form,
+/// built independently as the outer product, in this module's tests — the
+/// "analytic truth" half of Section 11.2's comparison requirement, which
+/// the consistency (NEES) runs cannot supply: a `q` wrong by a constant
+/// factor scales NEES by that factor and can still land inside the loose
+/// band those runs assert.
+///
+/// Crate-internal rather than private because
+/// [`crate::opponent::OpponentTracker::predict_to`] coasts a constant-
+/// velocity track over the same `[p; v]` state with the same per-axis
+/// layout, and had built the same matrix from its own copy of these six
+/// lines. One derivation, one guard: both call sites now go through this
+/// function, so the two tests below cover both.
+pub(crate) fn process_noise(sigma_acc: f64, t: f64) -> Matrix {
+    let mut q = Matrix::zeros(6, 6);
+    let s2 = sigma_acc * sigma_acc;
+    for i in 0..3 {
+        q[(i, i)] = s2 * t.powi(4) / 4.0;
+        q[(i, i + 3)] = s2 * t.powi(3) / 2.0;
+        q[(i + 3, i)] = s2 * t.powi(3) / 2.0;
+        q[(i + 3, i + 3)] = s2 * t * t;
+    }
+    q
+}
+
 /// Base velocity from a stance foot: if the foot is fixed in the world,
 /// `0 = v + R (omega_b x r_b + r_b')`, so `v = -R (omega_b x r_b + r_b')`,
 /// with `r_b` the foot position in the base frame now, `r_prev` its value
@@ -115,15 +165,10 @@ impl BaseEstimator {
     pub fn propagate(&mut self, accel: Vec3, dt: Duration) -> Result<(), FilterError> {
         let t = dt.as_secs_f64();
         let mut f = Matrix::identity(6);
-        let mut q = Matrix::zeros(6, 6);
-        let s2 = self.q_acc * self.q_acc;
         for i in 0..3 {
             f[(i, i + 3)] = t;
-            q[(i, i)] = s2 * t.powi(4) / 4.0;
-            q[(i, i + 3)] = s2 * t.powi(3) / 2.0;
-            q[(i + 3, i)] = s2 * t.powi(3) / 2.0;
-            q[(i + 3, i + 3)] = s2 * t * t;
         }
+        let q = process_noise(self.q_acc, t);
         self.kf.predict(&f, &q)?;
         let mut x = self.kf.mean().clone();
         let a = accel.to_xyz();
@@ -172,6 +217,120 @@ mod tests {
     use super::*;
     use crate::consistency::Consistency;
     use robot_types::rng::{Rng, SeedStream};
+
+    /// The closed-form per-axis process noise, built independently of
+    /// [`process_noise`]: the rank-one outer product `σ² g gᵀ` with
+    /// `g = [t²/2, t]ᵀ`, assembled with `Matrix` operations rather than by
+    /// retyping `t⁴/4` and `t³/2`, so the check cannot agree with the
+    /// implementation by sharing its expressions.
+    fn closed_form_axis_block(sigma_acc: f64, t: f64) -> Matrix {
+        let g = Matrix::column(&[t * t / 2.0, t]);
+        g.mul(&g.transposed())
+            .unwrap()
+            .scaled(sigma_acc * sigma_acc)
+    }
+
+    #[test]
+    fn the_process_noise_matrix_matches_the_closed_form_white_noise_acceleration_blocks() {
+        // SPECS.md Section 11.2: "Compare observable-state error and
+        // covariance consistency against analytic or synthetic truth." The
+        // consistency runs below are the synthetic half, and they are a weak
+        // guard on `q` specifically: NEES scales linearly with a constant
+        // factor error in `q`, and the band asserted there is 0.5n to 2n, so
+        // a `q` off by 2x could pass. This is the analytic half, and it is an
+        // algebraic identity rather than an approximation.
+        //
+        // Tolerance: 8 ulps, relative. `process_noise` and
+        // `closed_form_axis_block` evaluate the same exact quantity by
+        // different sequences of multiplications (`t.powi(4) / 4.0` against
+        // `(t²/2)·(t²/2)`), so the only admissible difference is
+        // floating-point rounding in those few operations; anything larger is
+        // a wrong derivation, not a wrong rounding. Structural zeros are held
+        // to exact zero, since no rounding can create them.
+        let tolerance = 8.0 * f64::EPSILON;
+        let sigma_acc = 0.37;
+        let mut worst_relative = 0.0_f64;
+        for t in [1e-3, 5e-3, 1.0 / 3.0] {
+            let q = process_noise(sigma_acc, t);
+            let block = closed_form_axis_block(sigma_acc, t);
+            for row in 0..q.rows() {
+                for col in 0..q.cols() {
+                    // (row, col) maps onto the 2x2 block only when it joins
+                    // the position and velocity entries of one axis.
+                    let expected = if row % 3 == col % 3 {
+                        block[(row / 3, col / 3)]
+                    } else {
+                        0.0
+                    };
+                    let gap = (q[(row, col)] - expected).abs();
+                    if expected == 0.0 {
+                        assert_eq!(
+                            q[(row, col)],
+                            0.0,
+                            "q[({row}, {col})] at t = {t} must be exactly zero: the three axes \
+                             are independent and position-velocity cross terms belong to one axis"
+                        );
+                        continue;
+                    }
+                    let relative = gap / expected.abs();
+                    assert!(
+                        relative < tolerance,
+                        "q[({row}, {col})] at t = {t}: {} vs closed form {expected}, relative \
+                         gap {relative:e} exceeds {tolerance:e} of rounding",
+                        q[(row, col)]
+                    );
+                    worst_relative = worst_relative.max(relative);
+                }
+            }
+        }
+        // Reported so a future change can see what the margin actually is.
+        println!("worst relative gap against the closed form: {worst_relative:e}");
+    }
+
+    #[test]
+    fn the_process_noise_matrix_is_symmetric_and_scales_as_the_model_says() {
+        // Two consequences of `σ² g gᵀ` that a mis-placed cross term or a
+        // mis-scaled block would break, checked without reference to the
+        // closed form's literal powers:
+        //  - exact symmetry, since the outer product of a vector with itself
+        //    is symmetric and no rounding differs between the two writes;
+        //  - the Cauchy-Schwarz equality q_pv² = q_pp q_vv, which holds only
+        //    for a rank-one block, i.e. only when position and velocity are
+        //    driven by the same scalar acceleration.
+        let q = process_noise(0.37, 5e-3);
+        for row in 0..6 {
+            for col in 0..6 {
+                assert_eq!(
+                    q[(row, col)],
+                    q[(col, row)],
+                    "q is not symmetric at ({row}, {col})"
+                );
+            }
+        }
+        for i in 0..3 {
+            let (pp, pv, vv) = (q[(i, i)], q[(i, i + 3)], q[(i + 3, i + 3)]);
+            let gap = (pv * pv - pp * vv).abs() / (pp * vv);
+            assert!(
+                gap < 8.0 * f64::EPSILON,
+                "axis {i}: q_pv² = {} but q_pp q_vv = {}, relative gap {gap:e}; the block is not \
+                 rank one, so position and velocity are not driven by one scalar",
+                pv * pv,
+                pp * vv
+            );
+        }
+        // Quadratic in sigma: doubling the acceleration noise quadruples
+        // every entry, which fixes the σ² (not σ) convention.
+        let doubled = process_noise(0.74, 5e-3);
+        for row in 0..6 {
+            for col in 0..6 {
+                assert!(
+                    (doubled[(row, col)] - 4.0 * q[(row, col)]).abs()
+                        <= 8.0 * f64::EPSILON * (4.0 * q[(row, col)]).abs(),
+                    "doubling sigma did not quadruple q[({row}, {col})]"
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_leg_velocity_formula_matches_a_rigidly_moving_base() {

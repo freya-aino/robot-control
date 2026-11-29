@@ -10,7 +10,7 @@
 //! | --- | --- |
 //! | Orientation/error-state convention | [`attitude`]'s module docs: world-from-body quaternion, multiplicative body-frame error |
 //! | IMU bias dynamics | [`attitude::AttitudeFilter`]'s bias state, modeled as a random walk |
-//! | Contact assumptions | [`contact::ContactClassifier`] (site-level hysteresis) and [`attitude`]'s explicit specific-force magnitude gate, documented as a proxy rather than true contact-conditioned gating |
+//! | Contact assumptions | [`contact::ContactClassifier`] (site-level hysteresis), and [`attitude::ContactSupport`], which [`attitude::AttitudeFilter::correct_with_accelerometer_in_contact`] uses to refuse the accelerometer update when airborne; the specific-force magnitude gate remains as a proxy for "approximately static" and wrongly admits swing phase, so with `Unknown` support it alone decides |
 //! | Covariance propagation | [`linear_kf::KalmanFilter::predict`] |
 //! | Measurement gating | [`linear_kf::KalmanFilter::gated_update`], a chi-squared Mahalanobis gate |
 //!

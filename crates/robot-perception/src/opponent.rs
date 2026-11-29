@@ -82,15 +82,15 @@ impl OpponentTracker {
             return Ok(());
         }
         let mut f = Matrix::identity(6);
-        let mut q = Matrix::zeros(6, 6);
-        let s2 = self.q_acc * self.q_acc;
         for i in 0..3 {
             f[(i, i + 3)] = dt;
-            q[(i, i)] = s2 * dt.powi(4) / 4.0;
-            q[(i, i + 3)] = s2 * dt.powi(3) / 2.0;
-            q[(i + 3, i)] = s2 * dt.powi(3) / 2.0;
-            q[(i + 3, i + 3)] = s2 * dt * dt;
         }
+        // The same discrete white-noise-acceleration matrix `base` propagates
+        // with, over the same `[p; v]` state and the same per-axis layout, so
+        // it is the same function rather than a second copy of the six lines
+        // — see [`crate::base::process_noise`] for the derivation and the two
+        // analytic tests that guard it.
+        let q = crate::base::process_noise(self.q_acc, dt);
         kf.predict(&f, &q)
     }
 
@@ -177,6 +177,71 @@ mod tests {
         // Past the maximum age: no estimate.
         t.predict_to(1.5).unwrap();
         assert!(t.estimate().is_none());
+    }
+
+    #[test]
+    fn coasting_grows_the_covariance_by_exactly_the_guarded_process_noise_matrix() {
+        // SPECS.md Section 11.2 requires this crate to specify its covariance
+        // propagation; `predict_to`'s share of that is `P' = F P Fᵀ + Q`, with
+        // `Q` the discrete white-noise-acceleration matrix derived and checked
+        // analytically in [`crate::base`]. This tracker used to build that
+        // matrix from its own copy of the six lines, so the analytic guard
+        // covered one copy and not the other. It now calls the same function,
+        // and this test is what keeps the call site from drifting back: the
+        // covariance after one coast must equal `F P Fᵀ + base::process_noise`
+        // *exactly*, recomputed here from the pre-coast covariance.
+        //
+        // Exact, not approximate, on purpose. `KalmanFilter::predict` performs
+        // `f.mul(&p).mul(&fᵀ).add(q)` and this test performs the identical
+        // sequence on the identical inputs, so every bit must agree; any
+        // inequality means `predict_to` fed `predict` a different `Q` (or a
+        // different `F`) than the guarded derivation produces.
+        let q_acc = 1.3;
+        let mut t = OpponentTracker::new(q_acc, 0.5);
+        for k in 0..10 {
+            let s = k as f64 * 0.02;
+            t.detect(s, Vec3::new(1.5 - 0.5 * s, 0.2 * s, 1.2), 0.02)
+                .unwrap();
+        }
+        let before = t.kf.as_ref().expect("track started").covariance().clone();
+        // `predict_to` coasts over `target - self.time`, so the interval is
+        // read off the tracker's own clock rather than retyped as a literal:
+        // the difference of two f64 times is not bit-identical to the nominal
+        // step, and this test compares bits.
+        let target = 0.18 + 0.037;
+        let dt = target - t.time;
+
+        let mut f = Matrix::identity(6);
+        for i in 0..3 {
+            f[(i, i + 3)] = dt;
+        }
+        let expected = f
+            .mul(&before)
+            .unwrap()
+            .mul(&f.transposed())
+            .unwrap()
+            .add(&crate::base::process_noise(q_acc, dt))
+            .unwrap();
+
+        t.predict_to(target).unwrap();
+        let after = t.kf.as_ref().expect("track still live").covariance();
+        for row in 0..6 {
+            for col in 0..6 {
+                assert_eq!(
+                    after[(row, col)],
+                    expected[(row, col)],
+                    "coasted covariance at ({row}, {col}) is not F P Fᵀ + base::process_noise; \
+                     the call site no longer uses the guarded derivation"
+                );
+            }
+        }
+        // Guard the guard: the process noise must actually have moved
+        // something, or the comparison above would hold for a zero `Q` too.
+        assert!(
+            after[(3, 3)] > before[(3, 3)],
+            "coasting did not grow the velocity variance, so this test would \
+             pass against a zero process noise"
+        );
     }
 
     #[test]
