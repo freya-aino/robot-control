@@ -137,6 +137,17 @@ the code rather than assumed:
    measures it. Measured: 153 tests with the feature, and **143 with
    `--no-default-features`, exactly the pre-change suite.**
 
+   *Correction, 2026-11-29:* those two counts no longer identify this crate's
+   suite. `robot_model::discovery` moved to `robot-devtools` that day, because
+   Section 7.7 forbids the method from the control path and `robot-control`,
+   `robot-hardware` and `robot-supervisor` all depend on `robot-model`; its
+   four tests left with it. Re-measured on the merge commit: **149 with the
+   feature, 139 with `--no-default-features`**. The decision this item records
+   is unaffected — the feature-off suite is still exactly the pre-change suite,
+   which is the claim, and the difference between the two counts is still ten.
+   Only the absolute figures moved, and they are quoted in `devenv.nix` as a
+   comment rather than asserted by the gate.
+
 ## Consequences
 
 - C-31 is closed. S-12's first half is closed by measurement; its second half —

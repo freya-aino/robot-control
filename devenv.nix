@@ -62,7 +62,7 @@
   # must now hold up instead of a hand-run checked once:
   #   - robot-model `multi-entity` (SPECS.md Section 9.8.6 item 3, row A-30:
   #     the whole of Section 9.8 must be removable, leaving the single-entity
-  #     crate unchanged; ADR 0029 records the hand-run 143-vs-153 test counts
+  #     crate unchanged; ADR 0029 records the hand-run test counts
   #     and says in as many words that the claim will rot like the cubecl one).
   #   - robot-adapt `training` (off in a deployable build; its README claims
   #     the deployable parts build without robot-learn).
@@ -126,8 +126,9 @@
     # sees first is still the default build's. These are what actually hold the
     # removability claims up: `-p <crate> --no-default-features` compiles and
     # runs the crate as a Section 9.8-deleted / deployable build would. The
-    # *counts* those claims also quote (robot-model 143 feature-off against
-    # 153 with `multi-entity`) are not asserted here — comparing numbers is
+    # *counts* those claims also quote (robot-model 139 feature-off against
+    # 149 with `multi-entity`, re-measured 2026-11-29 after `discovery` moved
+    # to robot-devtools; 143-vs-153 before that) are not asserted here — comparing numbers is
     # logic, which Section 2.2 item 6 keeps out of this file; it belongs in a
     # crate test or ADR 0029 if it is to be enforced at all.
     cargo test -p robot-model --no-default-features

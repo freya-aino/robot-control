@@ -44,13 +44,13 @@ Twenty-four crates, in dependency order. `robot-types` is the bottom;
 | --- | --- | --- |
 | Vocabulary | `robot-types` | Units, frames, time, typed ids, observation/action specs, the policy-bundle and episode schemas, evidence states |
 | Artifacts | `robot-artifacts` | Hashing, the bounded TOML subset, atomic writes, blob store, manifests, the `robot-bundle/1` format, promotion/rollback |
-| Robot description | `robot-model`, `robot-usd` | URDF and OpenUSD import, profiles, kinematics, convex hulls, robot discovery; a std-only USD reader/composer/writer |
+| Robot description | `robot-model`, `robot-usd` | URDF and OpenUSD import, profiles, kinematics, convex hulls; a std-only USD reader/composer/writer |
 | Simulation | `robot-sim`, `robot-sim-gpu` | Articulated dynamics (ABA/RNE), contacts, constraint solver, integrators, ideal sensors, the fidelity battery; a partial GPU port |
 | Motion | `motion-io`, `motion-process`, `motion-retarget`, `motion-validate` | BVH/C3D/AMASS in, BVH out, capture protocol; filtering, contacts, segmentation; multi-task IK retargeting; kinematic/dynamic/tracking validation |
 | Learning | `robot-nn`, `robot-learn`, `robot-tasks`, `robot-adapt` | MLP/GRU inference and the `robot-mlp/1` weights file; PPO; tasks and reward registries; the §11.3 adaptation ladder |
 | Runtime | `robot-control`, `robot-perception`, `robot-supervisor`, `robot-hardware`, `robot-skills`, `robot-persona` | The deterministic control loop and tactical tier; state estimation; the independent safety supervisor; device transports and `robot-wire/1`; the skill router; bounded style |
 | Evaluation | `robot-eval`, `robot-viewer` | Acceptance profiles, seed statistics, the A-01..A-50 matrix; SVG skeleton rendering and SMIL playback |
-| Tooling | `robot-devtools`, `robot-cli` | The exclusion gate, dependency knowledge base, ledger diff; the `robot` command |
+| Tooling | `robot-devtools`, `robot-cli` | The exclusion gate, dependency knowledge base, ledger diff, the Section 7.7 robot-discovery method; the `robot` command |
 
 Three rules explain most of what you will notice while reading the code:
 
@@ -342,6 +342,14 @@ every API:
 - `robot deps` is deliberately not in the robot binary:
   `cargo run -p robot-devtools --bin devtools -- kb-sweep|kb-search|ledger-diff`
   sweeps the dependency knowledge base and diffs the evidence ledger.
+- `cargo run -p robot-devtools --bin devtools -- discover` runs the
+  Section 7.7 robot-discovery method and prints the candidate profile and
+  discovery report. It is in `robot-devtools`, not in the `robot` binary
+  and not in `robot-model`, because Section 7.7 confines the method to U1
+  tooling and forbids it from the control path, and `robot-control`,
+  `robot-hardware` and `robot-supervisor` all depend on `robot-model`. It
+  activates nothing: a candidate profile is not a `RobotProfile` and there
+  is no accessor that turns one into the other.
 
 ## 11. What does not work yet
 
