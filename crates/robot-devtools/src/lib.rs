@@ -15,12 +15,16 @@
 //! specific state of it by identity. [`extension_points`] compares the
 //! extension-point table of SPECS.md Section 9.3 against the list
 //! `docs/multi-agent-integration.md` carries, so the delegation guide cannot
-//! drift from the seams it designates work for.
+//! drift from the seams it designates work for. [`discovery`] is the offline
+//! part of the attached-agent robot discovery method of SPECS.md Section 7.7,
+//! which that section places under U1 and therefore here, out of reach of the
+//! control path.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+pub mod discovery;
 pub mod exclusion_gate;
 pub mod extension_points;
 pub mod fault_record;

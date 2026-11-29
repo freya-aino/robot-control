@@ -8,7 +8,14 @@
 //!                                    printing the content identity
 //! devtools ledger-diff <old> <new>   state changes; fails on an
 //!                                    unsupported promotion
+//! devtools discover                  the offline attached-agent discovery
+//!                                    run of SPECS.md Section 7.7 on the
+//!                                    vendored G1, printing the report
 //! ```
+//!
+//! `discover` activates nothing and writes nothing: it prints a candidate
+//! profile summary and a discovery report, and exits 1 while anything blocks
+//! activation, which is the standing state under item 8 and row A-50.
 //!
 //! Paths are relative to the workspace root: `Cargo.lock`,
 //! `docs/kb/knowledge-base.toml` and `docs/ledger/evidence-ledger.md`.
@@ -128,14 +135,57 @@ fn run() -> Result<ExitCode, ExitCode> {
             }
             Ok(ExitCode::from(u8::from(!d.unsupported.is_empty())))
         }
+        Some("discover") => discover(&root),
         _ => {
             eprintln!(
                 "usage: devtools kb-sweep [--write] | kb-search <words> | \
-                 kb-publish <store-dir> | ledger-diff <old> <new>"
+                 kb-publish <store-dir> | ledger-diff <old> <new> | discover"
             );
             Err(ExitCode::from(2))
         }
     }
+}
+
+/// The offline discovery run of SPECS.md Section 7.7 over the vendored G1.
+///
+/// Source (a) is the vendored OpenUSD layers; every capability of item 12 is
+/// off unless this build enabled its feature, so a default build reports the
+/// interface, measurement and web sections as not attempted.
+fn discover(root: &Path) -> Result<ExitCode, ExitCode> {
+    use robot_devtools::discovery::capability::CapabilitySet;
+    use robot_devtools::discovery::report::InputRecord;
+    use robot_devtools::discovery::{run as discovery_run, DiscoveryRequest};
+    use robot_model::fixtures::{unitree_g1_29dof_usd, UNITREE_G1_29DOF_USD_ROOT};
+
+    let profile = unitree_g1_29dof_usd().map_err(|e| {
+        eprintln!("devtools: cannot import the vendored G1: {e}");
+        ExitCode::from(2)
+    })?;
+    let specification_path = root.join("SPECS.md");
+    let specification = read(&specification_path)?;
+    let mut inputs = Vec::new();
+    for path in [Path::new(UNITREE_G1_29DOF_USD_ROOT), &specification_path] {
+        inputs.push(InputRecord::of_path(path).map_err(|e| {
+            eprintln!("devtools: cannot read {}: {e}", path.display());
+            ExitCode::from(2)
+        })?);
+    }
+    let capabilities = CapabilitySet::offline();
+    let report = discovery_run(&DiscoveryRequest::offline(
+        &profile,
+        "robot_model::usd::import_fixed_base",
+        &specification,
+        &inputs,
+        &capabilities,
+    ))
+    .map_err(|e| {
+        eprintln!("devtools: discovery refused: {e}");
+        ExitCode::from(2)
+    })?;
+    print!("{}", report.render());
+    Ok(ExitCode::from(u8::from(
+        report.activation_check(None).is_err(),
+    )))
 }
 
 fn main() -> ExitCode {
