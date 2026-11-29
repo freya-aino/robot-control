@@ -133,6 +133,14 @@
     # crate test or ADR 0029 if it is to be enforced at all.
     cargo test -p robot-model --no-default-features
     cargo test -p robot-adapt --no-default-features
+    # And the feature-*on* suite for the one off-by-default feature whose code
+    # the default workspace run never compiles: `robot-learn`'s `retrieval`
+    # (Section 9.7; item 9.7.8's removability is why it is not in `default`).
+    # `robot-adapt`'s `training` is default-on and already covered above. This
+    # one is not, and without these two lines its tests and its lints are
+    # measured by nobody.
+    cargo clippy -p robot-learn --all-targets --features retrieval -- -D warnings
+    cargo test -p robot-learn --features retrieval
   '';
 
   # Development-only services (item 5). The offline replay viewer now

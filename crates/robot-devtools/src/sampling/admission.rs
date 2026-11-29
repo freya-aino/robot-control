@@ -528,6 +528,11 @@ mod tests {
             expected_claim: "a staged curriculum reaches the stand-duration threshold in fewer \
                              environment steps than the unstaged baseline"
                 .to_owned(),
+            // A proposal source retrieves nothing. The field arrived with the
+            // Section 9.7.1 declaration on the same day this fixture was
+            // written, in a separate unit; `None` is the honest value for a
+            // curriculum method, not a placeholder.
+            retrieval: None,
         }
     }
 
