@@ -74,6 +74,20 @@ pub enum Interlock {
     /// The physical area interlock is closed.
     AreaInterlock,
     /// A watchdog running outside the policy process.
+    ///
+    /// Outside the *process*, not merely outside the policy's call stack:
+    /// SPECS.md Section 12.2 names the control as "watchdog outside the
+    /// policy process", and a timer in the policy's own address space
+    /// shares its fault domain. Two layers answer this interlock, and only
+    /// one of them exists in this workspace:
+    /// `robot_supervisor::watchdog` and its `robot-watchdog` binary are
+    /// the host-side process, which a control loop attests by reading the
+    /// watchdog's acknowledgement back
+    /// (`robot_control::control_loop::ControlLoop::watchdog_is_attested`);
+    /// the firmware-side command expiry of
+    /// `robot_model::profile::FirmwareContract::watchdog_timeout` — the
+    /// layer that still holds when the host disappears — is not
+    /// implemented and has never run against hardware.
     IndependentWatchdog,
     /// Per-target contact permission is granted.
     ContactPermission,

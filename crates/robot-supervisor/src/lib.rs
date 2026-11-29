@@ -32,3 +32,4 @@ pub mod fault;
 pub mod hazard;
 pub mod policy;
 pub mod supervisor;
+pub mod watchdog;
