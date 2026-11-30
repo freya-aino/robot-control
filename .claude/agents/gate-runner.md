@@ -19,10 +19,11 @@ The gate **lints** feature-gated code and does not **test** it, and that
 asymmetry is deliberate: the feature-on clippy lines are the only part of the
 gate that compiles this workspace's `unsafe` at all. Check `enterTest` in
 `devenv.nix` for the current step list rather than trusting this paragraph —
-as of 2026-11-28 it is four steps, and the two feature-on clippy lines
-(`-p robot-sim-gpu --features cubecl`, `-p robot-viewer-app --features bevy`)
-that close review finding M1 are prepared in another session and not yet in
-`main`.
+as of 2026-11-28 it is four steps. The feature-on clippy line that closes
+review finding M1 is `-p robot-sim-gpu --features cubecl`; the Bevy line
+(`-p robot-viewer-app --features bevy`) is gone because that crate was
+deleted (ADR 0039), so do not try to lint it. `devenv.nix` lists the
+no-default-features lines too, and is the authority.
 
 Run the pieces separately when you need to attribute a failure, and **always
 with your own target directory**:

@@ -24,8 +24,11 @@
 //!
 //! One profile describes one body. A scene that places several of them is
 //! `scene::SceneComposition`, an explicit composition type *above*
-//! `RobotProfile` (SPECS.md Section 9.8.1, C-31), behind the default-on
-//! `multi-entity` feature so that Section 9.8 stays removable.
+//! `RobotProfile` — the answer C-31 was resolved with on 2026-11-28 (SPECS.md
+//! Section 9.8.1 item 5, ADR 0029) — behind the default-on `multi-entity`
+//! feature so that Section 9.8 stays removable. What item 5 still lacks is
+//! not that choice but entity-indexed observation extractors
+//! (`TODO(ME-05)`), which are no part of this crate.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

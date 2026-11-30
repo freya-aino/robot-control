@@ -3,11 +3,11 @@
 //!
 //! This crate stops at data: [`frame::ViewerFrame`] is one inspection
 //! snapshot and [`timeline::Timeline`] sequences them for synchronized
-//! playback. No rendering toolkit is wired in — SPECS.md §11's viewer
-//! shortlist (Rerun, egui, `urdf-viz`) has not passed the
-//! dependency-qualification gate of Appendix B.6, so there is nothing
-//! qualified to render with yet. See each module's doc comment and this
-//! crate's README for the reasoning.
+//! playback. Nothing here renders. The project has no renderer and no
+//! viewer application: intermediate states are inspected in external USD
+//! tooling, through the time-sampled layers `robot-usd` encodes and `robot
+//! sim multibody --floating --out <dir>` writes (`replay.usda`). See each
+//! module's doc comment and this crate's README for the reasoning.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -18,6 +18,4 @@ pub mod csv;
 pub mod frame;
 pub mod jsonl;
 pub mod pose;
-pub mod skeleton;
-pub mod svg;
 pub mod timeline;

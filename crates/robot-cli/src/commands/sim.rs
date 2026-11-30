@@ -572,7 +572,7 @@ pub fn multibody_scene_to(run: MultibodyRun<'_>) -> i32 {
     }
     if out.is_some() && u64::from(steps) > robot_viewer::pose::MAX_FRAME_STEPS {
         eprintln!(
-            "error: --out holds at most {} steps (six-digit SVG names), got {steps}",
+            "error: --out holds at most {} steps, got {steps}",
             robot_viewer::pose::MAX_FRAME_STEPS
         );
         return EXIT_USAGE;
@@ -1234,10 +1234,6 @@ mod tests {
         assert_eq!(log.frames.len(), 200);
         assert_eq!(log.frames.last().unwrap().step, 200);
         assert_eq!(log.frames.last().unwrap().timestamp.nanos(), 200 * 100_000);
-        assert_eq!(
-            std::fs::read_dir(dir.join(pose::SVG_DIR)).unwrap().count(),
-            200
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

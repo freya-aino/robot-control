@@ -4,8 +4,19 @@
 - Touches: `SPECS.md` (Appendix B survey row, §11.2 viewer shortlist),
   `crates/robot-viewer/README.md`. No dependency is added by this record.
 
-Status: accepted (direction); the dependency itself remains `unverified`
-until it passes the Appendix B.6 qualification gate.
+Status: **superseded by `docs/decisions/0039-usd-export-is-the-visualization.md`**
+(2026-11-29). The project owner has directed that visualization be covered by
+the time-sampled USD export of SPECS.md Section 7.3, opened in external USD
+tooling; there is no renderer, no viewer application and no viewer-rendering
+dependency candidate, so this record designates nothing. It was, before that:
+accepted (direction), with the dependency itself `unverified` until it passed
+the Appendix B.6 qualification gate — a gate it then passed in ADR 0024, which
+0039 supersedes on the same ground. The body is kept unchanged as the record of
+what was decided and why. One citation in it was already wrong when written and
+is not repaired here: the viewer shortlist it calls “SPECS.md §11.2” lived in
+Appendix B.3's crate-family table, §11.2 being sensor use.
+
+Everything below is historical.
 
 ## Context
 

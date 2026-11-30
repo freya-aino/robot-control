@@ -8,8 +8,9 @@
 #      with no further manual installation (item 2).
 #   2. Formatting, lint and the exclusion gate are declared as git-hooks so
 #      local and CI enforcement share one definition (item 3).
-#   3. Development-only services (viewer, telemetry collector, replay device)
-#      live under `processes`, never as a deployment dependency (item 5).
+#   3. Development-only services (such as a local telemetry collector or a
+#      replay device) live under `processes`, never as a deployment
+#      dependency (item 5).
 #   4. The excluded runtimes of Section 2 / Section 1.1 (PyTorch, JAX,
 #      batched backend, CycloneDDS) do not appear in this environment at all: the
 #      exclusion gate (robot-devtools `exclusion-gate`, run from enterTest
@@ -86,7 +87,6 @@
   scripts.robot-clippy-features.exec = ''
     set -euo pipefail
     cargo clippy -p robot-sim-gpu --features cubecl --all-targets -- -D warnings
-    cargo clippy -p robot-viewer-app --features bevy --all-targets -- -D warnings
     cargo clippy -p robot-model --no-default-features --all-targets -- -D warnings
     cargo clippy -p robot-adapt --no-default-features --all-targets -- -D warnings
   '';
@@ -117,7 +117,6 @@
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy -p robot-sim-gpu --features cubecl --all-targets -- -D warnings
-    cargo clippy -p robot-viewer-app --features bevy --all-targets -- -D warnings
     cargo clippy -p robot-model --no-default-features --all-targets -- -D warnings
     cargo clippy -p robot-adapt --no-default-features --all-targets -- -D warnings
     cargo run -q -p robot-devtools --bin exclusion-gate --offline
@@ -143,17 +142,14 @@
     cargo test -p robot-learn --features retrieval
   '';
 
-  # Development-only services (item 5). The offline replay viewer now
-  # exists as `robot-viewer-app`, behind its off-by-default `bevy` feature
-  # (ADR 0024). It stays out of `processes` deliberately: a `processes`
-  # entry is a long-running service of the development environment, and
-  # this viewer is a command an operator runs against one recorded run and
-  # then closes. Its headless `--dump` form is exercised by the test suite.
-  # A local telemetry collector and a replay device remain PLAN.md Phase 5
-  # deliverables with no implementation. This section is the designated
-  # home for such a service when one exists, so none is ever promoted to a
-  # deployment dependency by accident.
-  # processes.viewer.exec = "cargo run -p robot-viewer-app --features bevy";
+  # Development-only services (item 5). There is no viewer process: the
+  # project has no renderer, and intermediate states are inspected by
+  # opening the time-sampled USD layers (`replay.usda`,
+  # `replay_playback.usda`) that `robot sim multibody --floating --out <dir>`
+  # writes in external USD tooling. A local telemetry collector and a replay
+  # device remain PLAN.md Phase 5 deliverables with no implementation. This
+  # section is the designated home for such a service when one exists, so
+  # none is ever promoted to a deployment dependency by accident.
 
   # Deployment MUST NOT require Nix or devenv on the robot host (item 7).
   # Nothing above changes that: the deliverables remain the plain `cargo

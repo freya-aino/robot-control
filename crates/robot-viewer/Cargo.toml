@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Inspection rendering for skeletons, contacts and tracking error"
+description = "Inspection data layer for skeletons, contacts and tracking error"
 
 [dependencies]
 robot-types = { path = "../robot-types" }

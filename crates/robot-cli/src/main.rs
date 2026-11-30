@@ -71,7 +71,7 @@ const USAGE: &[(&str, &str)] = &[
     ),
     (
         "replay",
-        "robot replay <run-dir> [--svg <out> [--robot g1-usd|g1] [--every N]]",
+        "robot replay <run-dir>",
     ),
     ("adapt", "robot adapt identify <csv> [--dead-band RAD_PER_S]"),
     (
@@ -124,9 +124,10 @@ fn run(args: &[String]) -> i32 {
         Some("sim") => run_sim(&args[1..]),
         Some("eval") => run_eval(&args[1..]),
         Some("train") => commands::pipeline::train(&args[1..]),
-        Some("replay") => match args.get(1) {
-            Some(dir) => commands::pipeline::replay(&PathBuf::from(dir), &args[2..]),
-            None => usage_error("robot replay <run-dir> [--svg <out> [--robot g1-usd|g1] [--every N]]"),
+        Some("replay") => match (args.get(1), args.get(2)) {
+            (Some(dir), None) => commands::pipeline::replay(&PathBuf::from(dir)),
+            (Some(_), Some(extra)) => extra_argument(extra, "robot replay <run-dir>"),
+            (None, _) => usage_error("robot replay <run-dir>"),
         },
         Some("adapt") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("identify"), Some(csv)) => commands::pipeline::adapt_identify(&PathBuf::from(csv), &args[3..]),
@@ -176,7 +177,16 @@ fn run_motion(args: &[String]) -> i32 {
             Some(path) if args.iter().any(|a| a == "--reference") => {
                 commands::pipeline::motion_validate_reference(&PathBuf::from(path), &args[2..])
             }
-            Some(path) => commands::motion::validate(&PathBuf::from(path)),
+            // Without `--reference` this path reads nothing but the BVH, so
+            // it has no flags at all: `--map`, `--unit` or a `--reference`
+            // fused to its value ("--reference=r.csv", which the equality
+            // test above does not see) used to be dropped here, validating
+            // the source alone and reporting success for a comparison that
+            // never ran.
+            Some(path) => match refuse_unknown_flags(&args[2..], &[], &[]) {
+                Ok(()) => commands::motion::validate(&PathBuf::from(path)),
+                Err(message) => invalid_flag(&message),
+            },
             None => usage_error("robot motion validate <bvh> [--reference <csv> --map <file> [--robot g1]]"),
         },
         Some("retarget") => match args.get(1) {
@@ -208,6 +218,9 @@ const MULTIBODY_DEFAULT_DT: f64 = 0.0001;
 const MULTIBODY_FIXED_BASE_STEPS: u32 = 2_000;
 
 fn run_qualify(flags: &[String]) -> i32 {
+    if let Err(message) = refuse_unknown_flags(flags, &["--steps", "--dt"], &[]) {
+        return invalid_flag(&message);
+    }
     let steps = match parse_flag::<u32>(flags, "--steps") {
         Ok(steps) => steps.unwrap_or(QUALIFY_DEFAULT_STEPS),
         Err(message) => return invalid_flag(&message),
@@ -232,6 +245,11 @@ const RUN_RECORD_FLAGS: [&str; 5] = [
 ];
 
 fn run_fidelity(flags: &[String]) -> i32 {
+    let mut valued = vec!["--out", "--source-revision"];
+    valued.extend(RUN_RECORD_FLAGS);
+    if let Err(message) = refuse_unknown_flags(flags, &valued, &["--manifest"]) {
+        return invalid_flag(&message);
+    }
     let out = match parse_flag::<PathBuf>(flags, "--out") {
         Ok(out) => out,
         Err(message) => return invalid_flag(&message),
@@ -309,7 +327,42 @@ fn run_fidelity(flags: &[String]) -> i32 {
     )
 }
 
+/// `sim multibody`'s flags, for [`refuse_unknown_flags`]. `--contact` is
+/// listed so that the removal below, which names the formulation it selected,
+/// is what refuses it rather than the scan's "unrecognized flag".
+const MULTIBODY_VALUED_FLAGS: [&str; 9] = [
+    "--tier",
+    "--dt",
+    "--steps",
+    "--out",
+    "--scene",
+    "--limit-margin",
+    "--integrator",
+    "--actuation",
+    "--contact",
+];
+
 fn run_multibody(flags: &[String]) -> i32 {
+    // `--contact penalty|impedance` selected a legacy contact formulation that
+    // the example's specifications replace, so it no longer exists. Rejecting
+    // it explicitly rather than ignoring it: an old invocation that silently
+    // ran a different simulation than it asked for would be worse than one
+    // that fails.
+    if flags.iter().any(|a| a == "--contact") {
+        return invalid_flag(
+            "--contact was removed: the per-point penalty contact it selected is a formulation \
+             the example's specifications replace, not a fidelity option. There is one \
+             simulation path. Use --actuation to choose how the model's declared drives are \
+             applied",
+        );
+    }
+    if let Err(message) = refuse_unknown_flags(
+        flags,
+        &MULTIBODY_VALUED_FLAGS,
+        &["--floating", "--zero-torque"],
+    ) {
+        return invalid_flag(&message);
+    }
     let floating = flags.iter().any(|a| a == "--floating");
     let zero_torque = flags.iter().any(|a| a == "--zero-torque");
     // `specs/09` section 12.2: a named tier is a bundle of knobs a run starts
@@ -354,19 +407,6 @@ fn run_multibody(flags: &[String]) -> i32 {
         Ok(scene) => scene,
         Err(message) => return invalid_flag(&message),
     };
-    // `--contact penalty|impedance` selected a legacy contact formulation that
-    // the example's specifications replace, so it no longer exists. Rejecting
-    // it explicitly rather than ignoring it: an old invocation that silently
-    // ran a different simulation than it asked for would be worse than one
-    // that fails.
-    if flags.iter().any(|a| a == "--contact") {
-        return invalid_flag(
-            "--contact was removed: the per-point penalty contact it selected is a formulation \
-             the example's specifications replace, not a fidelity option. There is one \
-             simulation path. Use --actuation to choose how the model's declared drives are \
-             applied",
-        );
-    }
     // `specs/09` section 12.1 makes every fidelity knob a per-run parameter.
     // `limit_margin` was reachable only from `SimOptions`, and the zero-torque
     // collapse is why it matters: with no margin a joint-limit row appears only
@@ -449,6 +489,58 @@ fn parse_flag<T: std::str::FromStr>(args: &[String], flag: &str) -> Result<Optio
         .map_err(|_| format!("invalid {flag} value {raw:?}"))
 }
 
+/// Refuses the first flag-shaped argument in `args` that the calling command
+/// reads no meaning from, naming it.
+///
+/// Every flag in this binary is found by equality — `position(|a| a == flag)`,
+/// [`parse_flag`], `commands::pipeline`'s `flag` — so an argv word that is not
+/// *exactly* a flag matched nothing and was dropped. Two words do that:
+/// a misspelled or deleted flag, and a recognized flag fused to its value in
+/// one word, as a shell quoting the two together or a script concatenating
+/// strings produces. `robot sim multibody "--limit-margin 0.2"` therefore ran
+/// at the **default** margin and reported a worst joint excursion of
+/// 4.306e-1 rad over 18914 steps where the requested margin gives 1.092e-1
+/// over 393 — plausible numbers from a setting the operator believes they
+/// changed, printed with no error and no warning, and in that instance the
+/// silently altered result of a measurement someone was taking. It is the
+/// same silent success [`extra_argument`] closed for `robot replay <dir>
+/// --svg out.svg`, and it is the reader's hole rather than one command's, so
+/// every command whose arguments are flags checks them through here.
+///
+/// `valued` flags take the next argv word as their value, which is skipped
+/// whatever it looks like, so a value may itself be flag-shaped;
+/// `boolean` flags are read by presence alone. A word that is not
+/// flag-shaped is left to the command: these slices also carry positional
+/// arguments (`robot skills search <query...>`), and refusing those is a
+/// different question from refusing a flag.
+fn refuse_unknown_flags(args: &[String], valued: &[&str], boolean: &[&str]) -> Result<(), String> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        if valued.contains(&arg) {
+            i += 2;
+        } else if boolean.contains(&arg) || !arg.starts_with("--") {
+            i += 1;
+        } else if let Some(fused) = fused_flag(arg, valued) {
+            return Err(format!(
+                "{fused} and its value are one argv word {arg:?}; pass them as two arguments"
+            ));
+        } else {
+            return Err(format!("unrecognized flag {arg:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// The flag `arg` fuses to a value, when `arg` is a `valued` flag followed by
+/// `=` or whitespace rather than the end of the word.
+fn fused_flag<'a>(arg: &str, valued: &'a [&'a str]) -> Option<&'a str> {
+    valued.iter().copied().find(|flag| {
+        arg.strip_prefix(flag)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|c| c == '=' || c.is_whitespace())
+    })
+}
+
 fn invalid_flag(message: &str) -> i32 {
     eprintln!("error: {message}");
     EXIT_USAGE
@@ -471,6 +563,22 @@ fn unknown_subcommand(group: &str, sub: &str) -> i32 {
 fn usage_error(usage: &str) -> i32 {
     eprintln!("usage: {usage}");
     EXIT_USAGE
+}
+
+/// Refuses an argument past the last one a command takes, naming it.
+///
+/// `robot replay` reads `args[1]` as the run directory, and the arguments
+/// after it used to be dropped. While the command had flags that was only
+/// lax; once `--svg`, `--robot` and `--every` were deleted with the renderer
+/// it became silent success: `robot replay <dir> --svg out.svg`, the
+/// invocation a script written against the old command still carries, read
+/// the dump, printed "timeline valid" and exited 0 without writing the file
+/// it was asked for. An argument this build has no meaning for is a
+/// malformed invocation, the same reading [`parse_flag`] gives a flag typed
+/// with no value.
+fn extra_argument(argument: &str, usage: &str) -> i32 {
+    eprintln!("error: unexpected argument {argument:?}");
+    usage_error(usage)
 }
 
 /// True when `path` starts at a command the usage table covers, so its
@@ -761,6 +869,134 @@ mod tests {
         assert_eq!(parse_flag::<f64>(&args, "--dt"), Ok(Some(0.5)));
         assert_eq!(parse_flag::<f64>(&args, "--other"), Ok(None));
         assert!(parse_flag::<u32>(&args, "--steps").is_err());
+    }
+
+    /// Deleting a flag must turn its invocation into an error, not into an
+    /// ignored argument: `robot replay <dir> --svg out.svg` exited 0 and
+    /// wrote nothing. The refusal names the argument, and it comes before the
+    /// run directory is read — which is why a missing directory alone is
+    /// still the dump's `1` and not a usage error.
+    #[test]
+    fn an_argument_past_a_commands_last_one_is_refused_by_name_not_ignored() {
+        let absent = "robot-cli-main-test-absent-run";
+        let out = std::env::temp_dir().join("robot-cli-main-test-unwritten.svg");
+        let out = out.to_str().unwrap();
+        let _ = std::fs::remove_file(out);
+        for extra in [
+            vec!["--svg", out],
+            vec!["--every", "10"],
+            vec!["--robot", "g1-usd"],
+            vec!["stray"],
+        ] {
+            let mut invocation = argv(&["replay", absent]);
+            invocation.extend(argv(&extra));
+            assert_eq!(run(&invocation), EXIT_USAGE, "robot replay {extra:?}");
+        }
+        assert!(
+            !std::path::Path::new(out).exists(),
+            "a refused replay wrote {out}"
+        );
+        assert_eq!(
+            run(&argv(&["replay", absent])),
+            commands::EXIT_FAILURE,
+            "the run directory alone is still read"
+        );
+    }
+
+    /// The reader's half of the refusal: which words are flags of a command,
+    /// which are their values, and what each refusal says. A value is taken
+    /// whatever it looks like, so a flag-shaped value is not an unknown flag.
+    #[test]
+    fn refuse_unknown_flags_tells_a_fused_flag_from_an_unknown_one_and_names_both() {
+        let valued = ["--limit-margin", "--steps"];
+        let boolean = ["--floating"];
+        let ok = |words: &[&str]| refuse_unknown_flags(&argv(words), &valued, &boolean);
+        assert_eq!(ok(&["--floating", "--steps", "3"]), Ok(()));
+        assert_eq!(ok(&["--steps", "-3", "scene.usda"]), Ok(()));
+        assert_eq!(ok(&["--limit-margin", "--floating"]), Ok(()));
+        assert_eq!(
+            ok(&["--steps"]),
+            Ok(()),
+            "a valueless flag is `flag needs a value`"
+        );
+
+        let fused = ok(&["--limit-margin 0.2"]).unwrap_err();
+        assert!(
+            fused.contains("--limit-margin 0.2") && fused.contains("two arguments"),
+            "{fused}"
+        );
+        let equals = ok(&["--limit-margin=0.2"]).unwrap_err();
+        assert!(equals.contains("--limit-margin=0.2"), "{equals}");
+        let unknown = ok(&["--margin", "0.2"]).unwrap_err();
+        assert!(
+            unknown.contains("unrecognized flag") && unknown.contains("--margin"),
+            "{unknown}"
+        );
+    }
+
+    /// A flag fused to its value in one argv word is what a shell quoting the
+    /// two together, or a script building the argument list by concatenation,
+    /// hands over — and every flag here is found by equality, so it matched
+    /// nothing and was dropped. `robot sim multibody "--limit-margin 0.2"`
+    /// ran at the *default* margin (worst excursion 4.306e-1 rad over 18914
+    /// steps against the asked-for margin's 1.092e-1 over 393), printed no
+    /// error and no warning, and exited 0: the silently altered result of a
+    /// measurement someone was taking. Both that shape and a flag-shaped
+    /// argument this build does not read are now refused by name, before the
+    /// model is loaded or the output directory is created.
+    #[test]
+    fn a_fused_or_unrecognized_flag_is_refused_by_name_not_silently_ignored() {
+        let dir = std::env::temp_dir().join("robot-cli-main-test-fused-flag-out");
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.to_str().unwrap();
+        for word in [
+            "--limit-margin 0.2",
+            "--limit-margin=0.2",
+            "--steps 393",
+            "--limit-margn",
+            "--svg",
+        ] {
+            assert_eq!(
+                sim(&[
+                    "multibody",
+                    word,
+                    "--floating",
+                    "--dt",
+                    "0.001",
+                    "--steps",
+                    "2",
+                    "--out",
+                    out
+                ]),
+                EXIT_USAGE,
+                "robot sim multibody {word:?}"
+            );
+            assert!(
+                !dir.exists(),
+                "a refused run wrote {} for {word:?}",
+                dir.display()
+            );
+        }
+        // Same reader, the other two `sim` subcommands.
+        assert_eq!(sim(&["qualify", "--steps 10"]), EXIT_USAGE);
+        assert_eq!(sim(&["qualify", "--tier", "rollout"]), EXIT_USAGE);
+        assert_eq!(sim(&["fidelity", "--out=/dev/null"]), EXIT_USAGE);
+        assert_eq!(sim(&["fidelity", "--manifest=yes"]), EXIT_USAGE);
+        // And the no-flag `motion validate` path, which the dispatcher reaches
+        // only when no argument is exactly `--reference`.
+        assert_eq!(
+            run(&argv(&[
+                "motion",
+                "validate",
+                "robot-cli-main-test-absent.bvh",
+                "--reference=r.csv"
+            ])),
+            EXIT_USAGE
+        );
+        // The flags each command does read are untouched: `--contact` keeps
+        // the refusal that names the formulation it selected, rather than
+        // becoming an unrecognized flag.
+        assert_eq!(sim(&["multibody", "--contact", "penalty"]), EXIT_USAGE);
     }
 
     #[test]

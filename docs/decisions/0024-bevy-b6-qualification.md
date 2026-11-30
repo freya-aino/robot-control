@@ -4,9 +4,23 @@
 - Tracks: ADR 0019 (the candidate designation this qualifies)
 - Touches: `crates/robot-viewer-app` (new), workspace members, `Cargo.lock`.
 
-Status: accepted — qualified for the development-tool viewer app only.
-Nothing here qualifies Bevy for any shipping, control-path or robot-host
-use, and the default workspace build still compiles none of it.
+Status: **superseded by `docs/decisions/0039-usd-export-is-the-visualization.md`**
+(2026-11-29). The qualification recorded below was performed and its
+measurements stand as measurements; what is withdrawn is what it licensed.
+Visualization is now the time-sampled USD export of SPECS.md Section 7.3 opened
+in external USD tooling, the specification names no renderer, and ADR 0019's
+candidate designation is superseded — so **a passed B.6 gate for Bevy now
+licenses no viewer, no dependency line and no further rendering work.** A future
+rendering proposal starts from a new direction decision, not from this record.
+The body is kept intact deliberately: the 336-crate enabled closure, the license
+sweep over all 336 manifests, the build times and the headless verification are
+exactly the evidence a later reader would otherwise have to re-measure.
+
+It was, before that: accepted — qualified for the development-tool viewer app
+only. Nothing here ever qualified Bevy for any shipping, control-path or
+robot-host use, and the default workspace build compiled none of it.
+
+Everything below is historical.
 
 ## What was qualified, exactly
 

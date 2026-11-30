@@ -2,7 +2,7 @@
 
 This plan implements `SPECS.md` as a new logical architecture without relying on any existing repository structure. All project-authored implementation, tools, training, and tests are Rust. Milestones advance on evidence rather than dates; hardware availability and the Rust simulation stack are major dependencies.
 
-The revised v3.0 Rust ecosystem addendum supersedes the previous integration in `SPECS.md` Appendix B. Apply its solver, estimation, observability, testing, serialization and parallelism register and qualification gates throughout this plan, together with the v3.0 agent-orchestration inventory in Appendix B.2.13. Incoming survey claims remain unverified until primary sources or executable evidence support them; reported versions are not dependency pins. Existing Rapier/Rerun corrections and the Rust-only policy remain in force.
+The revised v3.0 Rust ecosystem addendum supersedes the previous integration in `SPECS.md` Appendix B. Apply its solver, estimation, observability, testing, serialization and parallelism register and qualification gates throughout this plan, together with the v3.0 agent-orchestration inventory in Appendix B.2.13. Incoming survey claims remain unverified until primary sources or executable evidence support them; reported versions are not dependency pins. The existing corrections to that survey and the Rust-only policy remain in force.
 
 The v3.0 additions change no phase in this plan. Agent orchestration and every capability that depends on a hosted model fall under the external-model-service class of `SPECS.md` Section 2.3: default-off, out of process, never on a control path, and removable without effect, per rows A-23 and A-24. Nothing in Phases 0 to 4 depends on them, and whether any of them is adopted at all is open under C-15. Treat the survey's integration proposals as candidate Phase 7 experiments, not as scope.
 
@@ -24,14 +24,14 @@ The Python prior art is gone. `training/`, `unitree/` and `test.ipynb` were remo
 
 Recorded from a review of the current working tree. Anything marked not implemented has no code behind it yet.
 
-- Repository: 25 crates with a standard-library-only default dependency closure (ADR 0003). `AGENT.md` is committed as `881d39a`.
+- Repository: the workspace members of `Cargo.toml`, with a standard-library-only default dependency closure (ADR 0003). No crate count is restated here: this line has carried a stale one twice, in both directions, and nothing in this plan reasons about the number. `Cargo.toml` is the authority, and the exclusion gate prints the count of manifests it swept on every run. `AGENT.md` is committed as `881d39a`.
 - Simulation (re-measured 2026-11-28, after the contact-point change of Appendix D M-29; the preceding provenance was 2026-11-07): `robot sim multibody --floating` runs the vendored Unitree G1 (35 DOF, floating base) from its USD description on the `robot_sim::world` path (composite dynamics, exact manifolds, Newton constraint solver, ADR 0015) with the model's declared drives. At the default `dt = 1e-4` the stance keeps the pelvis minimum at 0.788 m over 2 s (PASS) — 0.788209 m after the M-29 change against 0.788191 m before it, so the figure survives the change to three decimals. Zero torque reports a FAIL: the robot folds onto its limb hulls and the pelvis settles about 0.11 m above the plane (0.108 m after the change, 0.119 m before; a change in character, not an improvement, since the trunk reaches the plane through unmodelled pelvis and torso geometry). This is a supported-stance check, not a balance claim. Ground contact covers all 33 declared collision shapes (meshes as convex hulls).
-- Visualization: test-purpose only. `robot sim multibody --floating --out <dir>` writes per-step CSV and JSON Lines frames plus a std-only SVG per frame and two USD replays (`replay.usda`, `replay_playback.usda`), and `robot-viewer` reads them back through `Timeline` with strict validation (ADR 0009). No interactive viewer exists; Rerun and egui are still `unverified` candidates.
+- Visualization: the USD export, opened in external USD tooling (`SPECS.md` §7.3, ADR 0039). `robot sim multibody --floating --out <dir>` writes two USD replays (`replay.usda`, `replay_playback.usda`) and, separately, a per-step CSV and JSON Lines frame dump that `robot-viewer` reads back through `Timeline` with strict validation (ADR 0009, ADR 0031). The frame dump is episode data, not a picture. There is no renderer and none is planned: the std-only SVG and skeleton writers `robot-viewer` carried are gone from the crate, with the `svg/` directory gone from a committed dump, and no phase below has a rendering deliverable.
 - Plug-in seams: `Environment` (`robot_sim::env`) and `HardwareAdapter` (`robot_hardware::device`) are complemented by `Policy`/`LoopOperation` in `robot-nn`/`robot-control`, `Backend` in `robot-sim`, and `ModelImporter` in `robot-model`.
 - Learning: feed-forward MLP policies only; recurrent policies are not implemented. Checkpoint/resume saves weights, observation normalizer, optimizer and RNG state; named parameter groups support per-group freezing.
 - Fidelity testing: shared analytic harness (ADR 0008 schema v10, battery identifier `shared-analytic-v9`: the analytic checks plus the contact, friction-cone and narrow-phase rows, the stepped-`World` row application-point row and the measured G1 probe row), reference/coarse tiers, TOML report (analytic subset). G1 contact is `not_measured` at both tiers; GPU checks are not applicable.
 
-Sequencing: the plug-in seams (Phase 1) and the fidelity, checkpoint and parameter-group work (Phase 3) close before rendering goes beyond test-purpose file output. The frame-dump and SVG steps in Phase 2 may proceed earlier only because they add no dependency.
+Sequencing: the plug-in seams (Phase 1) and the fidelity, checkpoint and parameter-group work (Phase 3) close before further work is built on those types. The Phase 2 frame-dump step may proceed earlier only because it adds no dependency.
 
 ## 1. Delivery strategy
 
@@ -66,7 +66,6 @@ Create architecture decision records for:
 13. Which limited-data adaptation methods beyond identification and history conditioning are actually scheduled, and under which operating mode any of them may update parameters on hardware, per C-24. One record per method, and no record is written before the methods above it in the Section 11.3 ordering have been measured and found insufficient.
 14. Plug-in trait boundaries for the policy (`Policy`), the simulator backend (`Backend`, per `SIMULATION_SPECS.md` Section 13.2) and robot model import. The change must be behavior-preserving, with the existing tests passing unchanged.
 15. Fidelity tier definitions and the fidelity report schema: the `Check` and `Tier` types, the shared battery, and the JSON or TOML format written through `robot-artifacts`.
-16. Test-render output format: a CSV or JSON Lines frame dump first, std-only SVG second, and Rerun `.rrd` only after Appendix B.6 qualification and an ADR.
 
 C-01 is closed: the Python prior art was removed rather than migrated, and the decision record states that its remaining role is citation from version control.
 
@@ -123,7 +122,7 @@ Create explicit Rust implementation tasks for missing articulated dynamics, GPU 
 - Create experiment configuration and run directories with immutable input manifests.
 - Set up `cargo fmt`, `cargo clippy`, unit/integration checks, dependency/license review and reproducible build records. Declare the formatting, lint and excluded-runtime checks as devenv `git-hooks` and run CI through `devenv test`, so local and CI enforcement share one definition.
 - Keep any foreign runtime out of the default devenv environment, and keep the exclusion gate standing now that the Python prior art of `SPECS.md` Section 1.1 is removed: deletion is not enforcement, and a reintroduced PyTorch or batched backend dependency must still fail the build. Manual comparison runs against a historical commit use a separately named non-default environment.
-- Expose development-only services such as the viewer, a local telemetry collector and the replay device through devenv `processes`; nothing declared there may become a deployment dependency.
+- Expose development-only services such as a local telemetry collector and the replay device through devenv `processes`; nothing declared there may become a deployment dependency.
 - Define simulator, hardware, learner and inference interfaces without promising stable dynamic-plugin ABI.
 - Make the remaining concrete pieces replaceable, behavior-preserving: a `Policy` trait (`act`, input and output width) implemented by the MLP and Gaussian policies, with `ControlLoop` generic over it; a `Backend` trait in `robot-sim` as `SIMULATION_SPECS.md` Section 13.2 describes; and a model importer trait in `robot-model`. `Environment` and `HardwareAdapter` are the reference pattern. The existing tests must pass unchanged.
 - Evaluate `urdf-rs` with our semantic validation layer; inventory unsupported model features explicitly.
@@ -167,15 +166,14 @@ Fixtures round-trip without losing units, frames or timestamps; invalid or incom
 - Implement BVH parsing with per-joint channel order; add malformed-file limits and parser fuzzing.
 - Curate a small legally usable set of stance, stepping, guard and slow strike motions.
 - Implement resampling, gap masks, ground normalization, contact estimation and segmentation.
-- Build a Rust viewer showing source skeleton, target skeleton, ground contacts, limits and tracking errors.
 - Implement forward kinematics and weighted constrained IK.
 - Add temporal smoothing/refinement and planted-foot constraints.
 - Produce per-motion validation reports with accepted/rejected reasons.
 - Add C3D and supported numerical body-model ingestion after BVH works; track licenses for body-model assets separately.
 - Preserve original-session splits through augmentation and windowing.
 - Audit `bvh_anim` / `bvh_anim_parser` and `c3dio` before adopting them; test source-format edge cases and do not assume optional FFI features satisfy the default dependency policy.
-- Compare Rerun/egui and `urdf-viz` for inspection tools. Preserve canonical data independently of Rerun RRD files; qualify MCAP separately if needed.
-- Test-purpose rendering comes before the viewer above. First, a `robot sim multibody --out <dir>` option writes pelvis pose and joint angles per step as CSV or JSON Lines, read back through `robot-viewer`'s `Timeline`. Then an std-only SVG per frame, with golden-file tests. Neither step adds a dependency. Rerun `.rrd` and egui/wgpu wait for Appendix B.6 qualification and an ADR.
+- Keep canonical motion and episode records independent of every derived visualization output; qualify MCAP separately if an episode-interchange container is ever needed. No visualization, rendering or GUI library is a candidate (ADR 0039).
+- Capture inspectable run data as files: a `robot sim multibody --out <dir>` option writes pelvis pose and joint angles per step as CSV or JSON Lines, read back through `robot-viewer`'s `Timeline`. This adds no dependency. Looking at a run is the USD export of `SPECS.md` §7.3 in external tooling, not a tool this project builds.
 - Investigate Rust SMPL-family implementations before scheduling authorship. Scope parsing, licensed model evaluation and fitting separately; keep BVH delivery independent of this investigation.
 - Resolve the constrained solver before implementing differential-QP IK: benchmark representative full-body matrices, setup/update/solve costs, cold/warm behavior, residuals, memory and infeasible cases. Retain a feasible non-QP baseline where appropriate.
 
@@ -510,7 +508,7 @@ Maintain a versioned benchmark manifest containing hardware, workloads, seed lis
 | Physics | Pendulum, friction, contact impulses, standing and pushes | Physics or robot model changes |
 | Fidelity tiers | Each declared tier passes the shared `Check` battery; a report is written per run; CPU-vs-GPU agreement and contact-budget counter once a GPU backend exists | Physics, solver, integrator or tier-setting changes |
 | Checkpoint and parameter groups | Save/load restores weights, optimizer, RNG and normalizer; frozen groups stay bit-identical during fine-tuning | Learner or checkpoint-format changes |
-| Visualization output | Golden-file CSV/SVG output for fixed fixtures; one frame per simulation step | Frame-dump or viewer changes |
+| Frame-dump output | CSV and JSON Lines dumps for fixed fixtures round-trip to identical values, one frame per simulation step, with malformed and wrongly versioned dumps refused | Frame-dump format changes |
 | Learning | Small-task PPO curves, resume equivalence within tolerance | Learner/backend changes |
 | Motion | Held-out tracking, foot slip, saturation, transitions | References or tracker changes |
 | Runtime | Allocation checks, tails under load, stale input and watchdog faults | Runtime/inference/hardware changes |
@@ -554,7 +552,6 @@ Keep deterministic correctness checks separate from expensive stochastic trainin
 | The retriever reaches held-out data | Implausible few-shot results; an evaluation episode found in the corpus | Exclude by construction and test the exclusion; treat any breach as invalidating every affected run |
 | Adaptation is scheduled ahead of its ordering | A residual or on-hardware update proposed before identification and history conditioning were measured on the same robot | The Section 11.3 ordering is binding; each step needs its own C-24 record and a measured insufficiency above it |
 | The retired Python prior art is reintroduced by convenience | A PyTorch, batched backend or CycloneDDS dependency reappearing in the closure; a restored `training/` directory | The exclusion gate fails the build; reintroduction is a Section 2.1 exception request, not a revert |
-| Rendering starts before the seams and harness are stable | Test renders depend on types that change in Phase 1 or Phase 3 | Keep rendering to frame dumps and golden files until the Phase 1 traits and Phase 3 harness are closed |
 | Policy code stays hard-wired to MLPs | A new policy type needs edits in `PpoAgent`, `ControlLoop` and the checkpoint path | Introduce the `Policy` trait before a second policy type is added; a recurrent policy is its first test |
 
 ## 18. First executable backlog
@@ -607,7 +604,7 @@ The addendum introduces concrete outputs without requiring all candidates to ent
 | Plug-in seam traits | 1 | `Policy`, `Backend` and model-importer traits in place, with existing tests passing unchanged; closes the seam gap in the status snapshot |
 | Fidelity harness report | 3, then each tier | `Check`/`Tier` runner, a shared battery and a JSON or TOML report per declared tier |
 | Checkpoint and parameter-group support | 3, prerequisite for 9 | Round-trip checkpoint including the normalizer, and a frozen-group test; prerequisite for partial fine-tuning in Phase 9 |
-| Test-render artifacts | 2 | Frame dump and SVG golden files for a fixed simulation fixture, with no new dependency |
+| Frame-dump artifacts | 2 | A round-tripping CSV and JSON Lines frame dump for a fixed simulation fixture, with no new dependency |
 
 Do not schedule a complete articulated-dynamics rewrite, full SMPL fitting system or hybrid physics engine solely because the supplied survey reports a gap. Resolve the evidence first, then estimate the smallest necessary Rust implementation. Dependency promotion follows Appendix B.6; unqualified candidates remain references.
 

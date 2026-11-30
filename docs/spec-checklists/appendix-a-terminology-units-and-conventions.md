@@ -24,7 +24,7 @@ This appendix is definitional. It creates no requirements, but a term used in Se
 | IMU | Inertial measurement unit | |
 | IPC | Inter-process communication | |
 | MARL | Multi-agent reinforcement learning | The class containing the self-play of §9.4 |
-| MCAP | Message capture container format | Distinct from Rerun's RRD |
+| MCAP | Message capture container format | An episode-interchange candidate under B.2.7, never the canonical record |
 | MPC | Model-predictive control | Baseline or correction, not an adaptation algorithm |
 | MPPI / CEM | Model-predictive path integral / cross-entropy method | Sampling-based control |
 | NFSP / LS-NFSP | Neural fictitious self-play / its latent-space variant | Opponent-averaging self-play; LS-NFSP is the RoboStriker variant described in §9.4.1 |
@@ -35,7 +35,6 @@ This appendix is definitional. It creates no requirements, but a term used in Se
 | QP / SQP | Quadratic program / sequential quadratic programming | |
 | RMA | Rapid motor adaptation | The two-phase latent identification row of §11.3 |
 | RNEA | Recursive Newton-Euler algorithm | Inverse-dynamics method |
-| RRD | Rerun recording format | Viewer artifact, never the canonical record |
 | S-DTW | Subsequence dynamic time warping | Candidate alignment metric for sub-trajectory retrieval under §9.7 |
 | SMPL | Skinned Multi-Person Linear model | Parametric human-body model family with licensed assets |
 | SRBD | Single rigid-body dynamics | Reduced model for MPC |

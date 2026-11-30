@@ -17,7 +17,7 @@ omitting it silently or faking a stub that looks finished.
 | `robot data inspect <path>` | `robot_artifacts::chunk::Chunk::decode` / `robot_artifacts::toml::parse`, auto-detected |
 | `robot motion validate <path>` | `motion_io::bvh::parse` + `robot_types::motion::MotionRecord::validate` |
 | `robot sim qualify [--steps N] [--dt SECONDS]` | `robot_sim::pendulum`'s undamped energy-conservation benchmark (SPECS.md §9.1, Appendix B.4 item 2) |
-| `robot sim multibody [--floating] [--zero-torque] [--dt S] [--steps N] [--out DIR] [--scene FILE] [--actuation drives\|damping\|zero] [--limit-margin RAD] [--integrator euler\|implicitfast\|rk4]` | `robot_sim::world::World` (composite dynamics, exact manifolds, Newton constraint solver) on the vendored G1 USD model with the scene's ground plane (ADR 0015). `--out` writes `robot_viewer::pose` frames (CSV, JSON Lines, SVG) and two `robot_usd::replay` USDA files. A floating run is judged over 2 s on pelvis drop, penetration and settled energy; a shorter run is INCONCLUSIVE |
+| `robot sim multibody [--floating] [--zero-torque] [--dt S] [--steps N] [--out DIR] [--scene FILE] [--actuation drives\|damping\|zero] [--limit-margin RAD] [--integrator euler\|implicitfast\|rk4]` | `robot_sim::world::World` (composite dynamics, exact manifolds, Newton constraint solver) on the vendored G1 USD model with the scene's ground plane (ADR 0015). `--out` writes `robot_viewer::pose` frames (CSV, JSON Lines) and two `robot_usd::replay` USDA files. A floating run is judged over 2 s on pelvis drop, penetration and settled energy; a shorter run is INCONCLUSIVE |
 | `robot sim fidelity [--out DIR] [--manifest --run-id ID --toolchain T --host TRIPLE --environment-lock REV --dependency-lock DIGEST [--source-revision REV]]` | `robot_sim::fidelity`'s archival analytic battery at every declared tier. `--out` writes `fidelity.toml` through the library's writer; `--manifest` writes a `robot_artifacts::manifest::ArtifactManifest` beside it as `manifest.toml` — the run record of SPECS.md §13 (see below) |
 | `robot eval summarize <values...>` | `robot_eval::stats::summarize` |
 
@@ -33,7 +33,7 @@ omitting it silently or faking a stub that looks finished.
 | `robot skills <list\|search> --manifest <toml> [query...]` | Reads a `skill-manifest/1` library (ADR 0016) and lists the typed descriptors, or searches them with the §10.1 lexical catalog (TF-IDF, no model call) |
 | `robot adapt identify <csv> [--dead-band RAD_PER_S]` | Identifies one joint's inertia, viscous and Coulomb friction, and offset from `t_s,position_rad,torque_nm` rows, with standard errors and the condition ratio |
 | `robot train [--iterations N] [--seed S] --out <dir>` | PPO on the pendulum balance reference task (§9.2: reference tasks before humanoids) with the configuration `robot-learn` measured to stabilize it (150 updates of 2000 steps by default), printing mean step reward per iteration and writing a `robot-learn` checkpoint |
-| `robot replay <run-dir> [--svg <out> [--robot g1-usd\|g1] [--every N]]` | Reads a `robot sim multibody --out` frame dump back through `robot-viewer` and checks its timeline; with `--svg`, writes a side-and-front skeleton playback (SMIL, no script) |
+| `robot replay <run-dir>` | Reads a `robot sim multibody --out` frame dump back through `robot-viewer` and checks its timeline. Nothing is drawn (ADR 0039): the visualization is the USD export, `replay.usda` / `replay_playback.usda` from `robot sim multibody --floating --out`, opened in external USD tooling. Any argument after the directory is refused with `64` before the dump is read, so the removed `--svg`, `--robot` and `--every` fail loudly and write nothing |
 
 The axis conversion in the `motion retarget` and `motion validate
 --reference` path prints one note built from the conversion it is about
@@ -154,7 +154,10 @@ Each of these exits with code `2` and a one-line reason on stderr.
 invocation, `1` a command that ran and found a real problem, `2` a command
 this build does not implement, `3` an inconclusive run. The dividing line
 between `64` and `1` is whether the *invocation* was wrong or the thing it
-was pointed at was wrong, and this is what each command does with it:
+was pointed at was wrong, and this is what each command does with it. Every
+row below also reads a flag-shaped argument it does not recognize as `64`
+(see "a fourth state", after the table): the cases named here are the ones
+each command refuses for its own reasons.
 
 | Command | `64`, a malformed invocation | `1`, a real problem found |
 | --- | --- | --- |
@@ -167,30 +170,29 @@ was pointed at was wrong, and this is what each command does with it:
 | `eval run` | no `--profile` or no `--results`, or either with no value | either file cannot be read, the acceptance profile does not parse, a results line is not `seed,metric,value`, or the profile is not accepted |
 | `eval --bundle` | no `--bundle` or `--robot` value, a robot this build has no fixture for | the manifest or a weight blob does not verify, or the bundle is not activatable |
 | `skills list\|search` | no subcommand, no `--manifest` value | the manifest cannot be read or parsed |
-| `adapt identify` | no CSV path (from the dispatcher), a `--dead-band` with no value or a value that is not a number | the CSV cannot be read, a line is not three numbers or carries a field that is not a number, fewer than five samples, or the fit fails |
+| `adapt identify` | no CSV path (from the dispatcher), a `--dead-band` with no value or a value that is not a number, a flag-shaped argument that is not `--dead-band` | the CSV cannot be read, a line is not three numbers or carries a field that is not a number, fewer than five samples, or the fit fails |
 | `train` | no `--out <dir>`, an `--out` with no value, an `--iterations` or `--seed` with no value or a value that is not a whole number | network initialization or writing the checkpoint fails |
-| `replay` | a `--svg` or `--robot` with no value (both checked before the dump is read, and `--robot` whether or not `--svg` asks for a playback), a `--robot` this build has no fixture for, an `--every` with no value or a value that is not a whole number | the frame dump cannot be read, its timeline is invalid, or the playback SVG cannot be rendered or written |
+| `replay` | no run directory, or any argument after it (checked before the dump is read, so a missing directory alone is still `1`) | the frame dump cannot be read or its timeline is invalid |
 | `sim qualify` | `--dt`/`--steps` absent a value, unparsable, zero or negative | the energy benchmark fails |
 | `sim fidelity` | a valueless `--out` or run-record flag, `--manifest` without `--out`, a run-record flag without `--manifest`, a required run-record field missing or blank, a `--source-revision` that is blank or the `unknown` placeholder | the battery fails a check at any tier, the report cannot be written, or the manifest cannot be written (different bytes already at `manifest.toml`, or it would not read back) |
 | `sim multibody` | the above, plus an unknown `--tier`, `--actuation`, `--integrator`, `--out` without `--floating`, a timestep quantizing to zero nanoseconds, a step count above the cap | the scene, model or output path is unusable, the run diverges, or the stance verdict is FAIL (`3` when a floating run is shorter than the 2 s qualification duration, so the verdict is INCONCLUSIVE) |
 | `deploy`, `deps` | — | — (`2` with the reason; see above) |
 
-The optional numeric flags `--dead-band`, `--iterations`, `--seed` and
-`--every` are read through the same `parse_flag` helper `sim`'s flags use:
+The optional numeric flags `--dead-band`, `--iterations` and `--seed`
+are read through the same `parse_flag` helper `sim`'s flags use:
 an **absent** flag takes the default documented above, and a flag that is
 present with a missing or unparsable value is refused with `64` naming the
 flag and the value (`error: invalid --iterations value "foo"`). They are
 refused before anything is read or written, so no fit runs, no run directory
-is created and no playback is written. `--every` is checked whether or not
-`--svg` asks for a playback. Until this change all four silently substituted
+is created. Until this change all three silently substituted
 their default: `robot train --iterations foo --out d` ran the default 20
 iterations and exited `0`.
 
 The string-valued flags are the same three states, through the same wording.
-A flag typed with nothing after it — `--robot`, `--svg`, `--license`,
+A flag typed with nothing after it — `--robot`, `--license`,
 `--unit`, `--up`, `--store`, `--map`, `--out`, `--profile`, `--results`,
-`--reference` — is refused with `64` and `error: --svg needs a value`, where
-it used to read as **absent**: `robot replay <dir> --svg` skipped the playback
+`--reference` — is refused with `64` and `error: --out needs a value`, where
+it used to read as **absent**: `robot replay <dir> --svg` (a flag since removed, ADR 0039) skipped the playback
 it was asked for, printed "timeline valid" and exited `0`; `--robot` with no
 value silently meant the G1; `--license` with no value stored the
 path-derived identifier under an operator who was naming one; `--unit` and
@@ -198,6 +200,47 @@ path-derived identifier under an operator who was naming one; `--unit` and
 unchanged — every default in the tables above is the default it was. The
 boolean flags `--training`, `--floating` and `--zero-torque` take no value
 and are read by presence alone, so they are untouched by this.
+
+A **fourth** state is a word that is not any flag at all, and it was the
+reader's hole rather than one command's: every flag in this binary is found by
+equality (`parse_flag`, `pipeline`'s `flag`, `position(|a| a == flag)`), so an
+argv word that is not *exactly* a flag matched nothing and was dropped. Two
+words do that — a misspelled or deleted flag, and a flag fused to its value in
+one word, as a shell quoting the two together or a script concatenating
+strings produces. `robot sim multibody "--limit-margin 0.2"` therefore ran at
+the **default** margin and reported a worst joint excursion of 4.306e-1 rad
+over 18914 steps where the margin it was given gives 1.092e-1 over 393,
+printing no error and no warning and exiting `0`: the silently altered result
+of a measurement someone was taking, and the same silent success `robot replay
+<dir> --svg out.svg` used to have. A flag-shaped argument (`--`-prefixed) that
+is not a flag of the command is now `64`, naming it — `error: unrecognized
+flag "--limit-margn"`, or `error: --limit-margin and its value are one argv
+word "--limit-margin 0.2"; pass them as two arguments` when it fuses a flag
+this command does read — before anything is read, simulated or written. The
+commands checked this way are `sim qualify`, `sim multibody`, `sim fidelity`,
+`data import`, `motion retarget`, `motion validate` (both paths: without
+`--reference` that path reads no flags at all, so a fused `--reference=r.csv`
+used to validate the source alone and report success for a comparison that
+never ran), `eval run` and `train`. A flag's **value** is skipped whatever it
+looks like, so `--steps -3` is still a value, and a word that is not
+flag-shaped is still left to the command — these slices also carry positional
+arguments. `--contact`, removed, keeps the refusal that names the formulation
+it selected rather than becoming an unrecognized flag.
+
+`adapt identify` is checked too, the `--dead-band` of the `args[3..]` the
+dispatcher hands it whole: `robot adapt identify f.csv "--dead-band 0.1"` or
+`--dead-bnad 0.1` used to fit the joint at 0.05, print 0.05 and exit `0`.
+Checking it rejects only words the command never read — `--dead-band 0.2` as
+two words identifies the joint as before, and a positional word is still left
+to the command — so this closes the hole without narrowing what the command
+accepts.
+
+Two commands are deliberately **not** checked, and each still drops a
+flag-shaped word it does not recognize: `robot skills` and `robot eval
+--bundle`, whose argument slices start with positional words (a search query,
+a bundle directory) and whose own flags are required, so a fused
+`--manifest=x` or `--robot=g1-usd` is already refused loudly as a missing flag
+rather than silently defaulted.
 
 `adapt identify` counts a CSV row's fields before it parses them. Dropping
 the unparsable ones first (`filter_map(|x| x.parse().ok())`) made the
@@ -220,7 +263,7 @@ boundary.
 
 ## Testing
 
-`cargo test -p robot-cli` — 102 tests. Ten of them are the run manifest of
+`cargo test -p robot-cli` — 104 tests (102 before the renderer removal of ADR 0039, 99 straight after it; all `test result` lines, 100 re-measured on 2026-11-29 after the trailing-argument refusal added one test, 103 on 2026-11-30 after the unrecognized-flag refusal added three: that the reader tells a fused flag from an unknown one and names both, that a fused or misspelled flag on each `sim` subcommand and on the flagless `motion validate` path is `64` with no output directory created, and the same across `data import`, `motion retarget`, `motion validate --reference`, `eval run` and `train` with nothing read, stored or written. All three fail at `HEAD`; the `sim multibody` case measured exit `3` where `64` was asserted, the run having gone ahead at the default margin. 104 after a fourth test took `adapt identify`'s `args[3..]` pass-through into the same refusal: it measures exit `0` without the check, the fit having run at the default dead band over a well-formed CSV). The per-category figures below were edited by the tests that change removed, not each re-counted: `grep -c '#\[test\]'` on `commands/pipeline.rs` is 28 now against 31 at `HEAD`. Ten of them are the run manifest of
 `robot sim fidelity --manifest`: that a run writes a manifest naming the report
 by content identity, byte count, both schema versions, run id, every
 environment field, the earned evidence state and the four annotations read back
@@ -237,7 +280,7 @@ overwritten; that a manifest carrying a dotted annotation key is refused with
 directory without a `manifest.toml`, while the hyphen-namespaced form of the
 same manifest writes; and, at the dispatcher, that `--manifest` without `--out`, a
 missing, blank or valueless run-record field, and a run-record flag without
-`--manifest` are each refused by name with nothing written. The rest are spread (thirty-one in
+`--manifest` are each refused by name with nothing written. The rest are spread (twenty-eight in
 `commands::pipeline`: the `robot-reference/1` CSV round trip, the up-axis
 resolution and its reported origin, the refusal of a guessed X-up, that a
 stated `--up` applies exactly the conversion its note names, that
@@ -247,19 +290,19 @@ argument in each command that has one, a missing `--map` on both paths
 that share it, an unknown `--robot`, a `--up` value that is not an axis, a
 stated `--unit` with no scale against the same message over a file whose
 unit could not be guessed, each exiting `64`, against the guessed X-up and
-the unreadable input that stay `1`, and eight on the four optional numeric
+the unreadable input that stay `1`, and six on the three optional numeric
 flags — one per flag that an unparsable or valueless `--dead-band`,
-`--iterations`, `--seed` or `--every` exits `64` without reading its input,
-writing a run directory or writing a playback, and one per flag that the
-absent case still resolves to its documented default, and ten on the
+`--iterations` or `--seed` exits `64` without reading its input or
+writing a run directory, and one per flag that the
+absent case still resolves to its documented default, and nine on the
 string-valued flags and the CSV — that `flag` tells a valueless flag from an
-absent one, that a valueless `--svg`, `--robot`, `--license`, `--unit`,
+absent one, that a valueless `--robot`, `--license`, `--unit`,
 `--up`, `--store`, `--map`, `--out`, `--profile`, `--results` or
 `--reference` exits `64` by name without reading, storing or writing
-anything, that an absent `--robot`, `--svg` and `--license` still take the
-documented default, G1 USD playback and path-derived identifier, and that a
+anything, that an absent `--robot` and `--license` still take the
+documented default, the G1 and the path-derived identifier, and that a
 CSV row with a junk extra column or a junk field is refused at `1` naming the
-line where a well-formed file still fits all 60 of its rows) across `main.rs` (dispatch: no
+line where a well-formed file still fits all 60 of its rows) across `main.rs` (dispatch: that an argument past a command's last one is refused by name, not ignored, with `robot replay <dir> --svg out` as the case that used to exit `0`; no
 arguments, unknown command, named-but-unimplemented reporting, missing
 required argument) and each command module (chunk/TOML auto-detection and
 rejection of garbage input, BVH parse-and-validate on a well-formed and a
@@ -283,7 +326,7 @@ output is unchanged: `robot sim multibody --floating --steps 40 --dt 0.001
 --out` writes a `replay.usda` byte for byte identical to the one the
 pre-entity writer wrote (89 363 741 bytes, compared against a worktree at
 commit `152a8b1`), along with identical `replay_playback.usda`, `frames.csv`,
-`frames.jsonl`, `run.commit` and SVGs. The multi-entity replay has no CLI
+`frames.jsonl` and `run.commit` (and, when the comparison was made, the per-step SVGs that ADR 0039 has since removed). The multi-entity replay has no CLI
 caller yet: no `robot` subcommand composes a multi-entity scene, so the
 recording path exists and the command surface does not.
 

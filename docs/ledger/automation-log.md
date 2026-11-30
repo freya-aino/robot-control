@@ -2199,3 +2199,144 @@ Specs at 0.1.9-draft. Gate: 1085 tests, fmt and clippy clean.
   eleven rows remain never audited. The 183 `[~]` items were not swept for
   the same staleness the `[ ]` items were, and on this run's hit rate that
   sweep is the highest-value work outstanding.
+
+## Entry 2026-11-29 — records for the renderer removal (one unit, after two others landed the change)
+
+- **Tool / model:** Claude Code (Agent SDK) with Anthropic Claude Sonnet 5.5,
+  model id `claude-sonnet-5-5`. One unit, delegated by an orchestrating
+  session. It did **not** make the specification, decision-record or code
+  change: the project owner decided that visualization is covered by saving
+  USD files and that every renderer is removed; `SPECS.md` 0.10.7-draft and
+  ADR 0039 (superseding ADR 0019 and 0024 in full and the render half of
+  0009) were written by one agent, and the deletion of `robot-viewer-app`,
+  the `svg` and `skeleton` modules, the `svg/` dump directory and the
+  `robot replay` flags by another. Nothing in this entry is committed.
+- **Artifacts changed (records only):** root `README.md`;
+  `crates/robot-viewer/README.md`; `crates/robot-cli/README.md`; checklists
+  `00-front-matter`, `01-purpose-and-scope`, `02-language-and-dependency-policy`,
+  `06-workspace-and-component-responsibilities`,
+  `14-acceptance-and-evaluation-matrix`, `appendix-a`, `appendix-b`,
+  `appendix-c` under `docs/spec-checklists/`; `docs/ledger/evidence-ledger.md`
+  (a new dated section, the three renderer-era rows left as written);
+  this file. The ledgers held no other session's uncommitted change, so no
+  entry of anyone else's was staged, unstaged or touched.
+- **Measured by this unit** (`cargo test -p robot-viewer -p robot-cli`,
+  `CARGO_TARGET_DIR` outside the repo, uncommitted tree): robot-cli 99
+  passed, 0 failed (the README said 102); robot-viewer 93 library + 30
+  integration = 123 passed, 0 failed, 0 doc tests (the README said 142 =
+  105 + 37). `grep -c '#\[test\]'` on `commands/pipeline.rs` is 28 against 31
+  at `HEAD`. `Cargo.lock`: `grep -c '^name = '` is 473 against 712 at
+  `HEAD`, `grep -ci bevy` is 0. Checklist counts, all by grep:
+  `appendix-c` summary was 5 `[x]`, 9 `[~]`, 14 `[ ]`, 0 `[?]`, 28 items and is
+  4, 9, 14, 0, 27 after C-28 was deleted (`grep -cF -- '- [x] '` and its
+  `~`, space and `?` siblings, and `grep -c '^- \[.\] '` for the total). The
+  workspace-wide 2030 to 2006 figure is the code agent's and was **not**
+  re-measured here.
+- **A discrepancy in the brief, reported rather than picked between.** The
+  brief said workspace members went 24 to 23. `awk '/^members/,/^\]/'
+  Cargo.toml | grep -c '"crates/'` returns **24** now and
+  `git show HEAD:Cargo.toml | ...` returns **25**: `robot-viewer-app` was a
+  fifth extra crate that checklist item 6.1 never named, so item 6.1's "24
+  entries" was already stale at `HEAD` and is true again only because of the
+  deletion. `ls -d crates/*/ | wc -l` is 24 now. Checklist item 1.6 said "23
+  crates", stale in the same way; it now says 24 with the command.
+- **Checklist verdicts.** Only one item had a verdict at stake: **A-39 stays
+  `[x]`**. The row's condition was narrowed to data capture and the
+  CSV/JSONL evidence it cites is untouched; the SVG evidence (the golden-file
+  test, `frame_fixture.svg`) is removed from the item and the removal is
+  stated in its note. The item was not otherwise re-audited: its `sim.rs`
+  line references and its "depends only on `robot-types` and `robot-model`"
+  clause were already stale (the crate also depends on `robot-artifacts`) and
+  are named as such, not repaired. **C-28's item was deleted, not moved**: its
+  question no longer exists, so a verdict would be meaningless. The four
+  deleted B.2.7 survey rows, the `RRD` glossary row, `egui for tools` in
+  the §2 candidate list and the viewer in §2.2 item 5 were mirrored out of
+  their checklists; the B.3 `robot-viewer` row and the B.2.7 closing
+  paragraphs were copied from the specification's new text. Item 0.8's
+  "C-01 to C-28" and its `SPECS.md:1281-1308` range were stale; it now
+  states 36 rows (`grep -cE '^\| C-[0-9]+ ' SPECS.md`), C-01 to C-37 with
+  C-28 absent, and says the range was not re-derived. No A-41 checklist item
+  exists in `14-...md`, so none was changed.
+- **Defects found while doing this, none repaired (outside the unit's
+  files).** (1) Code comments in `crates/robot-cli/src/commands/pipeline.rs`
+  (`replay`), `crates/robot-viewer/src/lib.rs` and `devenv.nix` say a run is
+  viewed by `robot usd-replay`; **there is no such subcommand**
+  (`robot sim multibody --floating --out` is what writes `replay.usda`).
+  `grep usd-replay docs/decisions/0039*.md` finds nothing, so the ADR does
+  not carry the name. (2) `robot replay <dir>`
+  reads only `args.get(1)`, so the removed `--svg out.svg` is silently
+  ignored and the command exits 0, which is the failure shape the CLI README
+  documents having fixed for a valueless flag; the README now says so rather
+  than claiming a refusal. (3) `docs/guide.md` line 136 still shows
+  `robot replay /tmp/g1 --svg ... --robot g1-usd --every 50`. (4)
+  `.claude/agents/gate-runner.md` line 23 still names
+  `-p robot-viewer-app --features bevy`. (5) `devenv.nix` line 11 still
+  lists "viewer" among development-only services. (6)
+  `docs/decisions/0027-...` and `0031-...` still describe SVG output; as
+  accepted records they may be right to, and that is their owner's call.
+  (7) `appendix-c`'s checklist stops at C-27 and has no item for C-29 to
+  C-37, and `00-front-matter.md`'s version table stops at 0.8.6-draft against
+  0.10.7-draft: both predate this change and were left. (8)
+  `crates/robot-viewer/README.md` previously asserted "Twenty-five of the
+  library's [tests] are the entity dimension"; one of them was renamed by the
+  removal (`the_six_digit_step_cap_is_unchanged_by_the_entity_dimension`) and
+  the figure was **not recounted**, so the README no longer states one.
+- **Deliberately not done.** No ledger acceptance row was written: no
+  artifact exists for one, and the table still has no data rows. The three
+  renderer-era evidence-ledger rows were not rewritten or deleted. No
+  evidence state moved. No run of `devenv test`, the full workspace gate
+  or the exclusion gate was made by this unit. The viewer README's
+  per-module test descriptions beyond the removed ones were not re-audited.
+  Nothing in this repository has opened a `replay.usda` in a USD viewer, and
+  nothing here claims it.
+- **Follow-up, same day, at the coordinator's request.** The entity-dimension
+  figure is restored in `crates/robot-viewer/README.md` after a recount: 10
+  in `pose.rs` and 15 in `jsonl.rs`, 25 in all, by the `awk` commands the README
+  gives (line numbers are those of the first multi-entity test in each file, so
+  the category is "tests from that line to the end of the module"). The earlier
+  entry's item (8) is superseded: the figure was 25 before the removal and is 25
+  after. `.claude/agents/gate-runner.md` no longer tells a gate-runner to lint
+  `robot-viewer-app`, and `docs/guide.md` documents `robot replay <run-dir>`,
+  the USD layers as the visualization, and no longer claims SVG output or an
+  SVG/SMIL viewer. Items (3) and (4) of that entry are therefore repaired. Not
+  re-measured: that those `awk` ranges cover only entity tests beyond reading the
+  function names.
+- **Second follow-up: a figure that moved under this entry.** After the entry
+  above, the code agent made an argument past a command's last one a usage
+  error and added one test, `an_argument_past_a_commands_last_one_is_refused_by_name_not_ignored`
+  (in `main.rs`, not `commands::pipeline`). Re-measured by this unit:
+  `cargo test -p robot-cli --offline` is **100 passed, 0 failed** (99 before,
+  102 at `HEAD`); `cargo test --workspace --offline` is **2007 passed, 69 result
+  lines, every one `0 failed`** (summed from the `test result` lines). The
+  README text and `docs/guide.md` that said the removed `replay` flags "do
+  nothing" now say they are refused with `64`; this supersedes defect (2) in the
+  entry above, which was true when written. The 2030 / 71 figure at `HEAD` is
+  the other agents', not re-measured. I did not run the refusal by hand, only
+  read the test that pins it.
+- **Third follow-up: a false absence claim, and a figure to reconcile.** The A-39
+  checklist item said `robot-viewer/Cargo.toml` "depends only on `robot-types` and
+  `robot-model`". Read from the manifest, its `[dependencies]` is `robot-types`,
+  `robot-model` and `robot-artifacts`. I had noticed this and recorded it as
+  stale in the note, but carried the false clause through a line I was already
+  rewriting; it is now corrected in the item. Also: the entity-dimension figure
+  of 25 **was already restored** in `crates/robot-viewer/README.md` before the
+  reviewer's finding that the step-cap test is a tautology. The README now says
+  the 25 counts it by name and that by behaviour the figure is 24, held until the
+  code agent decides whether to rename or strengthen that test; if it does, the
+  figure and this sentence need reconciling again.
+- **Fourth follow-up: figures that moved again, re-measured.** One final
+  `cargo test -p robot-viewer -p robot-cli --offline`, `CARGO_TARGET_DIR`
+  outside the repo, uncommitted tree: robot-cli **100 passed**; robot-viewer
+  library **93 passed** and `tests/pose_frames.rs` **31 passed**, so **124**
+  (123 earlier in this entry; 142 at `HEAD`); 0 failed throughout. The
+  workspace figure of 2008 is the coordinator's relay of another agent's
+  measurement and was **not** re-run by this unit (my own last workspace run
+  was 2007). The entity-dimension tests are again 10 (`pose.rs`) + 15
+  (`jsonl.rs`) = 25 by the README's `awk` commands, whose start lines moved to
+  1896 and 1039 after the code agent's edits; the step-cap test is now named
+  `the_step_cap_is_unchanged_by_the_entity_dimension`, so the third
+  follow-up's "24 by behaviour" caveat is withdrawn. I did not read that
+  test's body; its behaviour (a frame past the cap refused as `TooManySteps`,
+  one at the cap not) is the code agent's account relayed to me. The earlier
+  entry and the ledger entry's "123 passed (93 + 30)" are left as history; the
+  evidence ledger's figure is superseded by 124 (93 + 31).

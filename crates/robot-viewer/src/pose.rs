@@ -1,5 +1,5 @@
 //! Per-step pose frames for a floating-base run: pelvis pose and joint angles,
-//! written as CSV, JSON Lines and one SVG per step.
+//! written as CSV and JSON Lines.
 //!
 //! This is the record described in `docs/decisions/0009-test-render-format.md`.
 //! It is separate from [`crate::frame::ViewerFrame`], which needs full link
@@ -9,7 +9,6 @@
 
 use crate::csv;
 use crate::jsonl;
-use crate::svg;
 use crate::timeline::{Timed, Timeline, TimelineError};
 use robot_types::time::{ClockId, Timestamp};
 use std::fmt;
@@ -23,8 +22,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const CSV_FILE: &str = "frames.csv";
 /// Name of the JSON Lines file inside a dump directory.
 pub const JSONL_FILE: &str = "frames.jsonl";
-/// Name of the subdirectory holding one SVG per step.
-pub const SVG_DIR: &str = "svg";
 /// Name of the commit manifest inside a dump directory. It is written last and
 /// removed first, so its presence is what makes the frame files loadable.
 pub const COMMIT_FILE: &str = "run.commit";
@@ -38,9 +35,11 @@ const OWNER_FILE: &str = "owner";
 /// How many times [`FrameDump::create`] retries the lock after reclaiming a stale
 /// staging directory, in case another process reclaims it at the same moment.
 const RECLAIM_ATTEMPTS: usize = 3;
-/// Largest step a dump can hold. The per-step SVG names are `frame_NNNNNN.svg`,
-/// six digits wide, so a longer run would need wider names and is refused before
-/// anything is written.
+/// Largest step a dump can hold. ADR 0009 Section 5 set the number at 999 999
+/// because the per-step render file names were six digits wide; those
+/// renderings are gone and nothing here is six digits wide any more, but the
+/// number stays as the dump's declared step bound, and a frame past it is
+/// refused before anything is written.
 pub const MAX_FRAME_STEPS: u64 = 999_999;
 /// Largest timestamp, in nanoseconds, allowed in a frame dump.
 pub const MAX_TIMESTAMP_NS: i64 = 1 << 53;
@@ -381,7 +380,7 @@ pub enum PoseError {
         /// Maximum encoded line length.
         limit: usize,
     },
-    /// The run is longer than the six-digit SVG names can hold.
+    /// The run is longer than the dump's six-digit step numbering can hold.
     TooManySteps {
         /// The step that was refused.
         step: u64,
@@ -522,7 +521,7 @@ impl fmt::Display for PoseError {
             ),
             Self::TooManySteps { step, limit } => write!(
                 f,
-                "step {step} is past the {limit}-step limit of six-digit SVG names"
+                "step {step} is past the dump's {limit}-step limit"
             ),
             Self::Timeline(e) => write!(f, "{e}"),
             Self::EmptyDirectory => write!(f, "the output directory path is empty"),
@@ -954,11 +953,6 @@ pub(crate) fn verify_pair(
     }
 }
 
-/// The SVG file name for a step, `frame_NNNNNN.svg`.
-pub fn svg_file_name(step: u64) -> String {
-    format!("frame_{step:06}.svg")
-}
-
 fn io_error(path: &Path, source: io::Error) -> PoseError {
     PoseError::Io {
         path: path.to_path_buf(),
@@ -966,23 +960,7 @@ fn io_error(path: &Path, source: io::Error) -> PoseError {
     }
 }
 
-/// Whether `name` is a file name this module writes into the SVG directory.
-fn is_svg_frame_name(name: &str) -> bool {
-    name.len() == "frame_000000.svg".len()
-        && name.starts_with("frame_")
-        && name.ends_with(".svg")
-        && name.as_bytes()[6..12].iter().all(u8::is_ascii_digit)
-}
-
-/// The step a `frame_NNNNNN.svg` name belongs to, or `None` for any other name.
-fn svg_frame_step(name: &str) -> Option<u64> {
-    if !is_svg_frame_name(name) {
-        return None;
-    }
-    name[6..12].parse().ok()
-}
-
-/// Streams one run's frames to `frames.csv`, `frames.jsonl` and `svg/`, with
+/// Streams one run's frames to `frames.csv` and `frames.jsonl`, with
 /// transactional publication.
 ///
 /// [`FrameDump::create`] writes into a private staging directory inside `dir`
@@ -1105,17 +1083,6 @@ impl FrameDump {
             path: jsonl_path,
             source,
         })?;
-        let svg_path = self
-            .staging
-            .as_ref()
-            .expect("staging missing")
-            .join(SVG_DIR)
-            .join(svg_file_name(frame.step));
-        let text = svg::render(frame);
-        fs::write(&svg_path, text).map_err(|source| PoseError::Io {
-            path: svg_path,
-            source,
-        })?;
         self.written += 1;
         self.last = Some(frame.clone());
         Ok(())
@@ -1135,8 +1102,7 @@ impl FrameDump {
     ///
     /// The earlier run's manifest is removed before anything is published, so a
     /// failure part way through leaves a directory that [`load_committed`]
-    /// refuses. Besides that manifest, this removes only per-step SVG names past
-    /// this run's last step.
+    /// refuses. That manifest is the only thing in `dir` this removes.
     pub fn finish(mut self) -> Result<u64, PoseError> {
         self.commit()?;
         Ok(self.written)
@@ -1156,16 +1122,15 @@ impl FrameDump {
         self.jsonl.flush().map_err(|e| io_error(&staged_jsonl, e))?;
         check_staged(&staged_csv, &staged_jsonl, self.written, self.last.as_ref())?;
 
-        preflight_publish(&self.dir, self.written)?;
+        // Ordered before the removal below, and before any rename: a
+        // directory in one of the three published slots makes this commit fail
+        // while the earlier run's manifest and frame files are still in place,
+        // so the earlier run stays loadable. Removing the manifest first would
+        // leave a directory that `load_committed` can never accept again.
+        preflight_targets(&self.dir)?;
         remove_if_present(&self.dir.join(COMMIT_FILE))?;
         publish(&staged_csv, &self.dir.join(CSV_FILE))?;
         publish(&staged_jsonl, &self.dir.join(JSONL_FILE))?;
-        let svg_target = self.dir.join(SVG_DIR);
-        for step in 1..=self.written {
-            let name = svg_file_name(step);
-            publish(&staging.join(SVG_DIR).join(&name), &svg_target.join(&name))?;
-        }
-        remove_stale_svgs(&svg_target, self.written)?;
         let manifest = staging.join(COMMIT_FILE);
         fs::write(
             &manifest,
@@ -1191,14 +1156,11 @@ impl Drop for FrameDump {
     }
 }
 
-/// Creates the staging directory's SVG subdirectory and the two staged frame
-/// files, each with its header.
+/// Creates the two staged frame files, each with its header.
 fn open_staged(
     staging: &Path,
     joints: &[String],
 ) -> Result<(BufWriter<File>, BufWriter<File>), PoseError> {
-    let svg = staging.join(SVG_DIR);
-    fs::create_dir_all(&svg).map_err(|e| io_error(&svg, e))?;
     let csv_path = staging.join(CSV_FILE);
     let jsonl_path = staging.join(JSONL_FILE);
     let csv_file = File::create(&csv_path).map_err(|e| io_error(&csv_path, e))?;
@@ -1219,10 +1181,6 @@ fn prepare(
 ) -> Result<(BufWriter<File>, BufWriter<File>), PoseError> {
     preflight_targets(dir)?;
     probe_writable(dir)?;
-    let svg_dir = dir.join(SVG_DIR);
-    fs::create_dir_all(&svg_dir).map_err(|e| io_error(&svg_dir, e))?;
-    probe_writable(&svg_dir)?;
-    preflight_svg_entries(&svg_dir)?;
     open_staged(staging, joints)
 }
 
@@ -1407,34 +1365,12 @@ fn reject_directory(path: &Path) -> Result<(), PoseError> {
 }
 
 /// Refuses targets that a commit would replace but cannot: a directory where a
-/// frame file or the manifest must go.
+/// frame file or the manifest must go. Called from [`prepare`], under the
+/// output lock, and again from `commit` — see that call site for what the
+/// second call is ordered against.
 fn preflight_targets(dir: &Path) -> Result<(), PoseError> {
     for name in [CSV_FILE, JSONL_FILE, COMMIT_FILE] {
         reject_directory(&dir.join(name))?;
-    }
-    Ok(())
-}
-
-/// Refuses a directory with a per-step SVG name in the SVG directory. Other
-/// entries there are not frame files and are left alone.
-fn preflight_svg_entries(svg_dir: &Path) -> Result<(), PoseError> {
-    for entry in fs::read_dir(svg_dir).map_err(|e| io_error(svg_dir, e))? {
-        let entry = entry.map_err(|e| io_error(svg_dir, e))?;
-        if entry.file_name().to_str().is_some_and(is_svg_frame_name) {
-            reject_directory(&entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-/// Checks every path a commit of `steps` steps will rename onto. This runs
-/// before the earlier manifest is removed, so a directory in the way leaves a
-/// previously committed run intact.
-fn preflight_publish(dir: &Path, steps: u64) -> Result<(), PoseError> {
-    preflight_targets(dir)?;
-    let svg_dir = dir.join(SVG_DIR);
-    for step in 1..=steps {
-        reject_directory(&svg_dir.join(svg_file_name(step)))?;
     }
     Ok(())
 }
@@ -1463,24 +1399,6 @@ fn remove_if_present(path: &Path) -> Result<(), PoseError> {
 /// Moves a staged file to its final name, replacing any file already there.
 fn publish(from: &Path, to: &Path) -> Result<(), PoseError> {
     fs::rename(from, to).map_err(|e| io_error(to, e))
-}
-
-/// Removes per-step SVG files whose step is past `steps`. Other files in the
-/// directory are not frame files and are left alone.
-fn remove_stale_svgs(svg_dir: &Path, steps: u64) -> Result<(), PoseError> {
-    for entry in fs::read_dir(svg_dir).map_err(|e| io_error(svg_dir, e))? {
-        let entry = entry.map_err(|e| io_error(svg_dir, e))?;
-        let past_end = entry
-            .file_name()
-            .to_str()
-            .and_then(svg_frame_step)
-            .is_some_and(|step| step > steps);
-        if past_end {
-            let path = entry.path();
-            fs::remove_file(&path).map_err(|e| io_error(&path, e))?;
-        }
-    }
-    Ok(())
 }
 
 /// Verifies both staged files with the same strict line rules as the readers,
@@ -1515,9 +1433,8 @@ fn check_staged(
 }
 
 /// Reads a committed dump directory. It is accepted only when the
-/// [`COMMIT_FILE`] manifest exists and matches. The CSV and JSON Lines files must
-/// agree with each other, and every per-step SVG up to the committed step must be
-/// present, with none past it. Nothing is returned unless every check passes.
+/// [`COMMIT_FILE`] manifest exists and matches, and the CSV and JSON Lines files
+/// agree with each other. Nothing is returned unless every check passes.
 pub fn load_committed(dir: &Path) -> Result<PoseLog, PoseError> {
     let manifest = dir.join(COMMIT_FILE);
     let text = match fs::read_to_string(&manifest) {
@@ -1539,27 +1456,6 @@ pub fn load_committed(dir: &Path) -> Result<PoseLog, PoseError> {
                 check.steps
             ),
         ));
-    }
-    let svg_dir = dir.join(SVG_DIR);
-    for step in 1..=steps {
-        let path = svg_dir.join(svg_file_name(step));
-        if !path.is_file() {
-            return Err(malformed(0, format!("missing {}", path.display())));
-        }
-    }
-    for entry in fs::read_dir(&svg_dir).map_err(|e| io_error(&svg_dir, e))? {
-        let entry = entry.map_err(|e| io_error(&svg_dir, e))?;
-        let past_end = entry
-            .file_name()
-            .to_str()
-            .and_then(svg_frame_step)
-            .is_some_and(|step| step > steps);
-        if past_end {
-            return Err(malformed(
-                0,
-                format!("{} is past the committed run", entry.path().display()),
-            ));
-        }
     }
     Ok(PoseLog {
         joints: check.joints,
@@ -1667,25 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn svg_file_names_are_zero_padded() {
-        assert_eq!(svg_file_name(1), "frame_000001.svg");
-        assert_eq!(svg_file_name(20_000), "frame_020000.svg");
-        assert!(is_svg_frame_name("frame_000123.svg"));
-        assert!(!is_svg_frame_name("frame_12.svg"));
-        assert!(!is_svg_frame_name("notes.txt"));
-    }
-
-    #[test]
-    fn svg_names_stay_six_digits_and_sort_in_step_order_up_to_the_cap() {
-        let last = svg_file_name(MAX_FRAME_STEPS);
-        assert_eq!(last, "frame_999999.svg");
-        assert!(is_svg_frame_name(&last));
-        assert!(svg_file_name(9).as_str() < svg_file_name(10).as_str());
-        assert!(svg_file_name(99_999).as_str() < svg_file_name(100_000).as_str());
-    }
-
-    #[test]
-    fn push_refuses_a_step_past_the_six_digit_limit_before_writing() {
+    fn push_refuses_a_step_past_the_dumps_step_limit_before_writing() {
         let dir = std::env::temp_dir().join(format!("pose-cap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let joints = vec!["hip".to_owned()];
@@ -2136,12 +2014,39 @@ mod tests {
         );
     }
 
+    /// The entity dimension widens a line, not the run: a multi-entity log is
+    /// held to the same 999 999-step cap of ADR 0009 Section 5 as a
+    /// single-entity dump, and the encoder refuses the step past it by number
+    /// rather than encoding it. Asserted through `encode_multi`, because the
+    /// cap is only worth anything where a frame meets it.
     #[test]
-    fn the_six_digit_svg_cap_is_unchanged_by_the_entity_dimension() {
-        // The entity dimension widens a line, not the run: the SVG name cap of
-        // ADR 0009 Section 5 is still 999 999 steps, and the multi-entity log
-        // holds its frames to the same cap even though it writes no SVGs.
+    fn the_step_cap_is_unchanged_by_the_entity_dimension() {
         assert_eq!(MAX_FRAME_STEPS, 999_999);
-        assert_eq!(svg_file_name(MAX_FRAME_STEPS), "frame_999999.svg");
+        let entities = vec![entity("red", 2), entity("blue", 1)];
+        let at_cap = MultiPoseLog {
+            entities: entities.clone(),
+            frames: vec![multi_frame(MAX_FRAME_STEPS)],
+        };
+        // Past the cap first, since that is the refusal the cap exists for.
+        let past_cap = MultiPoseLog {
+            entities,
+            frames: vec![multi_frame(MAX_FRAME_STEPS + 1)],
+        };
+        assert!(matches!(
+            crate::jsonl::encode_multi(&past_cap),
+            Err(PoseError::TooManySteps {
+                step: 1_000_000,
+                limit: MAX_FRAME_STEPS
+            })
+        ));
+        // At the cap the frame is out of sequence for a one-frame log, not over
+        // the cap: the step check is what the cap owns, and it passed.
+        assert!(matches!(
+            crate::jsonl::encode_multi(&at_cap),
+            Err(PoseError::OutOfSequence {
+                expected: 1,
+                found: 999_999
+            })
+        ));
     }
 }

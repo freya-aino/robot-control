@@ -89,10 +89,9 @@ fn fail(refusal: Refusal) -> i32 {
 /// The three states and the wording are [`crate::parse_flag`]'s contract,
 /// here for the flags whose value this module borrows as a `&str` rather
 /// than parses. Collapsing the third state into the first is what let
-/// `robot replay <dir> --svg` skip the playback it was asked for, print a
-/// valid timeline and exit 0, and `--robot` with no value silently pick the
-/// G1: a flag the operator typed and left empty is a malformed invocation,
-/// never an absent flag and never a default.
+/// `--out` with no value read as an absent output and `--robot` with no
+/// value silently pick the G1: a flag the operator typed and left empty is
+/// a malformed invocation, never an absent flag and never a default.
 fn flag<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>, Refusal> {
     let Some(index) = args.iter().position(|a| a == name) else {
         return Ok(None);
@@ -121,6 +120,25 @@ fn numeric_flag<T: std::str::FromStr>(
         .map(|value| value.unwrap_or(default))
         .map_err(Refusal::usage)
 }
+
+/// [`crate::refuse_unknown_flags`] in this module's error vocabulary: an
+/// argument shaped like a flag that the command reads no meaning from is a
+/// malformed invocation, never an argument to drop.
+///
+/// Each command names its own flags here because [`flag`] and
+/// [`numeric_flag`] find a flag by equality and so cannot tell an absent flag
+/// from a misspelled one or from one fused to its value in a single argv word
+/// (`"--iterations 200"`). The check runs before anything is read, stored or
+/// written, like the valueless-flag refusals it sits beside.
+fn known_flags(args: &[String], valued: &[&str], boolean: &[&str]) -> Result<(), Refusal> {
+    crate::refuse_unknown_flags(args, valued, boolean).map_err(Refusal::usage)
+}
+
+/// The flags of the two paths that share [`prepare`]: `motion retarget` and
+/// `motion validate --reference`. `--out` is the retargeted CSV and
+/// `--reference` the one to validate against, so each path lists its own and
+/// they share the rest.
+const PREPARE_FLAGS: [&str; 4] = ["--map", "--robot", "--unit", "--up"];
 
 /// What `--training` puts behind a stored `training_permitted = true`:
 /// the operator's word, and nothing else.
@@ -173,6 +191,9 @@ fn robot(args: &[String]) -> Result<RobotProfile, Refusal> {
 
 /// `robot data import`.
 pub fn data_import(source: &Path, args: &[String]) -> i32 {
+    if let Err(e) = known_flags(args, &["--store", "--license"], &["--training"]) {
+        return fail(e);
+    }
     let store_dir = match flag(args, "--store") {
         Ok(Some(dir)) => dir,
         Ok(None) => return fail(Refusal::usage("data import needs --store <dir>")),
@@ -460,6 +481,11 @@ fn prepare(
 
 /// `robot motion retarget`.
 pub fn motion_retarget(source: &Path, args: &[String]) -> i32 {
+    let mut valued = vec!["--out"];
+    valued.extend(PREPARE_FLAGS);
+    if let Err(e) = known_flags(args, &valued, &[]) {
+        return fail(e);
+    }
     let out = match flag(args, "--out") {
         Ok(Some(out)) => out,
         Ok(None) => return fail(Refusal::usage("motion retarget needs --out <csv>")),
@@ -622,6 +648,11 @@ pub fn read_reference_csv(
 
 /// `robot motion validate <bvh> --reference <csv> --map <file>`.
 pub fn motion_validate_reference(source: &Path, args: &[String]) -> i32 {
+    let mut valued = vec!["--reference"];
+    valued.extend(PREPARE_FLAGS);
+    if let Err(e) = known_flags(args, &valued, &[]) {
+        return fail(e);
+    }
     let reference_path = match flag(args, "--reference") {
         Ok(Some(path)) => path,
         Ok(None) => return fail(Refusal::usage("needs --reference <csv>")),
@@ -703,6 +734,9 @@ pub fn motion_validate_reference(source: &Path, args: &[String]) -> i32 {
 /// `robot eval run --profile <toml> --results <csv>`, the results CSV being
 /// `seed,metric,value` rows.
 pub fn eval_run(args: &[String]) -> i32 {
+    if let Err(e) = known_flags(args, &["--profile", "--results"], &[]) {
+        return fail(e);
+    }
     let (profile_path, results_path) = match (flag(args, "--profile"), flag(args, "--results")) {
         (Ok(Some(profile)), Ok(Some(results))) => (profile, results),
         (Err(e), _) | (_, Err(e)) => return fail(e),
@@ -825,6 +859,15 @@ fn joint_rows(text: &str) -> Result<Vec<[f64; 3]>, Refusal> {
 
 /// `robot adapt identify <csv>`: columns `t_s,position_rad,torque_nm`.
 pub fn adapt_identify(path: &Path, args: &[String]) -> i32 {
+    // `main.rs` hands this command `args[3..]` whole, and `--dead-band` is
+    // the only flag in it, so a flag-shaped word that is not `--dead-band`
+    // — a misspelling, or `"--dead-band 0.2"` fused into one argv word —
+    // was dropped and the fit ran at the printed 0.05 default. Refusing it
+    // changes nothing this command accepted: a positional word is still
+    // left alone.
+    if let Err(e) = known_flags(args, &["--dead-band"], &[]) {
+        return fail(e);
+    }
     // Read before the CSV is: a `--dead-band` this build cannot parse is a
     // malformed invocation, and refusing it before anything is read is what
     // keeps it one.
@@ -908,6 +951,9 @@ pub fn train(args: &[String]) -> i32 {
     use robot_types::ids::EnvId;
     use robot_types::rng::{Rng, SeedStream};
 
+    if let Err(e) = known_flags(args, &["--out", "--iterations", "--seed"], &[]) {
+        return fail(e);
+    }
     let out = match flag(args, "--out") {
         Ok(Some(out)) => out,
         Ok(None) => return fail(Refusal::usage("train needs --out <dir>")),
@@ -999,73 +1045,17 @@ pub fn train(args: &[String]) -> i32 {
     }
 }
 
-/// The robot the playback skeleton is drawn with: `--robot`, or the G1 USD
-/// model the command's synopsis documents when the flag is absent.
+/// `robot replay <run-dir>`: reads a `robot sim multibody --out` frame dump
+/// back through `robot-viewer` and checks its timeline.
 ///
-/// Resolved through [`robot`], so an unknown name is the same usage refusal
-/// it is on every other command; `--robot` with no value is refused here
-/// rather than falling through to the default.
-fn playback_robot(args: &[String]) -> Result<RobotProfile, Refusal> {
-    let mut defaulted = args.to_vec();
-    if flag(args, "--robot")?.is_none() {
-        defaulted.extend(["--robot".to_owned(), "g1-usd".to_owned()]);
-    }
-    robot(&defaulted)
-}
-
-/// The playback stride: every `--every`-th frame, or every 10th.
-fn playback_stride(args: &[String]) -> Result<usize, Refusal> {
-    numeric_flag(args, "--every", 10)
-}
-
-/// `robot replay <run-dir> [--svg <out> --robot g1-usd|g1 [--every N]]`:
-/// reads a `robot sim multibody --out` frame dump back through
-/// `robot-viewer`, checks its timeline and optionally writes a skeleton
-/// playback SVG.
-pub fn replay(dir: &Path, args: &[String]) -> i32 {
-    // Read before the frame dump is, and whether or not `--svg` asks for a
-    // playback: a stride the operator typed and this build cannot parse is a
-    // malformed invocation, not something the dump could be blamed for.
-    let every = match playback_stride(args) {
-        Ok(e) => e,
-        Err(e) => return fail(e),
-    };
-    // `--robot` is checked whether or not `--svg` asks for a playback, as
-    // `--every` is: a flag typed with no value is a malformed invocation even
-    // where its value would have gone unused. Resolving the fixture itself is
-    // left to the playback branch, so `robot replay <dir>` still loads no
-    // model.
-    if let Err(e) = flag(args, "--robot") {
-        return fail(e);
-    }
-    // `--svg` is resolved with the stride, before the dump is read. Typed
-    // with nothing after it, it used to read as an absent flag: the command
-    // skipped the playback it was asked for, reported a valid timeline and
-    // exited 0. Its robot is resolved here too, and only when a playback was
-    // asked for, so `robot replay <dir>` alone still needs no fixture.
-    let playback = match flag(args, "--svg") {
-        Ok(Some(out)) => match playback_robot(args) {
-            Ok(profile) => Some((out, profile)),
-            Err(e) => return fail(e),
-        },
-        Ok(None) => None,
-        Err(e) => return fail(e),
-    };
+/// Nothing is drawn. The project has no renderer; a run is looked at in
+/// external USD tooling, through the time-sampled `replay.usda` layer that
+/// `robot sim multibody --floating --out <dir>` writes beside this dump.
+pub fn replay(dir: &Path) -> i32 {
     let log = match robot_viewer::pose::load_committed(dir) {
         Ok(l) => l,
         Err(e) => return fail(Refusal::problem(e)),
     };
-    if let Some((out, profile)) = playback {
-        match robot_viewer::skeleton::render_playback(&profile, &log.frames, every) {
-            Ok(svg) => {
-                if let Err(e) = std::fs::write(out, svg) {
-                    return fail(Refusal::problem(format!("cannot write {out}: {e}")));
-                }
-                println!("playback written to {out} (every {every}th frame)");
-            }
-            Err(e) => return fail(Refusal::problem(e)),
-        }
-    }
     match log.into_timeline() {
         Ok(t) => {
             println!("{}: {} frames, timeline valid", dir.display(), t.len());
@@ -1464,12 +1454,6 @@ mod tests {
         assert_eq!(train_options(&args(&["--seed", "7"])).unwrap().1, 7);
     }
 
-    #[test]
-    fn an_absent_playback_stride_still_takes_its_documented_default() {
-        assert_eq!(playback_stride(&args(&[])).unwrap(), 10);
-        assert_eq!(playback_stride(&args(&["--every", "5"])).unwrap(), 5);
-    }
-
     /// `--dead-band` with a value this build cannot parse used to run the fit
     /// at 0.05 and print 0.05, as if that were what was asked for. It is a
     /// malformed invocation (64), and it is refused before the CSV is read —
@@ -1484,6 +1468,37 @@ mod tests {
             assert!(refusal.message.contains("--dead-band"), "{refusal:?}");
             assert_eq!(adapt_identify(missing, &args(&value)), EXIT_USAGE);
         }
+    }
+
+    /// The last command whose flag slice was passed through unchecked: the
+    /// dispatcher hands `adapt identify` its `args[3..]`, so a misspelled
+    /// `--dead-bnad 0.1` or a `"--dead-band 0.1"` fused into one argv word
+    /// matched no flag, and the fit ran at 0.05 and printed 0.05 over a
+    /// well-formed file — exit 0 for a dead band the operator believes they
+    /// set. What the command *accepts* is unchanged: `--dead-band 0.2` as two
+    /// words still identifies the joint, and a positional word is still left
+    /// alone.
+    #[test]
+    fn a_fused_or_misspelled_dead_band_is_refused_rather_than_fitted_at_the_default() {
+        let refusal =
+            known_flags(&args(&["--dead-bnad", "0.1"]), &["--dead-band"], &[]).unwrap_err();
+        assert_eq!(refusal.code, EXIT_USAGE, "{refusal:?}");
+        assert!(refusal.message.contains("--dead-bnad"), "{refusal:?}");
+
+        let path = write_csv("fused-dead-band", &joint_csv());
+        for word in ["--dead-band 0.1", "--dead-band=0.1", "--dead-bnad"] {
+            assert_eq!(
+                adapt_identify(&path, &args(&[word])),
+                EXIT_USAGE,
+                "adapt identify {word:?}"
+            );
+        }
+        assert_eq!(
+            adapt_identify(&path, &args(&["--dead-band", "0.2"])),
+            EXIT_OK,
+            "the flag the command does read still works"
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// `--iterations foo` ran 20 iterations, wrote a checkpoint and exited 0:
@@ -1521,27 +1536,6 @@ mod tests {
         }
     }
 
-    /// `--every` is refused before the frame dump is read, so a missing run
-    /// directory still gives 64 rather than the `1` the dump would give, and
-    /// no playback is written.
-    #[test]
-    fn an_unparsable_playback_stride_is_a_usage_error_and_writes_no_svg() {
-        let svg = unwritten("bad-every-svg");
-        let svg = svg.to_str().unwrap();
-        for value in [vec!["--every", "every other"], vec!["--every"]] {
-            let refusal = playback_stride(&args(&value)).unwrap_err();
-            assert_eq!(refusal.code, EXIT_USAGE, "{refusal:?}");
-            assert!(refusal.message.contains("--every"), "{refusal:?}");
-            let mut invocation = args(&["--svg", svg]);
-            invocation.extend(args(&value));
-            assert_eq!(
-                replay(Path::new("robot-cli-pipeline-test-absent-run"), &invocation),
-                EXIT_USAGE
-            );
-            assert!(!Path::new(svg).exists(), "a refused replay wrote {svg}");
-        }
-    }
-
     /// `flag` has three states, and the third is the defect this change
     /// closes: a flag typed with nothing after it is neither absent nor a
     /// value. The shape is `main.rs`'s
@@ -1549,57 +1543,24 @@ mod tests {
     /// value is borrowed rather than parsed.
     #[test]
     fn a_flag_typed_with_no_value_is_told_apart_from_an_absent_one() {
-        let given = args(&["--svg", "out.svg"]);
-        assert_eq!(flag(&given, "--svg").unwrap(), Some("out.svg"));
+        let given = args(&["--out", "out.csv"]);
+        assert_eq!(flag(&given, "--out").unwrap(), Some("out.csv"));
         assert_eq!(flag(&given, "--robot").unwrap(), None);
-        let valueless = args(&["--svg"]);
-        let refusal = flag(&valueless, "--svg").unwrap_err();
+        let valueless = args(&["--out"]);
+        let refusal = flag(&valueless, "--out").unwrap_err();
         assert_eq!(refusal.code, EXIT_USAGE, "{refusal:?}");
-        assert_eq!(refusal.message, "--svg needs a value");
-    }
-
-    /// `robot replay <dir> --svg` skipped the playback it was asked for,
-    /// reported "timeline valid" and exited 0 — the operator asked for an
-    /// SVG, got none and was told it succeeded. It is refused before the
-    /// dump is read, which is why a missing run directory still gives 64 and
-    /// not the `1` reading it would have given.
-    #[test]
-    fn a_valueless_svg_is_a_usage_error_and_writes_no_playback() {
-        let svg = unwritten("valueless-svg");
-        let svg = svg.to_str().unwrap();
-        assert_eq!(
-            replay(
-                Path::new("robot-cli-pipeline-test-absent-run"),
-                &args(&["--svg"])
-            ),
-            EXIT_USAGE
-        );
-        // The refusal names the flag that was left empty, so the operator
-        // is told which of a long invocation's flags to look at.
-        let refusal = flag(&args(&["--svg"]), "--svg").unwrap_err();
-        assert!(refusal.message.contains("--svg"), "{refusal:?}");
-        assert!(!Path::new(svg).exists(), "a refused replay wrote {svg}");
+        assert_eq!(refusal.message, "--out needs a value");
     }
 
     /// `--robot` with no value resolved to `unwrap_or("g1")`: the command ran
     /// against the G1 while the operator was naming something else.
     #[test]
     fn a_valueless_robot_is_a_usage_error_instead_of_silently_the_g1() {
-        for invocation in [args(&["--robot"]), args(&["--svg", "o.svg", "--robot"])] {
+        for invocation in [args(&["--robot"]), args(&["--out", "o.csv", "--robot"])] {
             let refusal = robot(&invocation).unwrap_err();
             assert_eq!(refusal.code, EXIT_USAGE, "{refusal:?}");
             assert_eq!(refusal.message, "--robot needs a value");
         }
-        let refusal = playback_robot(&args(&["--robot"])).unwrap_err();
-        assert_eq!(refusal.code, EXIT_USAGE, "{refusal:?}");
-        // Checked whether or not a playback was asked for, as `--every` is.
-        assert_eq!(
-            replay(
-                Path::new("robot-cli-pipeline-test-absent-run"),
-                &args(&["--robot"])
-            ),
-            EXIT_USAGE
-        );
         let out = unwritten("valueless-robot-out");
         let out = out.to_str().unwrap();
         assert_eq!(
@@ -1609,32 +1570,21 @@ mod tests {
             ),
             EXIT_USAGE
         );
-        assert_eq!(
-            replay(
-                Path::new("robot-cli-pipeline-test-absent-run"),
-                &args(&["--svg", out, "--robot"])
-            ),
-            EXIT_USAGE
-        );
         assert!(!Path::new(out).exists(), "a refused command wrote {out}");
     }
 
-    /// The absent cases the README documents are unchanged: no `--robot` is
-    /// the G1 on the pipeline commands and the G1 USD model on a playback,
-    /// and no `--svg` still reads the dump and checks its timeline (which is
-    /// why a missing directory is the dump's `1`, not a usage error).
+    /// The absent case the README documents is unchanged: no `--robot` is
+    /// the G1 on the pipeline commands, and `robot replay <dir>` reads the
+    /// dump and checks its timeline (which is why a missing directory is the
+    /// dump's `1`, not a usage error).
     #[test]
-    fn an_absent_robot_and_an_absent_svg_still_behave_as_documented() {
+    fn an_absent_robot_still_behaves_as_documented() {
         assert_eq!(
             robot(&args(&[])).unwrap().name,
             robot_model::fixtures::unitree_g1_29dof().unwrap().name
         );
         assert_eq!(
-            playback_robot(&args(&[])).unwrap().name,
-            robot(&args(&["--robot", "g1-usd"])).unwrap().name
-        );
-        assert_eq!(
-            replay(Path::new("robot-cli-pipeline-test-absent-run"), &args(&[])),
+            replay(Path::new("robot-cli-pipeline-test-absent-run")),
             EXIT_FAILURE
         );
     }
@@ -1749,6 +1699,84 @@ mod tests {
         assert!(!Path::new(out).exists(), "a refused command wrote {out}");
     }
 
+    /// Every flag here is found by equality, so a word that is not exactly a
+    /// flag — a misspelling, or a flag fused to its value in one argv word as
+    /// `"--iterations 200"` — matched nothing and was dropped, and the
+    /// command ran with the default the operator believes they replaced.
+    /// (`robot sim multibody "--limit-margin 0.2"` is the case that was
+    /// found: default-margin numbers, exit 0, no warning.) Both shapes are
+    /// malformed invocations, refused by name before anything is read,
+    /// stored or written.
+    #[test]
+    fn a_fused_or_unrecognized_flag_is_refused_by_name_not_silently_ignored() {
+        let refusal =
+            known_flags(&args(&["--iterations 200"]), &["--iterations"], &[]).unwrap_err();
+        assert_eq!(refusal.code, EXIT_USAGE, "{refusal:?}");
+        assert!(refusal.message.contains("--iterations 200"), "{refusal:?}");
+
+        let out = unwritten("fused-flag-out");
+        let out = out.to_str().unwrap();
+        let run_dir = std::env::temp_dir().join("robot-cli-pipeline-test-fused-flag-run");
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let run_dir = run_dir.to_str().unwrap();
+        let store = std::env::temp_dir().join("robot-cli-pipeline-test-fused-flag-store");
+        let _ = std::fs::remove_dir_all(&store);
+        let store = store.to_str().unwrap();
+        for word in ["--license=mit", "--licence", "--store /tmp/x"] {
+            assert_eq!(
+                data_import(absent(), &args(&["--store", store, word])),
+                EXIT_USAGE,
+                "data import {word:?}"
+            );
+        }
+        for word in ["--up=z", "--unit cm", "--rbot", "--every"] {
+            assert_eq!(
+                motion_retarget(
+                    absent(),
+                    &args(&["--out", out, "--map", "unread.toml", word])
+                ),
+                EXIT_USAGE,
+                "motion retarget {word:?}"
+            );
+            assert_eq!(
+                motion_validate_reference(
+                    absent(),
+                    &args(&["--reference", "unread.csv", "--map", "unread.toml", word])
+                ),
+                EXIT_USAGE,
+                "motion validate --reference {word:?}"
+            );
+        }
+        assert_eq!(
+            eval_run(&args(&["--profile p.toml", "--results", "r.csv"])),
+            EXIT_USAGE
+        );
+        assert_eq!(
+            eval_run(&args(&[
+                "--profile",
+                "p.toml",
+                "--results",
+                "r.csv",
+                "--seeds",
+                "3"
+            ])),
+            EXIT_USAGE
+        );
+        for word in ["--iterations 1", "--seed=7", "--iteration"] {
+            assert_eq!(
+                train(&args(&["--out", run_dir, word])),
+                EXIT_USAGE,
+                "train {word:?}"
+            );
+        }
+        assert!(!Path::new(out).exists(), "a refused command wrote {out}");
+        assert!(
+            !Path::new(run_dir).exists(),
+            "a refused train wrote {run_dir}"
+        );
+        assert!(!Path::new(store).exists(), "a refused import wrote {store}");
+    }
+
     /// A joint CSV from a known model: `tau = I a + b v + c sgn(v) + tau_0`
     /// sampled at 100 Hz, enough samples outside the dead band to fit.
     fn joint_csv() -> String {
@@ -1843,7 +1871,7 @@ mod tests {
             EXIT_FAILURE
         );
         assert_eq!(
-            replay(Path::new("robot-cli-pipeline-test-absent-run"), &args(&[])),
+            replay(Path::new("robot-cli-pipeline-test-absent-run")),
             EXIT_FAILURE
         );
     }

@@ -488,8 +488,8 @@ pub fn read_file(path: &Path) -> Result<PoseLog, PoseError> {
 /// and the end footer.
 ///
 /// The streaming [`FrameDump`](crate::pose::FrameDump) is typed to the
-/// single-entity [`PoseFrame`] and keeps writing version 1 into `frames.csv`,
-/// `frames.jsonl` and the per-step SVGs; the multi-entity log is encoded and
+/// single-entity [`PoseFrame`] and keeps writing version 1 into `frames.csv`
+/// and `frames.jsonl`; the multi-entity log is encoded and
 /// read whole, so the cross-line rules are applied here rather than by
 /// [`FrameStream`].
 ///
