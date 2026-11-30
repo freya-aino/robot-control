@@ -229,7 +229,25 @@ SPECS.md Section 3 governs claims. Treat research and performance claims as
   accurate.
 - When a change makes an architectural decision or fills a gap left open by
   the specs, add a new ADR in `docs/decisions/` using the next free number,
-  following the existing format (Status, Date, Touches, Context, Decision).
+  following the existing format (Date, `Tracks`, `Touches`, Status, Context,
+  Decision, Consequences). `Tracks` names what the record answers: the open
+  question, review finding or implementing unit's words that caused it.
+- A record that **declines to open** an Appendix C question states that
+  question in full and **does not propose a C id for it**. Appendix C is the
+  project owner's to edit and the owner assigns the id at registration; a
+  recommended id reserves nothing, so proposing one yields a citation that
+  goes stale the moment the next question is registered. Name it in `Tracks`
+  as *recommended and unregistered*, and state the question in a section of
+  the record's own body so the owner can lift it from there. The rule is the
+  handoff; it is not permission to edit Appendix C. A record that *does* open
+  a question writes the Appendix C row in the same change (ADRs 0032 and
+  0033). Both halves of this are written down because they were not: ADRs
+  0037 and 0038, on one day, each proposed an id, each had it taken by a
+  later revision, and each left its question tracked nowhere — one had a
+  checklist verdict depending on it. Both are annotated with what happened,
+  and the reasoning, including the alternative that would have relaxed the
+  restraint, is
+  `docs/decisions/0040-a-recommended-open-question-id-reserves-nothing.md`.
 - Changing SPECS.md carries three obligations, all enforced by something:
   a revision row in its document-control table; an ADR where the change
   touches Sections 2, 4, 5, 7, 12 or 14, which is the change-control rule in

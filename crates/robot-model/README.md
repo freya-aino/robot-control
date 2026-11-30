@@ -44,7 +44,7 @@ profiles, fixtures and `forward_kinematics` from here.
 ## Why `RigidPose` instead of `robot_types::frames::Transform`
 
 `Transform` exists so that genuinely cross-cutting, named project frames (the
-world frame, a sensor's output convention — the things C-04 leaves open)
+world frame, a sensor's output convention — the things C-04 settled, ADR 0022)
 can't be silently composed across a mismatch. A joint's origin, a sensor's
 mounting offset and a collision shape's placement aren't that: each is
 structurally local to exactly one link. Inventing a synthetic `FrameId` per
@@ -222,10 +222,17 @@ diagonal tensor, so it is valid by construction.
 
 ## Multi-entity scenes: a composition type above `RobotProfile`
 
-SPECS.md Section 9.8.1 item 5 leaves open, as C-31, whether a multi-entity
-scene is a multi-root `RobotProfile` or "an explicit composition type above
-`RobotProfile`". `scene` is the second answer, and the choice is recorded in
-ADR 0029 (owned by the session holding `TODO(ME-05)`). `RobotProfile` is
+SPECS.md Section 9.8.1 item 5 accepts either a multi-root `RobotProfile` or
+"an explicit composition type above `RobotProfile`". The choice was C-31,
+resolved 2026-11-28 in favour of the explicit composition by ADR 0029 (owned
+by the session holding `TODO(ME-05)`), and `scene` is that composition. The
+clause itself is still unsatisfied — the world state, the sensors and the
+replay writers now take an entity index, and what remains of item 5 is its
+**observation extractors**: nothing in `robot-learn`, `robot_sim::batch` or
+`robot_sim::backend` takes one, and the per-entity diagnostics have not been
+audited clause by clause. None of that residue is this crate's.
+
+`RobotProfile` is
 **unchanged**: it still declares one `root_link`, and its validation still
 rejects any link not reachable from it. The second kinematic tree is composed
 above that check, never by relaxing it — `SceneComposition::new` calls

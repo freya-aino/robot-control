@@ -3,12 +3,24 @@
 //!
 //! SPECS.md Section 9.8.1, and `robot-sim`'s
 //! `specs/13-multi-entity-worlds.md` sections 13.1 and 13.3 for the physics
-//! side. Section 9.8.1 item 5 leaves open — as C-31 — whether a multi-entity
-//! scene is described by a multi-root [`RobotProfile`] or by "an explicit
-//! composition type above `RobotProfile`"; this module is the second answer.
-//! [`RobotProfile`] is untouched: it still declares one `root_link` and its
-//! validation still rejects any link not reachable from it, and the second
-//! tree is composed *above* it rather than by relaxing that check.
+//! side. Section 9.8.1 item 5 accepts either a multi-root [`RobotProfile`] or
+//! "an explicit composition type above `RobotProfile`"; the choice was C-31,
+//! resolved 2026-11-28 in favour of an explicit composition above the profile
+//! (`docs/decisions/0029-entity-composition-above-the-profile.md`), and this
+//! module is that composition. [`RobotProfile`] is untouched: it still
+//! declares one `root_link` and its validation still rejects any link not
+//! reachable from it, and the second tree is composed *above* it rather than
+//! by relaxing that check.
+//!
+//! Item 5 as a whole is still unsatisfied, so `TODO(ME-05)` stays — but what
+//! is unsatisfied is no longer the question this module answers. The compiled
+//! model carries the per-entity spans, and the world state, the sensors and
+//! the replay writers take an entity index (`World::from_profiles`,
+//! `SensorSuite::new_for_entity`, `ReplayTracks::Entities`). What remains is
+//! the clause's **observation extractors**: nothing in `robot-learn`,
+//! `robot_sim::batch` or `robot_sim::backend` takes an entity index. The
+//! per-entity diagnostics have not been audited clause by clause and are
+//! claimed neither way here.
 //!
 //! The shape of the decision follows from the clauses:
 //!

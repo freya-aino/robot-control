@@ -1,9 +1,9 @@
 //! A committed frame dump published to, and resolved from, `robot-artifacts`
 //! content-addressed storage.
 //!
-//! ADR 0009 fixes the on-disk dump (`frames.csv`, `frames.jsonl`, per-step
-//! SVGs, the commit manifest), and [`crate::pose::load_committed`] reads it
-//! back from its own directory. What was missing — and what this crate's
+//! ADR 0009 fixes the on-disk dump (`frames.csv`, `frames.jsonl`, the commit
+//! manifest), and [`crate::pose::load_committed`] reads it back from its own
+//! directory. What was missing — and what this crate's
 //! README recorded as not implemented — is the storage SPECS.md §7 actually
 //! standardizes on: content-addressed artifacts, where a run is named by
 //! what it contains rather than where it sits. This module closes that gap
@@ -14,10 +14,7 @@
 //! A published run is three blobs: the committed `frames.csv` and
 //! `frames.jsonl` **byte for byte** (so republishing an identical run
 //! deduplicates to the same identities), and a `viewer-frames/1` manifest
-//! naming both by content ID together with the committed step count. The
-//! per-step SVGs are deliberately not stored: they are derived output,
-//! reproducible from the frames through [`crate::svg::render`], and §7's
-//! storage holds data, not renderings.
+//! naming both by content ID together with the committed step count.
 //!
 //! Resolution is as strict as the directory path: the manifest is parsed
 //! with unknown keys refused by name, both frame files are re-verified
@@ -141,7 +138,7 @@ impl From<PoseError> for ArtifactError {
 ///
 /// The directory passes the full [`crate::pose::load_committed`] gate first
 /// — commit manifest present and consistent, both frame files agreeing bit
-/// for bit, every per-step SVG present — so nothing partial or tampered is
+/// for bit — so nothing partial or tampered is
 /// ever published. The frame files are then stored exactly as committed, so
 /// publishing the same run twice yields the same three content IDs.
 ///

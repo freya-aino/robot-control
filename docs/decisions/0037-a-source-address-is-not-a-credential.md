@@ -26,6 +26,12 @@
 
 Status: accepted.
 
+> Annotation, 2026-11-30: the Appendix C id this record recommends in its
+> Tracks line and in section 5, **C-38**, was assigned to a different
+> subject by `SPECS.md` `0.10.8-draft`. This record's question is now
+> registered, unchanged in substance, as **C-41** by `0.10.9-draft`; see
+> the full annotation at the end of section 5.
+
 ## Context
 
 ### The defect: an absence claim that stopped being true and was re-audited twice without being rechecked
@@ -222,6 +228,38 @@ attestation of this record accepted as the control, and a stated maximum
 operating mode for an unauthenticated link?* Until it is answered, the
 honest state of item 13.10 is `[~]`: restriction met, authentication
 refused by name.
+
+> Annotation, 2026-11-30, not part of the 2026-11-29 decision: **the id
+> recommended above is taken, and this question is now registered under a
+> different one — C-41.**
+> `SPECS.md` `0.10.8-draft` opened C-38 for a different subject — row A-44
+> requiring the fabricated pelvis and torso proxies that Section 7.1
+> withdrew and row A-40 forbids. That register row is dated, is cited from
+> nine Section 14 annotations and from the Appendix C checklist, and is not
+> renumbered: this repository treats a C id as stable once cited, which is
+> why C-28's removal left a deliberate gap rather than a renumbering. The
+> recommendation in this section was never registered, so there was no row
+> to collide with when C-38 was assigned.
+>
+> Nothing above is withdrawn. The question stated in this section stands
+> exactly as written, and it is registered under a different id: the
+> project owner directed it opened as **C-41** in `SPECS.md`
+> `0.10.9-draft`, on the ground this record itself supplies — the `[~]`
+> verdict of checklist item 13.10 depends on this question being open, and
+> an unregistered dependency of a recorded verdict is what the register
+> exists to prevent. C-41 carries this section's three routes with no
+> preference between them, and its interim position is the status quo
+> (unauthenticated link, restriction plus containment attestation as the
+> control, no operating-mode ceiling stated anywhere) rather than a
+> leaning. **This record's recommendation is still not an answer**, and
+> C-41 does not answer it either.
+>
+> A reader who comes here looking for C-38 will find the
+> proxy-contradiction question instead; read this section's question at
+> C-41. The next free Appendix C id is **C-42**. ADR 0038's recommended
+> "C-39" was likewise taken and, by the same owner decision, remains
+> unregistered; the registration gap the two records share is annotated
+> there.
 
 Option (c) is not a cop-out on a link that is physically a cable or a
 dedicated segment inside a controlled area under Section 12.3, which is the

@@ -1,27 +1,14 @@
-//! Golden-file and round-trip tests for the pose frame dump and SVG render.
+//! Round-trip and transactional-publication tests for the pose frame dump.
 //!
-//! The golden file `tests/golden/frame_fixture.svg` is the pinned output of
-//! `svg::render` for [`fixture`]. To regenerate it after an intended change,
-//! run `ROBOT_VIEWER_UPDATE_GOLDEN=1 cargo test -p robot-viewer --test pose_frames`
-//! and review the diff. A missing or different golden file fails the test.
+//! The dump is two files and a commit manifest: `frames.csv`, `frames.jsonl`
+//! and `run.commit`. Nothing here renders — the project has no renderer, and
+//! the golden-file test that pinned the deleted SVG output went with it.
 
 use robot_types::time::{ClockId, Timestamp};
 use robot_viewer::pose::{self, FrameDump, PoseError, PoseFrame};
-use robot_viewer::{csv, jsonl, svg};
+use robot_viewer::{csv, jsonl};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-const GOLDEN: &str = "tests/golden/frame_fixture.svg";
-
-fn fixture() -> PoseFrame {
-    PoseFrame {
-        step: 7,
-        timestamp: Timestamp::sampling(700_000, ClockId::Simulation),
-        pelvis_position: [0.1, 0.0, 0.79],
-        pelvis_quaternion: [1.0, 0.0, 0.0, 0.0],
-        joint_angles: vec![0.25, -0.5, 2.0],
-    }
-}
 
 fn joints() -> Vec<String> {
     vec![
@@ -59,24 +46,6 @@ fn write_run(dir: &Path, steps: u64) -> Result<u64, PoseError> {
 }
 
 #[test]
-fn svg_matches_the_golden_file() {
-    let rendered = svg::render(&fixture());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN);
-    if std::env::var_os("ROBOT_VIEWER_UPDATE_GOLDEN").is_some() {
-        fs::write(&path, &rendered).expect("write golden file");
-    }
-    let golden = fs::read_to_string(&path).expect("golden file exists");
-    assert_eq!(rendered, golden, "SVG output drifted from the golden file");
-}
-
-#[test]
-fn svg_is_one_document_per_frame_with_a_step_label() {
-    let svg_text = svg::render(&frame_at(42));
-    assert_eq!(svg_text.matches("<svg ").count(), 1);
-    assert!(svg_text.contains("step 42 t="));
-}
-
-#[test]
 fn a_repeated_run_writes_byte_identical_files() {
     let a = scratch("repeat-a");
     let b = scratch("repeat-b");
@@ -87,14 +56,6 @@ fn a_repeated_run_writes_byte_identical_files() {
             fs::read(a.join(file)).unwrap(),
             fs::read(b.join(file)).unwrap(),
             "{file} differs between identical runs"
-        );
-    }
-    for step in 1..=25 {
-        let name = pose::svg_file_name(step);
-        assert_eq!(
-            fs::read(a.join(pose::SVG_DIR).join(&name)).unwrap(),
-            fs::read(b.join(pose::SVG_DIR).join(&name)).unwrap(),
-            "{name} differs between identical runs"
         );
     }
     let _ = fs::remove_dir_all(&a);
@@ -116,14 +77,14 @@ fn csv_and_jsonl_read_back_to_the_same_frames() {
 }
 
 #[test]
-fn an_unwritable_output_directory_fails_before_any_step() {
-    let dir = scratch("unwritable");
-    fs::create_dir_all(&dir).unwrap();
-    // A regular file where the svg directory should be makes the create fail.
-    fs::write(dir.join(pose::SVG_DIR), b"not a directory").unwrap();
+fn an_output_path_that_is_a_file_fails_before_any_step() {
+    let dir = scratch("not-a-directory");
+    // A regular file where the output directory must go makes the create fail,
+    // before the output lock is taken and before any step is written.
+    fs::write(&dir, b"not a directory").unwrap();
     let result = FrameDump::create(&dir, &joints());
     assert!(matches!(result, Err(PoseError::Io { .. })));
-    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_file(&dir);
 }
 
 #[test]
@@ -137,14 +98,6 @@ fn a_dropped_dump_removes_its_partial_output() {
     }
     assert!(!dir.join(pose::CSV_FILE).exists());
     assert!(!dir.join(pose::JSONL_FILE).exists());
-    assert!(!dir
-        .join(pose::SVG_DIR)
-        .join(pose::svg_file_name(1))
-        .exists());
-    assert!(!dir
-        .join(pose::SVG_DIR)
-        .join(pose::svg_file_name(2))
-        .exists());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -249,18 +202,6 @@ fn wrong_footer_step_counts_are_rejected() {
 }
 
 #[test]
-fn rerunning_into_the_same_directory_removes_stale_svgs() {
-    let dir = scratch("stale");
-    write_run(&dir, 10).unwrap();
-    write_run(&dir, 4).unwrap();
-    let svg_dir = dir.join(pose::SVG_DIR);
-    assert!(svg_dir.join(pose::svg_file_name(4)).exists());
-    assert!(!svg_dir.join(pose::svg_file_name(5)).exists());
-    assert!(!svg_dir.join(pose::svg_file_name(10)).exists());
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn an_empty_output_path_is_rejected_before_anything_is_written() {
     let result = FrameDump::create(Path::new(""), &joints());
     assert!(matches!(result, Err(PoseError::EmptyDirectory)));
@@ -308,10 +249,6 @@ fn a_dropped_dump_leaves_an_earlier_committed_run_untouched() {
     assert_eq!(fs::read(dir.join(pose::CSV_FILE)).unwrap(), before);
     let log = pose::load_committed(&dir).unwrap();
     assert_eq!(log.frames.len(), 4);
-    assert!(dir
-        .join(pose::SVG_DIR)
-        .join(pose::svg_file_name(4))
-        .exists());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -342,28 +279,6 @@ fn a_committed_run_without_its_manifest_is_not_loadable() {
 }
 
 #[test]
-fn a_committed_run_with_an_svg_past_its_last_step_is_rejected() {
-    let dir = scratch("extra-svg");
-    write_run(&dir, 3).unwrap();
-    fs::write(
-        dir.join(pose::SVG_DIR).join(pose::svg_file_name(4)),
-        "<svg/>",
-    )
-    .unwrap();
-    assert!(pose::load_committed(&dir).is_err());
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_committed_run_with_a_missing_svg_is_rejected() {
-    let dir = scratch("missing-svg");
-    write_run(&dir, 3).unwrap();
-    fs::remove_file(dir.join(pose::SVG_DIR).join(pose::svg_file_name(2))).unwrap();
-    assert!(pose::load_committed(&dir).is_err());
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn a_commit_manifest_with_a_wrong_marker_or_count_is_rejected() {
     let dir = scratch("bad-manifest");
     write_run(&dir, 3).unwrap();
@@ -388,10 +303,6 @@ fn a_second_commit_replaces_the_first_run_completely() {
     write_run(&dir, 2).unwrap();
     let log = pose::load_committed(&dir).unwrap();
     assert_eq!(log.frames.len(), 2);
-    assert!(!dir
-        .join(pose::SVG_DIR)
-        .join(pose::svg_file_name(3))
-        .exists());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -399,11 +310,6 @@ fn committed_bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut files = Vec::new();
     for name in [pose::CSV_FILE, pose::JSONL_FILE, pose::COMMIT_FILE] {
         files.push((name.to_owned(), fs::read(dir.join(name)).unwrap()));
-    }
-    for step in 1..=3 {
-        let name = pose::svg_file_name(step);
-        let path = dir.join(pose::SVG_DIR).join(&name);
-        files.push((name, fs::read(path).unwrap()));
     }
     files
 }
@@ -501,6 +407,15 @@ fn concurrent_create_and_finish_only_refuses_contenders_as_locked() {
     let _ = fs::remove_dir_all(&*dir);
 }
 
+/// The commit's preflight must run *before* the earlier manifest is removed.
+/// The blocker is a directory at `frames.csv`, a slot the commit renames onto
+/// and the test does not have to take apart to produce: with the preflight,
+/// `finish` fails with `run.commit` and both frame files still as committed;
+/// without it, the manifest is removed, the rename onto the directory fails
+/// anyway, and what is left is a directory `load_committed` can never accept
+/// again. So the assertion that distinguishes the two is the surviving
+/// manifest, taken before anything is restored — not `finish().is_err()`,
+/// which both orders satisfy, and not a snapshot the fixture has repaired.
 #[test]
 fn a_failed_finish_keeps_the_committed_run_and_releases_the_lock() {
     let dir = scratch("failed-finish");
@@ -509,22 +424,30 @@ fn a_failed_finish_keeps_the_committed_run_and_releases_the_lock() {
         [pose::CSV_FILE, pose::JSONL_FILE, pose::COMMIT_FILE]
             .iter()
             .map(|name| ((*name).to_owned(), fs::read(dir.join(name)).unwrap()))
-            .chain(std::iter::once((
-                pose::svg_file_name(1),
-                fs::read(dir.join(pose::SVG_DIR).join(pose::svg_file_name(1))).unwrap(),
-            )))
             .collect()
     };
     let before = snapshot(&dir);
     let mut dump = FrameDump::create(&dir, &joints()).unwrap();
     dump.push(&frame_at(1)).unwrap();
     dump.push(&frame_at(2)).unwrap();
-    let blocker = dir.join(pose::SVG_DIR).join(pose::svg_file_name(2));
-    fs::create_dir_all(&blocker).unwrap();
+    let blocker = dir.join(pose::CSV_FILE);
+    let csv_bytes = fs::read(&blocker).unwrap();
+    fs::remove_file(&blocker).unwrap();
+    fs::create_dir(&blocker).unwrap();
     assert!(dump.finish().is_err());
-    assert_eq!(snapshot(&dir), before);
+    assert!(
+        dir.join(pose::COMMIT_FILE).is_file(),
+        "the failed commit removed the earlier run's manifest"
+    );
+    assert_eq!(
+        fs::read(dir.join(pose::JSONL_FILE)).unwrap(),
+        before[1].1,
+        "the failed commit published a frame file"
+    );
     assert!(!dir.join(".pose-staging").exists());
     fs::remove_dir(&blocker).unwrap();
+    fs::write(&blocker, csv_bytes).unwrap();
+    assert_eq!(snapshot(&dir), before);
     FrameDump::create(&dir, &joints()).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -551,7 +474,7 @@ fn current_boot() -> String {
 fn a_stale_staging_directory_of_a_dead_run_is_reclaimed() {
     let dir = scratch("stale-reclaim");
     let stale = dir.join(".pose-staging");
-    fs::create_dir_all(stale.join(pose::SVG_DIR)).unwrap();
+    fs::create_dir_all(&stale).unwrap();
     fs::write(
         stale.join("owner"),
         owner_record(2147483646, &current_boot()),
@@ -629,44 +552,6 @@ fn a_staging_directory_without_an_owner_is_refused_and_kept() {
 }
 
 #[test]
-fn a_directory_at_a_frame_name_stops_create_before_any_step_and_keeps_the_commit() {
-    let dir = scratch("svg-dir-preflight");
-    write_run(&dir, 3).unwrap();
-    let before = committed_bytes(&dir);
-    let svg = dir.join(pose::SVG_DIR).join(pose::svg_file_name(2));
-    let svg_bytes = fs::read(&svg).unwrap();
-    fs::remove_file(&svg).unwrap();
-    fs::create_dir(&svg).unwrap();
-    assert!(FrameDump::create(&dir, &joints()).is_err());
-    fs::remove_dir(&svg).unwrap();
-    fs::write(&svg, svg_bytes).unwrap();
-    assert_eq!(committed_bytes(&dir), before);
-    assert!(!dir.join(".pose-staging").exists());
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_directory_in_a_published_svg_slot_fails_finish_and_keeps_the_committed_run() {
-    let dir = scratch("svg-publish-preflight");
-    write_run(&dir, 3).unwrap();
-    let before = committed_bytes(&dir);
-    let mut dump = FrameDump::create(&dir, &joints()).unwrap();
-    for step in 1..=3 {
-        dump.push(&frame_at(step)).unwrap();
-    }
-    let svg = dir.join(pose::SVG_DIR).join(pose::svg_file_name(3));
-    let svg_bytes = fs::read(&svg).unwrap();
-    fs::remove_file(&svg).unwrap();
-    fs::create_dir(&svg).unwrap();
-    assert!(dump.finish().is_err());
-    fs::remove_dir(&svg).unwrap();
-    fs::write(&svg, svg_bytes).unwrap();
-    assert!(!dir.join(".pose-staging").exists());
-    assert_eq!(committed_bytes(&dir), before);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn a_directory_at_frames_csv_stops_create_and_keeps_the_commit() {
     let dir = scratch("csv-dir-preflight");
     write_run(&dir, 3).unwrap();
@@ -681,20 +566,52 @@ fn a_directory_at_frames_csv_stops_create_and_keeps_the_commit() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
+/// `prepare` proves the output directory accepts a new file before any frame
+/// is written, by creating and removing `.pose-probe-<pid>`. A directory
+/// already sitting at that exact path is the one way to reach that probe and
+/// fail it from outside: the output lock is taken first, so anything that
+/// makes `dir` reject a new file in general (see the read-only case below)
+/// fails earlier, at the staging directory, and never reaches `prepare`.
+/// The probe's name is this crate's own and not public, so if it changes this
+/// test fails loudly rather than quietly stopping to test anything.
 #[test]
-fn an_unwritable_svg_directory_fails_create_and_keeps_the_commit() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = scratch("readonly-svg");
+fn a_write_probe_that_cannot_be_created_fails_create_and_keeps_the_commit() {
+    let dir = scratch("probe-blocked");
     write_run(&dir, 3).unwrap();
     let before = committed_bytes(&dir);
-    let svg_dir = dir.join(pose::SVG_DIR);
-    fs::set_permissions(&svg_dir, fs::Permissions::from_mode(0o555)).unwrap();
-    let probe = svg_dir.join(".write-check");
+    let probe = dir.join(format!(".pose-probe-{}", std::process::id()));
+    fs::create_dir(&probe).unwrap();
+    assert!(matches!(
+        FrameDump::create(&dir, &joints()),
+        Err(PoseError::Io { .. })
+    ));
+    fs::remove_dir(&probe).unwrap();
+    assert_eq!(committed_bytes(&dir), before);
+    assert!(!dir.join(".pose-staging").exists());
+    // With the probe path clear again the same create succeeds, so it was the
+    // probe that refused and not the committed run or the lock.
+    FrameDump::create(&dir, &joints()).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A read-only output directory is refused, and the committed run is left as
+/// it was. This is refused at the output lock (`fs::create_dir` of the staging
+/// directory), not by the write probe — the probe's own coverage is the test
+/// above. The previous version of this test made only the deleted `svg/`
+/// subdirectory read-only, which is why it used to reach the probe.
+#[cfg(unix)]
+#[test]
+fn an_unwritable_output_directory_fails_create_and_keeps_the_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("readonly-dir");
+    write_run(&dir, 3).unwrap();
+    let before = committed_bytes(&dir);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = dir.join(".write-check");
     let writable = fs::File::create(&probe).is_ok();
     let _ = fs::remove_file(&probe);
     let result = FrameDump::create(&dir, &joints());
-    fs::set_permissions(&svg_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     if writable {
         // Running as root: permission bits do not restrict writes, so there is
         // nothing to refuse. The committed run must still be untouched.

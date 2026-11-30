@@ -183,6 +183,25 @@ This record deliberately does **not** decide:
   criterion is the nearest) naming it, or a row appended with its
   `robot_eval::matrix::ROWS` entry in the same change.
 
+  > Annotation, 2026-11-30, not part of the 2026-11-28 decision. The sentence
+  > "what is missing is a test that pins it in both directions" is no longer
+  > true, and is left as written because it was true when the decision was
+  > taken. The test exists and passes:
+  > `selection::tests::an_in_control_skill_is_retained_across_both_gates_but_a_displaced_one_must_requalify`,
+  > `crates/robot-skills/src/selection.rs:1427` (`cargo test -p robot-skills
+  > --lib an_in_control_skill_is_retained`, 1 passed, 2026-11-30). It pins
+  > clause 2 across both gates — all three retention paths of the one
+  > implementation, with the rejection counters asserted and not only the
+  > `Decision`, so a refactor answering `Keep` by refusing the incumbent as
+  > out of distribution fails it — the deliberate asymmetry with a
+  > non-incumbent candidate, and clause 3's requalification of a displaced
+  > skill as a full switch. What the annotation does **not** claim: it does
+  > not pin a continuation check, which clause 2 deliberately left open as
+  > C-37, and that question is unaffected. The rest of this bullet stands
+  > unchanged — no `| A- |` row is added, renumbered or closed, and the
+  > question of which acceptance row should name this behaviour is still the
+  > open one.
+
 ## Consequences
 
 What this makes possible:
@@ -217,3 +236,10 @@ the same skill, once displaced, is not — the two directions of clause 2 and
 clause 3 in one fixture, over the existing selector and the existing
 `FeasibilityState`, with no new configuration and no calibration value. It
 needs no API change and no decision from C-37.
+
+> Annotation, 2026-11-30, not part of the 2026-11-28 decision: this first
+> unit has been implemented as described, and the test it names is cited in
+> the annotation under "Whether the untested status quo needs its own
+> acceptance row" above. It needed no API change, no configuration and no
+> value for either threshold, as this paragraph predicted. The acceptance-row
+> instrument that bullet asks for was not chosen and is still open.

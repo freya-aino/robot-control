@@ -1,14 +1,14 @@
 //! A single inspection frame: skeleton poses, contacts and tracking error
 //! at one timestamp.
 //!
-//! SPECS.md §6 describes `robot-viewer` as "inspection, synchronized
-//! playback," and PLAN.md's Phase 2 names the content: "source skeleton,
-//! target skeleton, ground contacts, limits and tracking errors." This
-//! module is exactly that content, as plain data — no rendering. SPECS.md
-//! §11's shortlist for a viewer (Rerun, egui, `urdf-viz`) sits behind the
-//! dependency-qualification gate of Appendix B.6, and nothing has passed
-//! it (Appendix B.1 marks every survey candidate `unverified`), so this
-//! crate stops at the data a renderer would consume, per
+//! SPECS.md §6 describes `robot-viewer` as "recorded-run frame data and
+//! its timeline reading, as plain data for offline inspection. No
+//! rendering application is part of this specification (ADR 0039)." This
+//! module is exactly that content, as plain data — no rendering. The
+//! project has no renderer and no viewer-rendering dependency candidate:
+//! visualization is the §7.3 USD export, read in external USD tooling
+//! (`docs/decisions/0039-usd-export-is-the-visualization.md`), so this
+//! crate stops at the data that export is written from, per
 //! `docs/decisions/0003-std-only-default-closure.md`.
 
 use robot_model::kinematics::LinkPoses;

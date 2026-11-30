@@ -158,6 +158,70 @@ re-measured. A figure in this paragraph is not to be cited as current.
 The state of these figures is not a claim about any other host, fixture,
 model or bundle (SPECS.md §3).
 
+## Superseded evidence: the renderer removal (2026-11-29)
+
+By project-owner decision, recorded in `docs/decisions/0039-usd-export-is-the-visualization.md`
+(supersedes ADR 0019 and ADR 0024 in full and the render half of ADR 0009),
+visualization is the USD export and every renderer is removed. The three
+rows below are **kept as written, as history**, and are superseded; their
+admitting artifacts no longer exist in the working tree (nothing is
+committed yet, so they still exist at `HEAD`). No evidence state was promoted
+or demoted by this entry and no acceptance row was closed: the "Acceptance
+rows" table below still has no data rows, and no artifact exists that would
+license one.
+
+- **`bevy` 0.20.1 B.6 qualification for the offline replay viewer (ADR 0024)**,
+  `code_inspected`: superseded. `crates/robot-viewer-app/` is deleted, the
+  `bevy` feature with it, and the lockfile no longer contains Bevy
+  (`grep -ci bevy Cargo.lock` returns 0; `grep -c '^name = ' Cargo.lock`
+  returns 473 where `git show HEAD:Cargo.lock | grep -c '^name = '` returns
+  712). The measured closure, build-time and licence figures in that row were
+  taken on a closure that no longer exists and are not to be cited as current.
+  The row's own negative result stands: no windowed run was ever made, so no
+  claim about interactive rendering was ever licensed.
+- **`robot-viewer` content-addressed run storage (`viewer-frames/1`)**:
+  its claim (CSV and JSONL published byte for byte, republishing
+  deduplicates, tampered content refused by the store) is **not** withdrawn;
+  `artifact.rs` survives. Two details in the row are stale: "Derived SVGs
+  are deliberately not stored" is moot because no SVG is written any more,
+  and `cargo test -p robot-viewer` (111 passed) is now **123 passed, 0
+  failed** (93 in the library, 30 in `tests/pose_frames.rs`), measured by the
+  record-keeping agent on 2026-11-29 with `CARGO_TARGET_DIR` outside the
+  repo; the working tree was uncommitted. The "exclusion gate ok at 100
+  entries" figure was not re-run here.
+- **Feature-on lints in the gate**: the `robot-viewer-app --features bevy`
+  command is gone from `devenv.nix`; the `robot-sim-gpu --features cubecl`
+  command stays. The recorded 1 m 16 s for the removed command is history.
+
+**What the removal does and does not change about A-39.** Row A-39 was
+narrowed in `SPECS.md` 0.10.7-draft, not removed: its id, title and source
+are unchanged, so `robot_eval::matrix::ROWS` is unchanged, and its
+condition is data capture (CSV and JSON Lines frame dump) with the SVG
+clause struck. The CSV/JSONL evidence is untouched by the deletion; the
+golden-file evidence for the SVG clause (`svg_matches_the_golden_file`,
+`tests/golden/frame_fixture.svg`) is gone with it and is no longer part of
+any claim. Row A-41 is retained and restated as "opens in external USD
+tooling"; nothing in this repository has opened a `replay.usda` in a USD
+viewer, and this entry does not claim it.
+
+Measured by the record-keeping agent on 2026-11-29, `cargo test -p
+robot-viewer -p robot-cli`: robot-cli 99 passed, 0 failed (102 recorded
+before); robot-viewer 93 + 30 passed, 0 failed, 0 doc tests. The
+workspace-wide 2030 to 2006 figure belongs to the agent that made the code
+change and was **not** re-measured here. That agent's "workspace members
+24 to 23" is also not what `Cargo.toml` shows: members were 25 at `HEAD` and
+are 24 now (`awk '/^members/,/^\]/' Cargo.toml | grep -c '"crates/'`).
+
+**Later the same day (2026-11-29), re-measured:** `cargo test -p robot-viewer
+-p robot-cli --offline` gives robot-viewer 93 + 31 = **124** passed (the 123
+above is superseded; one test was added for the write probe) and robot-cli
+**100** passed (the 99 above is superseded; one test refuses an argument past a
+command's last), 0 failed in both. Both figures are one run each on the
+uncommitted tree.
+
+The state of these figures is not a claim about any other host, fixture,
+model or bundle (SPECS.md §3).
+
 ## Demotion log
 
 (Empty. No dependency version, robot profile, firmware or acceptance profile

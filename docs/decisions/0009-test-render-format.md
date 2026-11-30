@@ -9,7 +9,78 @@
   Everything below is unchanged and remains current for version 1 — its
   records, bytes, bounds, commit protocol, staging lock and verifier — and none
   of its reasoning is revised; Section 3 should be read as naming version 1
-  rather than the only version.
+  rather than the only version. **Render half superseded 2026-11-29 by
+  `docs/decisions/0039-usd-export-is-the-visualization.md`**: visualization is
+  the time-sampled USD export of SPECS.md Section 7.3, opened in external USD
+  tooling, and the project specifies no renderer. The per-frame SVG files of
+  Section 3 and their golden-file tests are no longer required or licensed by
+  the specification, and acceptance row A-39 no longer mentions them. The
+  **frame-dump half is not superseded** and remains current in full — the
+  `PoseFrame` record, the step convention, the CSV and JSON Lines files, their
+  bounds, the commit manifest, the staging lock and the verifier — because that
+  dump is episode data under Section 7.3 and is what row A-39 now checks. The
+  SVG and skeleton writers have been removed from `robot-viewer`; nothing in the
+  specification depended on them.
+
+  **Which clauses below the removal voided, named rather than rewritten**, so
+  that no reader takes a live-looking protocol out of them. Section 3's fourth
+  file slot, `svg/frame_NNNNNN.svg`, no longer exists: a committed dump is
+  `frames.csv`, `frames.jsonl` and `run.commit`, with no `svg/` directory.
+  Section 7 (SVG format) describes nothing that is built, and its golden files
+  are deleted. In Section 8 — whose other clauses *are* current, which is
+  exactly why this list is needed — four steps are void: `FrameDump::create` no
+  longer creates `<dir>/svg`, probes it or refuses a directory at a per-step SVG
+  name; `FrameDump::finish`'s publish preflight covers the two frame files and
+  `run.commit` only, renames no SVGs and removes no SVG names past the new last
+  step; `pose::load_committed` requires `run.commit`, a matching marker and
+  `steps N`, and CSV and JSONL that agree, and **does not** require "exactly the
+  SVGs for steps `1..=N`"; and the repeated-run byte-identity claim covers the
+  three surviving files. Everything else in Section 8 stands: the empty-path
+  refusal, the in-memory header validation, the output lock, the directory
+  refusals for the three real files, the `--out` requires `--floating` rule, the
+  push-time clock and timestamp checks, the run-time preflight, the
+  drop-removes-only-its-own-staging behaviour and the unloadability of an
+  abandoned run. Sections 9 and 10 (streaming verification under the lock) are
+  unaffected. `crates/robot-viewer/README.md` states the same exception from the
+  crate's side.
+
+  **The directory layout changed inside an unchanged version identifier, and
+  that is recorded here rather than decided here.** The frame files still carry
+  `# robot-viewer.pose-frames v1` and `"schema_version":1`, so `v1` now names
+  two on-disk layouts. The compatibility is one-way: an older dump that still
+  has a stale `svg/` loads, because `load_committed` no longer looks for it, but
+  a dump written now is refused by any pre-change build with a missing
+  `…/frame_000001.svg`. ADR 0031's precedent cuts the other way — an added
+  entity dimension got a new `schema_version` 2 with each version's reader
+  refusing the other by name — so a reader is entitled to ask why a changed
+  directory did not bump anything. The honest answer is that the version marker
+  was specified over the *frame record*, whose bytes did not change, and not
+  over the directory, which had no version of its own. Whether the dump
+  directory should carry its own layout version is a code decision with a
+  migration cost, and this note does not take it.
+
+  **One rationale in Section 5 did not survive the removal, and is not repaired
+  by a rewrite of it.** The step limit there fixes `MAX_FRAME_STEPS` at 999 999
+  "because SVG names are six digits wide (`frame_NNNNNN.svg`)", and its closing
+  sentence about names round-tripping and sorting in step order is entirely
+  about those file names. There are no per-step file names any more. The cap
+  itself survives in the code and is still enforced in three places —
+  `FrameDump::push` and the JSON Lines reader refuse a larger step with
+  `PoseError::TooManySteps`, and `robot-cli` refuses `--out` with a longer
+  `--steps` before any simulation runs — and `artifact.rs` notes it when casting
+  a frame count into the `viewer-frames/1` manifest's TOML integer, which any
+  cap below 2⁶³ would equally satisfy. So **999 999 is now an underived
+  number**: what survives is the project's bounded-input discipline, the same
+  class as `MAX_JOINTS`, `MAX_HEADER_BYTES` and `MAX_DEPTH` beside it, and the
+  value's derivation went with the renderer. The code comment on the constant
+  now says only that the cap is the dump's declared step bound, which is an
+  honest restatement and not a derivation, and this note exists so that no
+  reader takes it for one. The practical consequence is worth stating because
+  the number binds: at the default `dt = 1e-4` s, 999 999 steps is about 100 s
+  of simulated time, so an underived constant is what limits the length of a
+  recorded run. Choosing a value with a reason — or removing the cap in favour
+  of the bound that actually matters — is a decision for the owner and a code
+  unit, not a documentation edit, and it is deliberately not taken here.
 - Date: 2026-10-28.
 - Scope: `robot sim multibody --floating --out <dir>` frame files and per-frame
   SVG renders. Not a viewer, not a qualification claim, not a balance result.

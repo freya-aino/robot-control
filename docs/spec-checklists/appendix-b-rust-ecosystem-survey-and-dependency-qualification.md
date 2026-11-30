@@ -9,7 +9,7 @@ Maturity is assessed per capability and enabled backend, not simply per project.
 Corrections and qualifications to the supplied survey:
 
 1. Rapier has continuous collision detection and a multibody-joint API. The blanket claims that it lacks CCD and any articulation subsystem are incorrect. Whether its existing implementation meets floating-base humanoid contact, actuator, stability and throughput requirements remains a qualification question.
-2. Rerun's native recording format is RRD; MCAP is a separate format. Evaluate MCAP import/export independently rather than calling Rerun recordings MCAP files.
+2. The survey's conflation of a visualization tool's own recording format with MCAP is moot here: no visualization or viewer library is a candidate at all (Section 7.3, ADR 0039). MCAP is a container format, and if it is ever evaluated it is evaluated as an episode-interchange container on its own terms, including its compression dependencies — never as the canonical record and never as a visualization artifact.
 3. “No Rust SMPL toolchain was found” is a survey result, not proof that none exists. Verify available implementations and asset licensing before committing to authorship.
 4. A URDF parser does not itself establish physical model validity or guarantee rejection of every unsupported feature. The platform owns semantic validation.
 5. Other immature RL implementations are comparison references, not numerical correctness oracles. Use analytic fixtures and independently derived checks as well.
@@ -120,17 +120,16 @@ The three retrieval tiers of Section 10.6 are qualified separately. A candidate 
 
 HULKs may inform real-time data flow, fall recovery, configuration and testing. Do not transfer its tuned parameters or infer whole-stack Rust purity solely from Rust application code. Verify the supplied NAO/Booster K1 and publication details before citing them as evidence.
 
-#### B.2.7 Visualization and storage
+#### B.2.7 Storage and data processing
 
 | Candidate | Provisional maturity / role | Decision |
 | --- | --- | --- |
-| Rerun | Established Rust visualization/logging ecosystem | Viewer shortlist; use Rust SDK, inspect enabled native dependencies, and isolate logging from control |
-| `urdf-viz` | OpenRR model inspection candidate | Evaluate supported models and control interface for inspection only |
-| egui / wgpu | Established Rust GUI/graphics foundations | Retain for custom tools; audit platform/backend feature closure |
 | Polars / Arrow Rust | Established data processing candidates | Evaluate chunked metadata/array workflows and selected dependencies; no Python runtime required by our application |
-| Rust MCAP tooling | Separate episode interchange candidate | Qualify independently of Rerun's RRD storage, including compression dependencies |
+| Rust MCAP tooling | Separate episode interchange candidate | Qualify on its own terms as an episode container, including its compression dependencies; it is not the canonical record |
 
-Preserve canonical episode artifacts independently of viewer-specific recordings. Playback and training must not depend on the continued availability of a GUI application.
+No visualization, rendering or GUI library is a candidate in this register. Visualization is the time-sampled USD export of Section 7.3, read in external USD tooling, and the project has no renderer, no viewer application and no rendering dependency (ADR 0039).
+
+The artifact-independence principle that previously sat under the viewer survey is retained, restated against USD export: preserve canonical episode artifacts independently of every derived visualization output. A USD replay layer is a derived artifact — it is written from the episode record, not read back into training — so training, replay and acceptance evaluation must stay runnable from the canonical records alone, with no external application, no renderer and no visualization format in the path. An artifact that can only be read by one application is not a record.
 
 #### B.2.8 Optimization solvers and model-predictive control
 
@@ -255,7 +254,7 @@ Primary mechanism documentation: [Rust generics](https://doc.rust-lang.org/book/
 | `robot-hardware` | Protocol-specific Rust adapters; qualify `roslibrust`/Zenoh if interoperability is needed |
 | `robot-control` | Authored deterministic runtime; compare HULKs/Copper patterns and qualified IPC |
 | `robot-adapt` | Authored identification baseline; investigate verified dynamics-gradient modules |
-| `robot-viewer` | Rerun or egui; `urdf-viz` for model inspection |
+| `robot-viewer` | Std-only recorded-run frame data and timeline reading, authored; no rendering toolkit, because visualization is the USD export of Section 7.3 read in external tooling (ADR 0039) |
 | `robot-artifacts` | Rust columnar/binary tooling; canonical schemas separate from visualization formats; versioned episode and replay chunks |
 | `robot-perception` estimation module | Qualify multicalc/numeris/typed_kalman/kfilter or authored estimator against the same fixtures |
 | `motion-retarget`, `robot-control` optimization modules | Clarabel and other verified Rust solver candidates; qualified MPC/WBC modules where justified |

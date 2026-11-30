@@ -49,7 +49,7 @@ Twenty-four crates, in dependency order. `robot-types` is the bottom;
 | Motion | `motion-io`, `motion-process`, `motion-retarget`, `motion-validate` | BVH/C3D/AMASS in, BVH out, capture protocol; filtering, contacts, segmentation; multi-task IK retargeting; kinematic/dynamic/tracking validation |
 | Learning | `robot-nn`, `robot-learn`, `robot-tasks`, `robot-adapt` | MLP/GRU inference and the `robot-mlp/1` weights file; PPO; tasks and reward registries; the §11.3 adaptation ladder |
 | Runtime | `robot-control`, `robot-perception`, `robot-supervisor`, `robot-hardware`, `robot-skills`, `robot-persona` | The deterministic control loop and tactical tier; state estimation; the independent safety supervisor; device transports and `robot-wire/1`; the skill router; bounded style |
-| Evaluation | `robot-eval`, `robot-viewer` | Acceptance profiles, seed statistics, the A-01..A-50 matrix; SVG skeleton rendering and SMIL playback |
+| Evaluation | `robot-eval`, `robot-viewer` | Acceptance profiles, seed statistics, the A-01..A-50 matrix |
 | Tooling | `robot-devtools`, `robot-cli` | The exclusion gate, dependency knowledge base, ledger diff, the Section 7.7 robot-discovery method; the `robot` command |
 
 Three rules explain most of what you will notice while reading the code:
@@ -118,7 +118,7 @@ robot sim fidelity --out /tmp/fid --manifest --run-id r1 --toolchain T \
                                        # records a stated absence (ADR 0036)
 robot sim multibody                    # fixed-base G1, 2000 steps
 robot sim multibody --floating --out /tmp/g1   # free base on the ground scene,
-                                       # 2 s, writes CSV/JSONL/SVG frames + USDA replays
+                                       # 2 s, writes CSV/JSONL frames + USDA replays
 ```
 
 The floating run is judged on pelvis drop, ground penetration and settled
@@ -130,16 +130,15 @@ drives|damping|zero` (the model's own USD drive gains are the default),
 `--scene <usda>` for a different environment, `--dt`, `--steps`,
 `--limit-margin`.
 
-Replay a frame dump and render it:
+Replay a frame dump (reads it back and checks its timeline; nothing is drawn). `robot replay` takes the directory and nothing else: the old `--svg`, `--robot` and `--every` are refused with exit `64`, not ignored:
 
 ```sh
-robot replay /tmp/g1 --svg /tmp/g1/playback.svg --robot g1-usd --every 50
+robot replay /tmp/g1
 ```
 
-The SVG is side-and-front skeleton playback animated with SMIL — markup,
-not script — and opens in any browser. The two `replay*.usda` files a
-`--out` run writes are USD layers with `timeSamples`, loadable by anything
-that reads USD.
+The project has no renderer (ADR 0039). The two `replay*.usda` files a
+`--out` run writes are USD layers with `timeSamples`, and they are the
+visualization: open them in external USD tooling.
 
 In library code, the loop is `World::from_profile(&profile, SimOptions)`,
 then `world.step(&mut state, &tau)` — see
@@ -365,7 +364,7 @@ Honest edges, as of 2026-11-15:
   reference task.
 - **No acceptance row (A-01..A-50) is closed**; the matrix and ledger
   machinery to close them exist.
-- The interactive viewer is SVG/SMIL only (no approved GUI dependency);
+- There is no viewer or renderer; visualization is the USD export (ADR 0039);
   C-17 keeps opponent memory session-scoped; S-08 (inertia realisability)
   and C-29 (commissioning probes) are open.
 

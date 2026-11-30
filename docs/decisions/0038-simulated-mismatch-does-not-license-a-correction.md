@@ -21,6 +21,13 @@
 - Status: accepted for the code as it stands, and explicitly reversible at one
   named place.
 
+> Annotation, 2026-11-30: the Appendix C id this record recommends in its
+> Tracks line and in section 4, **C-39**, was assigned to a different
+> subject by `SPECS.md` `0.10.8-draft`. This record's question is still
+> unregistered and is unchanged; see the full annotation at the end of
+> section 4 for the next free id and for the registration gap this and ADR
+> 0037 share.
+
 ## Context
 
 Section 11.1 lists, as step 7, "collect targeted evidence of model mismatch",
@@ -93,6 +100,32 @@ on evidence of class `AgainstRecordedSimulation`, or does Section 11.1 step 7
 require hardware evidence for both branches of step 8?* Appendix C is edited by
 the project owner, so this record recommends the question and does not open it.
 C-01 to C-38 are taken, C-38 having been recommended by ADR 0037 the same day.
+
+> Annotation, 2026-11-30, not part of the 2026-11-29 decision: **the id
+> recommended above is taken, and this question is still unregistered.**
+> `SPECS.md` `0.10.8-draft` opened C-39 for a different subject — row A-43's
+> unconditional "no hinge exceeds its USD limit in any simulated run",
+> against a post-violation limit constraint and a deliberate `limit_margin`
+> default of 0. That register row is dated, is cited from row A-43 and from
+> row A-42, and is not renumbered: this repository treats a C id as stable
+> once cited, which is why C-28's removal left a deliberate gap. The
+> recommendation in this section was never registered, so there was no row
+> to collide with when C-39 was assigned. The sentence above — "C-01 to
+> C-38 are taken" — was a correct count on 2026-11-29 and is superseded as
+> a count only.
+>
+> The same thing happened to ADR 0037's recommended C-38, annotated there.
+> Two recommendations made on one day, neither registered, both ids since
+> assigned to other subjects: the gap is that "recommend a C id and do not
+> open it" has no registration step, so a recommended id is reserved
+> nowhere and a recommended question is tracked nowhere.
+>
+> Nothing above is withdrawn. The question stated in this section stands
+> exactly as written, it remains the project owner's to open, and this
+> annotation does not open it — it records only that the id has moved. The
+> next free Appendix C id is **C-42** (C-01 to C-41 are taken, C-28
+> excepted; C-41 is ADR 0037's question, registered by owner decision on
+> 2026-11-30 while this one was left unregistered by the same decision).
 
 ### 5. What this record does not decide
 
